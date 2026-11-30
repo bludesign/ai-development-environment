@@ -95,6 +95,7 @@ function collectionWithOperation(operation?: {
             {
               ...operation,
               agentId: persistedAgent.id,
+              buildDataCollectionId: "collection-1",
               status: "SUCCEEDED",
               error: null,
               payloadJson: JSON.stringify({
@@ -650,6 +651,89 @@ describe("BuildDataService", () => {
       operation: "IDLE",
       error: input.expectedError,
     });
+  });
+
+  test("records completed Gradle deletions before hiding entries from the collection", async () => {
+    const rootPath = "/Builds/.android-gradle/worktree-1";
+    const path = `${rootPath}/cdb4ee2aea69cc6a`;
+    const collection = collectionWithOperation({
+      id: "delete-1",
+      kind: "buildData.delete",
+      resultJson: JSON.stringify({
+        deleted: [{ path, deleted: true, error: null }],
+      }),
+    });
+    collection.jobs[0]!.resultJson = JSON.stringify({
+      entries: [
+        {
+          path,
+          rootPath,
+          name: "Android app",
+          kind: "GRADLE_PROJECT",
+          workspacePath: "/Repos/App",
+        },
+      ],
+      warnings: [],
+    });
+    collection.jobs[1]!.payloadJson = JSON.stringify({
+      targets: [{ path, rootPath, cacheOnly: true }],
+    });
+    let projected = false;
+    const history: Array<Record<string, unknown>> = [];
+    const createHistory = vi.fn(
+      async ({ data }: { data: Record<string, unknown> }) => history.push(data),
+    );
+    const prisma = {
+      ...unlockedEntries(),
+      agent: { findUnique: vi.fn().mockResolvedValue(agent()) },
+      buildDataCollection: {
+        findUnique: vi.fn().mockResolvedValue(collection),
+      },
+      buildDataDeleteProjection: {
+        findUnique: vi.fn(async () =>
+          projected ? { jobId: "delete-1" } : null,
+        ),
+        findMany: vi.fn(async () => (projected ? [{ jobId: "delete-1" }] : [])),
+        create: vi.fn(async () => {
+          projected = true;
+        }),
+      },
+      buildDataDeletionHistory: {
+        create: createHistory,
+        deleteMany: vi.fn(async (query?: unknown) => ({
+          count: query ? 0 : history.splice(0).length,
+        })),
+        findMany: vi.fn(async () => [...history]),
+      },
+      worktree: { findMany: vi.fn().mockResolvedValue([]) },
+    };
+    getPrismaClient.mockResolvedValue({
+      ...prisma,
+      $transaction: async (callback: (transaction: typeof prisma) => unknown) =>
+        callback(prisma),
+    });
+    const service = new BuildDataService({
+      registerCompletionHandler: vi.fn(),
+    } as unknown as AgentControlService);
+
+    const snapshot = await service.getCollection(collection.id);
+
+    expect(snapshot?.entries).toEqual([]);
+    expect((await service.history()).items).toEqual([
+      expect.objectContaining({
+        entryKind: "GRADLE_PROJECT",
+        folderName: "Android app",
+        jobId: "delete-1",
+        source: "USER",
+      }),
+    ]);
+
+    await expect(service.clearHistory()).resolves.toBe(1);
+    prisma.buildDataDeleteProjection.findUnique.mockClear();
+    await service.getCollection(collection.id);
+    expect((await service.history()).items).toEqual([]);
+    expect(createHistory).toHaveBeenCalledTimes(1);
+    expect(prisma.buildDataDeleteProjection.findUnique).not.toHaveBeenCalled();
   });
 
   test("records malformed delete results as invalid projections without retrying", async () => {

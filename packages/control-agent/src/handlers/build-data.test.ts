@@ -26,6 +26,7 @@ import {
 } from "vitest";
 
 import { captureCommand } from "../capture-command.js";
+import { parseBuildDataSizeResult } from "@ai-development-environment/agent-contract/build-data";
 import { parseAgentDiskSpaceReport } from "@ai-development-environment/agent-contract/disk-space";
 import {
   collectAgentDiskSpace,
@@ -254,6 +255,127 @@ describe("Build Data agent handlers", () => {
         code: "ENOENT",
       });
     expect(await readFile(retained, "utf8")).toBe("tracked");
+  });
+
+  test("cleans only owned Gradle data in a real Git checkout", async () => {
+    const { captureCommand: runCommand } = await vi.importActual<
+      typeof import("../capture-command.js")
+    >("../capture-command.js");
+    capture.mockImplementation(runCommand);
+    const directory = await realpath(await temporaryDirectory());
+    const worktreePath = join(directory, "checkout");
+    const gitDirectory = join(worktreePath, ".git");
+    const builds = join(directory, "Builds");
+    const worktreeId = "worktree-android";
+    const rootPath = join(builds, ".android-gradle", worktreeId);
+    const path = join(
+      rootPath,
+      createHash("sha256").update(".").digest("hex").slice(0, 16),
+    );
+    const generated = join(worktreePath, "app", "build", "outputs", "apk");
+    const tracked = join(worktreePath, "tracked", "build", "outputs", "apk");
+    const unignored = join(worktreePath, "other", "build", "outputs", "apk");
+    const artifact = join(builds, "build-123");
+    const shared = join(homedir(), ".gradle", "caches");
+    await Promise.all(
+      [path, generated, tracked, unignored, artifact, shared].map((folder) =>
+        mkdir(folder, { recursive: true }),
+      ),
+    );
+    const git = (args: string[]) =>
+      runCommand({
+        command: "git",
+        args,
+        cwd: worktreePath,
+        timeoutMs: 5_000,
+        signal: signal(),
+      });
+    expect(await git(["init", "--quiet", "--template="])).toMatchObject({
+      exitCode: 0,
+    });
+    const emptyExcludes = join(directory, "git-excludes");
+    await writeFile(emptyExcludes, "");
+    expect(
+      await git(["config", "--local", "core.excludesFile", emptyExcludes]),
+    ).toMatchObject({ exitCode: 0 });
+    const trackedFile = join(tracked, "checked-in.apk");
+    const unignoredFile = join(unignored, "unignored.apk");
+    const exportedApk = join(artifact, "exported.apk");
+    const sharedCache = join(shared, "dependency.jar");
+    await Promise.all([
+      writeFile(
+        join(worktreePath, ".gitignore"),
+        "/app/build/\n/tracked/build/\n",
+      ),
+      writeFile(join(generated, "generated.apk"), Buffer.alloc(4096)),
+      writeFile(trackedFile, "tracked"),
+      writeFile(unignoredFile, "unignored"),
+      writeFile(exportedApk, "exported"),
+      writeFile(sharedCache, "shared"),
+      writeFile(
+        join(path, ".aide-android-gradle.json"),
+        JSON.stringify({
+          worktreeId,
+          worktreePath,
+          checkoutIdentity: await gradleCheckoutIdentity(gitDirectory),
+          projectPath: ".",
+          modules: [":app", ":tracked", ":other"],
+        }),
+      ),
+    ]);
+    expect(
+      await git([
+        "add",
+        "--force",
+        "--",
+        "tracked/build/outputs/apk/checked-in.apk",
+      ]),
+    ).toMatchObject({ exitCode: 0 });
+
+    const report = await scanBuildData(
+      {
+        mode: "RELATIVE",
+        path: "DerivedData",
+        managedRoot: join(builds, ".worktree-derived-data"),
+        worktrees: [],
+      },
+      10_000,
+      signal(),
+      log,
+    );
+    expect(report).toMatchObject({
+      entries: [
+        { kind: "GRADLE_PROJECT", path, rootPath, workspacePath: worktreePath },
+      ],
+      warnings: [],
+    });
+
+    const target = { path, rootPath, gitDirectory };
+    const cacheOnlyResult = parseBuildDataSizeResult(
+      await sizeBuildData(
+        { targets: [{ ...target, cacheOnly: true }] },
+        10_000,
+        signal(),
+        log,
+      ),
+    );
+    const linkedResult = parseBuildDataSizeResult(
+      await sizeBuildData({ targets: [target] }, 10_000, signal(), log),
+    );
+    expect(linkedResult.sizes[0]!.error).toBeNull();
+    expect(linkedResult.sizes[0]!.sizeBytes).toBeGreaterThan(
+      cacheOnlyResult.sizes[0]!.sizeBytes!,
+    );
+
+    expect(
+      await deleteBuildData({ targets: [target] }, 10_000, signal(), log),
+    ).toMatchObject({ deleted: [{ path, deleted: true, error: null }] });
+    await expect(lstat(path)).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(lstat(generated)).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(readFile(trackedFile, "utf8")).resolves.toBe("tracked");
+    await expect(readFile(unignoredFile, "utf8")).resolves.toBe("unignored");
+    await expect(readFile(exportedApk, "utf8")).resolves.toBe("exported");
+    await expect(readFile(sharedCache, "utf8")).resolves.toBe("shared");
   });
 
   const checkouts = test.each([
