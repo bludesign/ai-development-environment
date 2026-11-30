@@ -465,6 +465,9 @@ export async function seedBuilds(prisma: PrismaClient): Promise<void> {
   });
 
   // Successful archive build with artifacts, a report, a deployment and an export.
+  const cleanupLog = Buffer.from(
+    "[Cleanup] Process group 7412 (leader absent): PID 7413 swiftlint (marker match: no).\r\n",
+  );
   await prisma.build.create({
     data: {
       id: ids.builds.archive,
@@ -479,9 +482,15 @@ export async function seedBuilds(prisma: PrismaClient): Promise<void> {
       action: "ARCHIVE",
       destinationType: "PHYSICAL_DEVICE",
       destinationJson: JSON.stringify(ARCHIVE_DESTINATION),
-      snapshotJson: JSON.stringify(
-        buildSnapshot({ action: "ARCHIVE", destination: ARCHIVE_DESTINATION }),
-      ),
+      snapshotJson: JSON.stringify({
+        ...buildSnapshot({
+          action: "ARCHIVE",
+          destination: ARCHIVE_DESTINATION,
+        }),
+        warnings: [
+          "The agent could not verify process ownership during cleanup. See the Cleanup entry in the build log for process details.",
+        ],
+      }),
       commandSummary:
         "xcodebuild archive -workspace AcmeApp.xcworkspace -scheme AcmeApp -configuration Release",
       artifactDirectory: `${BUILDS_DIR}/${ids.builds.archive}`,
@@ -620,6 +629,17 @@ export async function seedBuilds(prisma: PrismaClient): Promise<void> {
             ),
             byteLength: 24,
             createdAt: hoursAgo(3),
+          },
+          {
+            id: "log-archive-cleanup",
+            scope: "CLEANUP",
+            scopeId: "job-ios-archive",
+            sequence: 0,
+            phase: "CLEANUP",
+            stream: "SYSTEM",
+            dataBase64: cleanupLog.toString("base64"),
+            byteLength: cleanupLog.byteLength,
+            createdAt: minutesAgo(179),
           },
         ],
       },

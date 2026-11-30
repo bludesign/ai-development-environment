@@ -27,6 +27,7 @@ export type IosDeviceRecord = {
   maskedUdid: string;
   displayName: string;
   product: string | null;
+  productName: string | null;
   osVersion: string | null;
   platform: string;
   status: IosDeviceStatus;
@@ -48,6 +49,7 @@ export type IosDeviceSummary = Pick<
   | "maskedUdid"
   | "displayName"
   | "product"
+  | "productName"
   | "osVersion"
   | "platform"
   | "status"
@@ -75,7 +77,7 @@ export type IosDeviceFirmware = {
 };
 
 export const IOS_DEVICE_LIST_FIELDS = `
-  id maskedUdid displayName product osVersion platform status appleStatus
+  id maskedUdid displayName product productName osVersion platform status appleStatus
   registeredAt lastSeenAt lastIpAddress createdAt updatedAt
 `;
 
@@ -98,7 +100,7 @@ export type IosDeviceSettings = {
 };
 
 export const IOS_DEVICE_FIELDS = `
-  id udid maskedUdid displayName product osVersion platform status
+  id udid maskedUdid displayName product productName osVersion platform status
   appleDeviceId appleStatus registrationError registeredAt lastSeenAt
   lastIpAddress createdAt updatedAt
   enrollments {

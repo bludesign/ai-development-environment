@@ -134,6 +134,46 @@ export type DsymFilter = {
   uuid?: string | null;
 };
 
+export function crashReportWhere(
+  filter: CrashReportFilter,
+): Prisma.CrashReportWhereInput {
+  const where: Prisma.CrashReportWhereInput = {};
+  const search = filter.search?.trim().toLowerCase();
+  if (search) where.searchText = { contains: search };
+  if (filter.status) where.status = filter.status;
+  if (filter.kind === "DISK_WRITES") where.format = DISK_WRITES_FORMAT;
+  if (filter.kind === "CRASH") where.format = { not: DISK_WRITES_FORMAT };
+  if (filter.bundleId) where.bundleId = filter.bundleId;
+  if (filter.appVersion) where.appVersion = filter.appVersion;
+  if (filter.signature) where.signature = filter.signature;
+  return where;
+}
+
+export function dsymWhere(filter: DsymFilter): Prisma.DsymWhereInput {
+  const where: Prisma.DsymWhereInput = { upload: { status: "READY" } };
+  const and: Prisma.DsymWhereInput[] = [];
+  const search = filter.search?.trim().toLowerCase();
+  if (search) and.push({ searchText: { contains: search } });
+  if (filter.buildId) {
+    and.push({
+      upload: {
+        OR: [{ buildId: filter.buildId }, { linkedBuildId: filter.buildId }],
+      },
+    });
+  }
+  if (filter.projectName) {
+    and.push({ upload: { projectName: filter.projectName } });
+  }
+  if (filter.uuid) {
+    const uuid = filter.uuid.replaceAll("-", "").toUpperCase();
+    and.push({ slices: { some: { uuid } } });
+  }
+  const combined: Prisma.DsymWhereInput = and.length
+    ? { AND: [where, ...and] }
+    : where;
+  return combined;
+}
+
 type Cursor = { createdAt: string; id: string };
 
 function encodeCursor(row: { createdAt: Date; id: string }): string {
@@ -882,15 +922,7 @@ export class CrashesService {
     after?: string | null,
   ) {
     const prisma = await getPrismaClient();
-    const where: Prisma.CrashReportWhereInput = {};
-    const search = filter.search?.trim().toLowerCase();
-    if (search) where.searchText = { contains: search };
-    if (filter.status) where.status = filter.status;
-    if (filter.kind === "DISK_WRITES") where.format = DISK_WRITES_FORMAT;
-    if (filter.kind === "CRASH") where.format = { not: DISK_WRITES_FORMAT };
-    if (filter.bundleId) where.bundleId = filter.bundleId;
-    if (filter.appVersion) where.appVersion = filter.appVersion;
-    if (filter.signature) where.signature = filter.signature;
+    const where = crashReportWhere(filter);
     const cursor = decodeCursor(after);
     const size = pageSize(first);
     const [rows, totalCount, matchingCount] = await Promise.all([
@@ -1044,27 +1076,7 @@ export class CrashesService {
     after?: string | null,
   ) {
     const prisma = await getPrismaClient();
-    const where: Prisma.DsymWhereInput = { upload: { status: "READY" } };
-    const and: Prisma.DsymWhereInput[] = [];
-    const search = filter.search?.trim().toLowerCase();
-    if (search) and.push({ searchText: { contains: search } });
-    if (filter.buildId) {
-      and.push({
-        upload: {
-          OR: [{ buildId: filter.buildId }, { linkedBuildId: filter.buildId }],
-        },
-      });
-    }
-    if (filter.projectName) {
-      and.push({ upload: { projectName: filter.projectName } });
-    }
-    if (filter.uuid) {
-      const uuid = filter.uuid.replaceAll("-", "").toUpperCase();
-      and.push({ slices: { some: { uuid } } });
-    }
-    const combined: Prisma.DsymWhereInput = and.length
-      ? { AND: [where, ...and] }
-      : where;
+    const combined = dsymWhere(filter);
     const cursor = decodeCursor(after);
     const size = pageSize(first);
     const [rows, totalCount, matchingCount] = await Promise.all([
@@ -1074,7 +1086,7 @@ export class CrashesService {
         orderBy: [{ createdAt: "desc" }, { id: "desc" }],
         take: size + 1,
       }),
-      prisma.dsym.count({ where }),
+      prisma.dsym.count({ where: dsymWhere({}) }),
       prisma.dsym.count({ where: combined }),
     ]);
     const nodes = rows.slice(0, size);
@@ -1254,20 +1266,32 @@ export class CrashesService {
   async deleteDsyms(ids: string[]) {
     if (!ids.length) return 0;
     const prisma = await getPrismaClient();
-    const dsyms = await prisma.dsym.findMany({
-      where: { id: { in: ids } },
-      select: { id: true, uploadId: true, dwarfPath: true },
-    });
-    await prisma.dsym.deleteMany({
-      where: { id: { in: dsyms.map((dsym) => dsym.id) } },
-    });
+    const { dsyms, emptyUploads, count } = await prisma.$transaction(
+      async (transaction) => {
+        const dsyms = await transaction.dsym.findMany({
+          where: { id: { in: ids } },
+          select: { id: true, uploadId: true, dwarfPath: true },
+        });
+        const { count } = await transaction.dsym.deleteMany({
+          where: { id: { in: dsyms.map((dsym) => dsym.id) } },
+        });
+        const emptyUploads = await transaction.dsymUpload.findMany({
+          where: {
+            id: { in: [...new Set(dsyms.map((dsym) => dsym.uploadId))] },
+            dsyms: { none: {} },
+          },
+          select: { id: true, storageDirectory: true, stagingPath: true },
+        });
+        if (emptyUploads.length) {
+          await transaction.dsymUpload.deleteMany({
+            where: { id: { in: emptyUploads.map((upload) => upload.id) } },
+          });
+        }
+        return { dsyms, emptyUploads, count };
+      },
+    );
     for (const dsym of dsyms) await removeCrashData(dsymFolder(dsym.dwarfPath));
-    for (const uploadId of new Set(dsyms.map((dsym) => dsym.uploadId))) {
-      const remaining = await prisma.dsym.count({ where: { uploadId } });
-      if (remaining) continue;
-      const upload = await prisma.dsymUpload.delete({
-        where: { id: uploadId },
-      });
+    for (const upload of emptyUploads) {
       await removeCrashData(upload.storageDirectory);
       await removeCrashData(upload.stagingPath);
     }
@@ -1276,7 +1300,7 @@ export class CrashesService {
       dsyms.map((dsym) => dsym.id),
     );
     this.publishCrashes("UPDATED", []);
-    return dsyms.length;
+    return count;
   }
 
   async deleteDsymUpload(id: string) {

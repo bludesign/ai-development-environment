@@ -38,6 +38,20 @@ export async function seedDevices(prisma: PrismaClient): Promise<void> {
     },
   });
 
+  await prisma.iosDevice.create({
+    data: {
+      id: "device-iphone-duo",
+      udid: "00008150-000C3D4E5F607182",
+      displayName: "Acme Device Lab",
+      product: "iPhone19,4",
+      osVersion: "iOS 27.1",
+      platform: "IOS",
+      status: "PENDING",
+      lastSeenAt: hoursAgo(4),
+      createdAt: hoursAgo(4),
+    },
+  });
+
   await prisma.iosDeviceEnrollment.create({
     data: {
       id: "device-enrollment-iphone",

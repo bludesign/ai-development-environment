@@ -2,7 +2,7 @@ import { executionEnvironment } from "../execution-recovery.js";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
-import type { OpenCodeClient } from "@opencode/client";
+import { isSessionNotFoundError, type OpenCodeClient } from "@opencode/client";
 import {
   parseRunQuestionField,
   runFormAnswers,
@@ -734,15 +734,90 @@ export class OpenCodeAdapter implements ProviderAdapter {
     };
   }
 
-  async delete(nativeId: string, cwd: string): Promise<void> {
+  async assertInactive(nativeId: string, cwd: string): Promise<void> {
     const { client } = await this.runtime.client();
-    const session = await client.session.get(
-      { sessionID: nativeId },
-      requestOptions(),
+    await this.inactiveSessionExists(client, nativeId, cwd);
+  }
+
+  private async inactiveSessionExists(
+    client: OpenCodeClient,
+    nativeId: string,
+    cwd: string,
+  ): Promise<boolean> {
+    const clients = [
+      client,
+      ...(await Promise.all(
+        [...this.isolated].map(
+          async (runtime) => (await runtime.client()).client,
+        ),
+      )),
+    ];
+    const shared = await sharedOpenCodeClient(true);
+    if (shared) clients.push(shared);
+    const activity = await Promise.all(
+      clients.map((service) => service.session.active(requestOptions())),
     );
+    for (const running of activity) {
+      if (!running || typeof running !== "object" || Array.isArray(running))
+        throw new Error("OpenCode returned an invalid active session list");
+      if (Object.hasOwn(running, nativeId))
+        throw new Error(
+          "The OpenCode session is active. Its history was kept.",
+        );
+    }
+
+    // The persisted busy/idle times also cover activity from another runtime.
+    const session = await client.session
+      .get({ sessionID: nativeId }, requestOptions())
+      .catch((error: unknown) => {
+        if (isSessionNotFoundError(error) && error.sessionID === nativeId)
+          return null;
+        throw error;
+      });
+    if (session === null) return false;
     if (resolve(session.location.directory) !== resolve(cwd))
       throw new Error("OpenCode session belongs to a different worktree");
-    await client.session.remove({ sessionID: nativeId }, requestOptions());
+    const { busy, idle } = session.time;
+    if (
+      idle === undefined ||
+      !Number.isFinite(idle) ||
+      (busy !== undefined && (!Number.isFinite(busy) || busy >= idle))
+    )
+      throw new Error(
+        "Cannot verify that the OpenCode session is idle. Its history was kept.",
+      );
+    return true;
+  }
+
+  async delete(
+    nativeId: string,
+    cwd: string,
+    finishedOnly = false,
+  ): Promise<void> {
+    const { client } = await this.runtime.client();
+    if (finishedOnly) {
+      if (!(await this.inactiveSessionExists(client, nativeId, cwd))) {
+        this.hydrationCache.delete(nativeId);
+        return;
+      }
+    } else {
+      const session = await client.session.get(
+        { sessionID: nativeId },
+        requestOptions(),
+      );
+      if (resolve(session.location.directory) !== resolve(cwd))
+        throw new Error("OpenCode session belongs to a different worktree");
+    }
+    try {
+      await client.session.remove({ sessionID: nativeId }, requestOptions());
+    } catch (error) {
+      if (
+        !finishedOnly ||
+        !isSessionNotFoundError(error) ||
+        error.sessionID !== nativeId
+      )
+        throw error;
+    }
     this.hydrationCache.delete(nativeId);
   }
   private async migrationReady(client: OpenCodeClient): Promise<void> {

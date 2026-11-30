@@ -202,6 +202,20 @@ test.describe("app screenshots", () => {
           }),
         ).toBeEnabled({ timeout: 30_000 });
       }
+      if (route.name === "build-detail") {
+        await expect(page.getByTestId("build-summary")).toContainText(
+          "Succeeded",
+        );
+        await expect(
+          page.getByRole("alert").filter({
+            hasText:
+              "The agent could not verify process ownership during cleanup. See the Cleanup entry in the build log for process details.",
+          }),
+        ).toBeVisible();
+        await expect(page.locator(".xterm-rows").first()).toContainText(
+          "swiftlint",
+        );
+      }
       if (route.scrollTo) {
         await scrollToLazyTarget(
           page,
@@ -389,6 +403,26 @@ test.describe("app screenshots", () => {
         await expect(
           page.getByText("Simulator operation result", { exact: true }),
         ).toBeVisible();
+      }
+      if (route.deviceSelection) {
+        for (const name of ["Acme Device Lab", "Acme QA iPhone"]) {
+          await page
+            .getByRole("checkbox", { name: `Select ${name}`, exact: true })
+            .click();
+        }
+        await expect(
+          page.getByRole("button", { name: "Export selected TSV (2)" }),
+        ).toBeEnabled();
+      }
+      if (route.cleanupDays) {
+        await page.getByRole("button", { name: "Delete older than…" }).click();
+        const sheet = page.getByRole("dialog");
+        await sheet
+          .getByRole("spinbutton", { name: "Number of days" })
+          .fill(String(route.cleanupDays));
+        await expect(
+          sheet.getByRole("button", { name: /^Delete [1-9][0-9]* records?$/ }),
+        ).toBeEnabled();
       }
       if (route.simulatorSelection) {
         await page.getByRole("button", { name: "Edit", exact: true }).click();

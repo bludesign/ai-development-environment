@@ -1,4 +1,35 @@
 {
+  "ageCleanup": {
+    "action": "Ältere Einträge löschen…",
+    "days": "Anzahl der Tage",
+    "invalid": "Gib eine positive ganze Anzahl von Tagen ein.",
+    "filters": "Aktuelle Filter",
+    "all": "Alle Einträge in dieser Ansicht",
+    "stale": "Die passenden Einträge haben sich geändert. Prüfe die aktualisierte Vorschau vor dem Löschen.",
+    "deleted": "{count, plural, one {# Eintrag gelöscht.} other {# Einträge gelöscht.}}",
+    "queued": "{count, plural, one {# Lauf zum Löschen des nativen Verlaufs vorgemerkt.} other {# Läufe zum Löschen des nativen Verlaufs vorgemerkt.}}",
+    "failed": "{count, plural, one {# Löschung fehlgeschlagen.} other {# Löschungen fehlgeschlagen.}}",
+    "close": "Schließen",
+    "excluded": "{count, plural, one {# geschützter Eintrag ausgeschlossen.} other {# geschützte Einträge ausgeschlossen.}}",
+    "loading": "Vorschau wird geladen…",
+    "retry": "Vorschau aktualisieren",
+    "matching": "{count, plural, =0 {Keine passenden Einträge} one {# passender Eintrag} other {# passende Einträge}}",
+    "before": "Vor dem",
+    "sources": "Konsolenprotokolle: {console} · Analyseereignisse: {analytics}",
+    "more": "Mehr laden",
+    "cancel": "Abbrechen",
+    "delete": "{count, plural, one {# Eintrag löschen} other {# Einträge löschen}}",
+    "description": {
+      "BUILDS": "Prüfe beendete Builds anhand des Erstellungsdatums. Beim Löschen werden Einträge und Build-Ordner entfernt.",
+      "ANALYTICS_EVENTS": "Prüfe Analyseereignisse anhand der Ereigniszeit des Clients. Trennmarken bleiben erhalten.",
+      "CONSOLE_LOGS": "Prüfe Konsolenprotokolle anhand der Ereigniszeit des Clients. Trennmarken bleiben erhalten.",
+      "UNIFIED": "Prüfe Konsolenprotokolle und Analyseereignisse anhand der Ereigniszeit des Clients. Trennmarken bleiben erhalten.",
+      "CRASHES": "Prüfe Absturzberichte anhand des Upload-Datums. Beim Löschen werden auch nicht mehr referenzierte Berichtsdateien entfernt.",
+      "DSYMS": "Prüfe indizierte dSYM-Bundles anhand des Upload-Datums. Bereits symbolisierte Absturzberichte behalten ihre Symbole.",
+      "SESSIONS": "Prüfe beendete Sitzungen anhand des Erstellungsdatums. Ihr nativer Verlauf wird ebenfalls gelöscht.",
+      "PLANS": "Prüfe beendete Pläne anhand des Erstellungsdatums. Ihr nativer Verlauf wird ebenfalls gelöscht."
+    }
+  },
   "metadata": {
     "title": "AI Development Environment",
     "description": "Eine auf künstliche Intelligenz ausgerichtete Entwicklungsumgebung."
@@ -5125,6 +5156,15 @@
     "runFailed": "Der Build konnte auf diesem Ziel nicht ausgeführt werden."
   },
   "devices": {
+    "selectAll": "Alle sichtbaren Geräte auswählen",
+    "selectDevice": "{name} auswählen",
+    "exportSelected": "Auswahl als TSV exportieren ({count})",
+    "deleteSelected": "Auswahl löschen ({count})",
+    "deleteSelectedTitle": "Ausgewählte Geräte löschen ({count})?",
+    "deleteSelectedDescription": "Die ausgewählten lokalen Geräte werden mit ihren Registrierungsversuchen und ihrem IP-Verlauf gelöscht. Apple behält die Geräteregistrierungen bei.",
+    "registeringSelection": "Warte, bis die Registrierung bei Apple abgeschlossen ist, oder hebe die Auswahl der gerade registrierten Geräte auf, um die übrigen zu löschen.",
+    "rejectedSelection": "Abgelehnte Geräte sind vom TSV-Export für Apple ausgeschlossen.",
+    "exportFailed": "Der TSV-Export ist fehlgeschlagen (HTTP {status}).",
     "title": "Geräte",
     "description": "iPhones und iPads registrieren, ihren Verbindungsverlauf prüfen und freigegebene Geräte bei Apple anmelden.",
     "export": "Apple-TSV exportieren",

@@ -3,6 +3,7 @@
 // (Claude Code, Codex); OpenCode stores messages as separate blobs and has no
 // single file to return.
 export const RUN_SESSION_READ_JOB_KIND = "runs.session.read";
+export const DELETE_FINISHED_NATIVE_COMMAND = "DELETE_NATIVE_IF_FINISHED";
 
 export const RUN_SESSION_FILE_PROVIDERS = ["CLAUDE", "CODEX"] as const;
 export type RunSessionFileProvider =

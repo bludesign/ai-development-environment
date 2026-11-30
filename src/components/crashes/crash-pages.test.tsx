@@ -152,7 +152,8 @@ test("filters dSYMs by the build in the address and links the build", async () =
     ],
   } as never);
   render(<DsymsPage />);
-  expect(await screen.findByText("CrashDemo.dSYM")).toBeTruthy();
+  const row = (await screen.findByText("CrashDemo.dSYM")).closest("tr");
+  expect(row?.querySelector("time")?.dateTime).toBe(upload.createdAt);
   expect(request.mock.calls[0]![1]).toMatchObject({
     filter: { buildId: "build-1" },
   });

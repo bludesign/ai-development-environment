@@ -158,7 +158,9 @@ export interface ProviderAdapter {
     input: ProviderStartInput,
     callbacks: ProviderCallbacks,
   ): Promise<ProviderHandle>;
-  delete(nativeId: string, cwd: string): Promise<void>;
+  delete(nativeId: string, cwd: string, finishedOnly?: boolean): Promise<void>;
+  /** Throws if the provider is active or its current activity cannot be verified. */
+  assertInactive(nativeId: string, cwd: string): Promise<void>;
   discover(worktrees: ProviderImportWorktree[]): Promise<ProviderImportedRun[]>;
   close?(): Promise<void>;
 }

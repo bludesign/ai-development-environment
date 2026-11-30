@@ -17,6 +17,14 @@ const files = vi.hoisted(() => ({
   readClaudeTranscript: vi.fn(),
   stat: vi.fn(),
 }));
+const cli = vi.hoisted(() => ({ execute: vi.fn(), lookup: vi.fn() }));
+vi.mock("node:child_process", async (original) => ({
+  ...(await original<typeof import("node:child_process")>()),
+  execFile: Object.assign(vi.fn(), {
+    [Symbol.for("nodejs.util.promisify.custom")]: cli.execute,
+  }),
+}));
+vi.mock("../executable-lookup.js", () => ({ findExecutable: cli.lookup }));
 vi.mock("../execution-recovery.js", () => ({
   executionEnvironment: () => sdk.executionEnv,
   spawnExecutionProcess: sdk.gatedSpawn,
@@ -72,6 +80,122 @@ afterEach(() => {
 });
 
 describe("Claude session info", () => {
+  test("checks the native IDs of interactive and background sessions across directories", async () => {
+    const foreground = "1a000000-0000-4000-8000-000000000001";
+    const blocked = "1a000000-0000-4000-8000-000000000002";
+    const idle = "1a000000-0000-4000-8000-000000000003";
+    const stopped = "1a000000-0000-4000-8000-000000000004";
+    cli.lookup.mockReturnValue("/bin/claude");
+    cli.execute.mockResolvedValue({
+      stderr: "",
+      stdout: JSON.stringify([
+        { kind: "interactive", cwd: "/other", sessionId: foreground },
+        {
+          kind: "background",
+          id: "short-job-id",
+          state: "blocked",
+          sessionId: blocked,
+        },
+        {
+          kind: "background",
+          state: "done",
+          pid: 12345,
+          status: "idle",
+          sessionId: idle,
+        },
+        { kind: "background", state: "stopped", sessionId: stopped },
+      ]),
+    });
+    const adapter = new ClaudeAdapter();
+    for (const sessionId of [foreground.toUpperCase(), blocked, idle])
+      await expect(
+        adapter.assertInactive(sessionId, "/workspace"),
+      ).rejects.toThrow("still active");
+    await expect(
+      adapter.assertInactive(stopped, "/workspace"),
+    ).resolves.toBeUndefined();
+    expect(cli.execute).toHaveBeenCalledWith(
+      "/bin/claude",
+      ["agents", "--json", "--all"],
+      expect.objectContaining({ cwd: "/workspace" }),
+    );
+  });
+
+  test("keeps the history when the Claude CLI cannot identify active sessions", async () => {
+    const adapter = new ClaudeAdapter();
+    await expect(
+      adapter.assertInactive("target", "/workspace"),
+    ).rejects.toThrow("unavailable");
+    cli.lookup.mockReturnValue("/bin/claude");
+    cli.execute.mockRejectedValueOnce(new Error("unsupported command"));
+    await expect(
+      adapter.assertInactive("target", "/workspace"),
+    ).rejects.toThrow("Could not read");
+    for (const stdout of [
+      "",
+      "{}",
+      '[{"kind":"background","id":"short-id"}]',
+      '[{"kind":"interactive","sessionId":"invalid"}]',
+      "[null]",
+    ]) {
+      cli.execute.mockResolvedValueOnce({ stdout, stderr: "" });
+      await expect(
+        adapter.assertInactive("target", "/workspace"),
+      ).rejects.toThrow();
+    }
+    cli.execute.mockResolvedValueOnce({
+      stdout: "[]",
+      stderr: "Could not read session registry",
+    });
+    await expect(
+      adapter.assertInactive("target", "/workspace"),
+    ).rejects.toThrow("Could not read");
+    cli.execute.mockResolvedValueOnce({ stdout: "[]", stderr: "" });
+    await expect(
+      adapter.assertInactive("target", "/workspace"),
+    ).resolves.toBeUndefined();
+  });
+
+  test("checks again before guarded removal and preserves manual deletion", async () => {
+    const id = "1a000000-0000-4000-8000-000000000001";
+    const adapter = new ClaudeAdapter();
+    cli.lookup.mockReturnValue("/bin/claude");
+    cli.execute.mockResolvedValueOnce({ stdout: "[]", stderr: "" });
+    await adapter.assertInactive(id, "/workspace");
+    cli.execute.mockResolvedValueOnce({
+      stdout: JSON.stringify([{ kind: "interactive", sessionId: id }]),
+      stderr: "",
+    });
+    await expect(adapter.delete(id, "/workspace", true)).rejects.toThrow(
+      "still active",
+    );
+    expect(sdk.deleteSession).not.toHaveBeenCalled();
+    await adapter.delete(id, "/workspace");
+    expect(cli.execute).toHaveBeenCalledTimes(2);
+    expect(sdk.deleteSession).toHaveBeenCalledWith(id, { dir: "/workspace" });
+  });
+
+  test("accepts the SDK's missing transcript result only for guarded deletions", async () => {
+    cli.lookup.mockReturnValue("/bin/claude");
+    cli.execute.mockResolvedValue({ stdout: "[]", stderr: "" });
+    const id = "1a000000-0000-4000-8000-000000000001";
+    const adapter = new ClaudeAdapter();
+    const missing = new Error(
+      `Session ${id} not found in project directory for /workspace`,
+    );
+    sdk.deleteSession.mockRejectedValue(missing);
+    await expect(
+      adapter.delete(id, "/workspace", true),
+    ).resolves.toBeUndefined();
+    await expect(adapter.delete(id, "/workspace")).rejects.toBe(missing);
+    sdk.deleteSession.mockRejectedValueOnce(
+      new Error("Subagent directory not found"),
+    );
+    await expect(adapter.delete(id, "/workspace", true)).rejects.toThrow(
+      "Subagent directory",
+    );
+  });
+
   test("forwards child tools and text without completing or renaming the root session", async () => {
     const childTool = {
       type: "assistant",

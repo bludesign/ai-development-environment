@@ -793,6 +793,7 @@ export class BuildDataService {
       }
     }
 
+    const deleteJobsToProject: LoadedCollection["jobs"] = [];
     for (const job of collection.jobs) {
       if (job.kind === BUILD_DATA_SIZE_JOB_KIND && job.status === "SUCCEEDED") {
         try {
@@ -827,22 +828,27 @@ export class BuildDataService {
         job.kind === BUILD_DATA_DELETE_JOB_KIND &&
         job.status === "SUCCEEDED"
       ) {
+        let result;
         try {
-          for (const deletion of parseBuildDataDeleteResult(
-            parseResult(job.resultJson),
-          ).deleted) {
-            const id = entryId(job.agentId, deletion.path);
-            const view = views.get(id);
-            if (!view) continue;
-            if (deletion.deleted && !includeDeleted) views.delete(id);
-            else view.error = deletion.error;
-          }
+          result = parseBuildDataDeleteResult(parseResult(job.resultJson));
         } catch (error) {
           applyOperationError(
             views,
             job,
             invalidOperationResultError(BUILD_DATA_DELETE_JOB_KIND, error),
           );
+          continue;
+        }
+
+        if (!includeDeleted && result.deleted.some((item) => item.deleted)) {
+          deleteJobsToProject.push(job);
+        }
+        for (const deletion of result.deleted) {
+          const id = entryId(job.agentId, deletion.path);
+          const view = views.get(id);
+          if (!view) continue;
+          if (deletion.deleted && !includeDeleted) views.delete(id);
+          else view.error = deletion.error;
         }
       }
       if (job.status === "QUEUED" || job.status === "RUNNING") {
@@ -878,6 +884,18 @@ export class BuildDataService {
         } catch {
           // Job payloads were validated at creation time.
         }
+      }
+    }
+    // Completion persists the job result before projecting history. Commit
+    // the history before a reader can observe the deletion in the collection.
+    if (deleteJobsToProject.length) {
+      const projections = await prisma.buildDataDeleteProjection.findMany({
+        where: { jobId: { in: deleteJobsToProject.map((job) => job.id) } },
+        select: { jobId: true },
+      });
+      const projectedJobIds = new Set(projections.map(({ jobId }) => jobId));
+      for (const job of deleteJobsToProject) {
+        if (!projectedJobIds.has(job.id)) await this.projectDeletion(job);
       }
     }
     const visible = [...views.values()];

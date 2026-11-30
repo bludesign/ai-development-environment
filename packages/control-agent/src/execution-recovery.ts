@@ -15,7 +15,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { configPath } from "./config.js";
 import type { ProcessResult } from "./process-runner.js";
 
@@ -23,12 +23,31 @@ export type ExecutionCompletion = {
   status: "SUCCEEDED" | "FAILED" | "CANCELLED" | "TIMED_OUT";
   result: ProcessResult;
   error?: string;
+  cleanupDiagnostics?: Array<{
+    message: string;
+    createdAt: string;
+    fingerprint?: string;
+  }>;
+  uploadedCleanupDiagnostics?: number;
 };
 
 export class ProcessInspectionTimeoutError extends Error {
   constructor() {
     super("Process inspection timed out after 30 seconds");
     this.name = "ProcessInspectionTimeoutError";
+  }
+}
+
+export class UnverifiedProcessGroupError extends Error {
+  constructor(
+    readonly group: number,
+    readonly diagnostic: string,
+    readonly fingerprint: string = diagnostic,
+  ) {
+    super(
+      `Execution cleanup is not verified for process group ${group}; stop the original processes and recovery will retry`,
+    );
+    this.name = "UnverifiedProcessGroupError";
   }
 }
 
@@ -247,24 +266,95 @@ function liveMembers(group: number): ProcessEntry[] {
   );
 }
 
-function verifiedGroup(
+type GroupMember = { pid: number; markerMatch: "yes" | "no" | "unknown" };
+
+/** An unverified group retains the observations used for the ownership check. */
+function unverifiedMembers(
   group: number,
   marker: string,
   members: ProcessEntry[],
-): boolean {
+): GroupMember[] | undefined {
   const leader = members.find((entry) => entry.pid === group);
-  if (leader?.command.includes(`aide-execution:${marker}`)) return true;
-  const marked = processTable(true).filter(
-    (entry) =>
-      entry.group === group &&
-      entry.command.includes(`AIDE_EXECUTION_MARKER=${marker}`),
+  if (leader?.command.includes(`aide-execution:${marker}`)) return;
+  const inspected = new Map(
+    processTable(true)
+      .filter((entry) => entry.group === group)
+      .map((entry) => [entry.pid, entry.command]),
   );
-  return leader
-    ? marked.some((entry) => entry.pid === leader.pid)
-    : marked.length > 0 &&
-        members.every((member) =>
-          marked.some((entry) => entry.pid === member.pid),
-        );
+  const observations: GroupMember[] = members.map(({ pid, command }) => {
+    const withEnvironment = inspected.get(pid);
+    if (withEnvironment?.includes(`AIDE_EXECUTION_MARKER=${marker}`))
+      return { pid, markerMatch: "yes" };
+    // ps can omit either the entire process or its environment.
+    const markerMatch =
+      !withEnvironment || withEnvironment === command ? "unknown" : "no";
+    return { pid, markerMatch };
+  });
+  const verified = leader
+    ? observations.some(
+        ({ pid, markerMatch }) => pid === group && markerMatch === "yes",
+      )
+    : observations.every(({ markerMatch }) => markerMatch === "yes");
+  return verified ? undefined : observations;
+}
+
+function unverifiedGroupError(
+  group: number,
+  members: GroupMember[],
+): UnverifiedProcessGroupError {
+  // Name lookups can race process exit and ps can intermittently omit the
+  // environment. Use all members and the ownership decision for each PID.
+  const sorted = members.toSorted((a, b) => a.pid - b.pid);
+  const fingerprint = digest(
+    JSON.stringify([
+      group,
+      sorted.map(({ pid, markerMatch }) => [pid, markerMatch === "yes"]),
+    ]),
+  );
+  // Give precedence to the members that prevented verification. Emit names
+  // from a separate executable-only lookup; argv and environments can contain secrets.
+  const listed = [
+    ...sorted.filter(({ markerMatch }) => markerMatch !== "yes"),
+    ...sorted.filter(({ markerMatch }) => markerMatch === "yes"),
+  ].slice(0, 20);
+  const names = new Map<number, string>();
+  try {
+    const output = execFileSync(
+      "/bin/ps",
+      ["-p", listed.map(({ pid }) => pid).join(","), "-o", "pid=,pgid=,comm="],
+      {
+        encoding: "utf8",
+        timeout: 1_000,
+        maxBuffer: 128 * 1024,
+        stdio: ["ignore", "pipe", "ignore"],
+      },
+    );
+    for (const line of output.split("\n")) {
+      const match = /^\s*(\d+)\s+(\d+)\s+(.+)$/.exec(line);
+      if (match && Number(match[2]) === group) {
+        const name = basename(match[3]!.trim())
+          .replace(/[^\p{L}\p{N}_. +()-]/gu, "?")
+          .slice(0, 80);
+        if (name) names.set(Number(match[1]), name);
+      }
+    }
+  } catch {
+    // A failed or raced diagnostic lookup must not change the cleanup decision.
+  }
+  const leader = members.some(({ pid }) => pid === group)
+    ? "present"
+    : "absent";
+  const details = listed.map(
+    ({ pid, markerMatch }) =>
+      `PID ${pid} ${names.get(pid) ?? "unknown"} (marker match: ${markerMatch})`,
+  );
+  if (members.length > listed.length)
+    details.push(`${members.length - listed.length} more omitted`);
+  return new UnverifiedProcessGroupError(
+    group,
+    `Process group ${group} (leader ${leader}): ${details.join(", ")}.`,
+    fingerprint,
+  );
 }
 
 const delay = (ms: number, signal?: AbortSignal) =>
@@ -316,13 +406,12 @@ async function cleanupGroups(
     let members = liveMembers(group);
     if (!members.length) continue;
     const leader = members.find((entry) => entry.pid === group);
-    if (!verifiedGroup(group, journal.marker, members)) {
+    const unverified = unverifiedMembers(group, journal.marker, members);
+    if (unverified) {
       // A different leader proves that the original group ended and its id was
       // reused. Never signal that unrelated process.
       if (leader && journal.groups.includes(group)) continue;
-      throw new Error(
-        `Execution cleanup is not verified for process group ${group}; stop the original processes and recovery will retry`,
-      );
+      throw unverifiedGroupError(group, unverified);
     }
     try {
       process.kill(-group, "SIGTERM");
@@ -338,10 +427,8 @@ async function cleanupGroups(
       await delay(25, signal);
     if (members.length) {
       // Verify identity again before escalation; a PID can be reused meanwhile.
-      if (!verifiedGroup(group, journal.marker, members))
-        throw new Error(
-          `Execution process group ${group} changed identity before cleanup completed`,
-        );
+      const remaining = unverifiedMembers(group, journal.marker, members);
+      if (remaining) throw unverifiedGroupError(group, remaining);
       try {
         process.kill(-group, "SIGKILL");
       } catch (error) {
@@ -406,18 +493,21 @@ export async function withExecutionJournal<T>(
   }
 }
 
-/** A finished build survives a restart even when process inspection failed. */
-export function executionCompletion(
+function readExecutionJournal(
   identity: ExecutionIdentity,
-): ExecutionCompletion | undefined {
+): ExecutionJournal | undefined {
   let journal: ExecutionJournal;
   try {
     journal = JSON.parse(readFileSync(journalPath(identity), "utf8"));
   } catch (error) {
+    // A grant without a journal could not have started a user command.
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-    throw error;
+    throw new Error(
+      "Execution journal cannot be read; its claim remains protected",
+    );
   }
   if (
+    !journal ||
     journal.version !== 1 ||
     journal.agentId !== identity.agentId ||
     journal.jobId !== identity.jobId ||
@@ -428,7 +518,14 @@ export function executionCompletion(
     throw new Error(
       "Execution journal identity is invalid; its claim remains protected",
     );
-  const completion = journal.completion;
+  return journal;
+}
+
+/** A finished build survives a restart even when process inspection failed. */
+export function executionCompletion(
+  identity: ExecutionIdentity,
+): ExecutionCompletion | undefined {
+  const completion = readExecutionJournal(identity)?.completion;
   if (
     completion &&
     (!["SUCCEEDED", "FAILED", "CANCELLED", "TIMED_OUT"].includes(
@@ -441,7 +538,23 @@ export function executionCompletion(
       !(
         completion.result.exitCode === null ||
         Number.isInteger(completion.result.exitCode)
-      ))
+      ) ||
+      (completion.cleanupDiagnostics !== undefined &&
+        (!Array.isArray(completion.cleanupDiagnostics) ||
+          !completion.cleanupDiagnostics.every(
+            (entry) =>
+              typeof entry?.message === "string" &&
+              (entry.fingerprint === undefined ||
+                (typeof entry.fingerprint === "string" &&
+                  entry.fingerprint.length > 0)) &&
+              typeof entry.createdAt === "string" &&
+              Number.isFinite(Date.parse(entry.createdAt)),
+          ))) ||
+      (completion.uploadedCleanupDiagnostics !== undefined &&
+        (!Number.isInteger(completion.uploadedCleanupDiagnostics) ||
+          completion.uploadedCleanupDiagnostics < 0 ||
+          completion.uploadedCleanupDiagnostics >
+            (completion.cleanupDiagnostics?.length ?? 0))))
   )
     throw new Error(
       "Execution completion checkpoint is invalid; its claim remains protected",
@@ -449,35 +562,25 @@ export function executionCompletion(
   return completion;
 }
 
+/** Update recovery reporting without losing process groups or settlement state. */
+export function checkpointRecoveredCompletion(
+  identity: ExecutionIdentity,
+  completion: ExecutionCompletion,
+): void {
+  const journal = readExecutionJournal(identity);
+  if (!journal?.completion)
+    throw new Error("Build execution completion checkpoint is unavailable");
+  journal.completion = completion;
+  persist(journal);
+}
+
 /** Prove interrupted commands are gone before acknowledging their server grant. */
 export async function recoverExecution(
   identity: ExecutionIdentity,
   signal?: AbortSignal,
 ): Promise<void> {
-  let journal: ExecutionJournal;
-  try {
-    journal = JSON.parse(
-      readFileSync(journalPath(identity), "utf8"),
-    ) as ExecutionJournal;
-  } catch (error) {
-    // START is sent only after the journal exists and is fsynced. An interrupted
-    // grant without a journal has not started a user command.
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
-    throw new Error(
-      "Execution journal cannot be read; its claim remains protected",
-    );
-  }
-  if (
-    journal.version !== 1 ||
-    journal.agentId !== identity.agentId ||
-    journal.jobId !== identity.jobId ||
-    journal.executionToken !== identity.executionToken ||
-    journal.marker !== digest(identity.executionToken) ||
-    !Array.isArray(journal.groups)
-  )
-    throw new Error(
-      "Execution journal identity is invalid; its claim remains protected",
-    );
+  const journal = readExecutionJournal(identity);
+  if (!journal) return;
   if (journal.state !== "SETTLED") {
     await cleanupGroups(journal, signal);
     journal.state = "SETTLED";

@@ -8,6 +8,8 @@ import { basename, isAbsolute, join, relative, resolve } from "node:path";
 
 import {
   BUILD_ACTIONS,
+  buildCleanupLogChunk,
+  type PendingBuildCleanupLog,
   BUILD_CONFIGURATION_ICON_KEYS,
   BUILD_DESTINATION_TYPES,
   BUILD_PLATFORMS,
@@ -127,7 +129,14 @@ const FINAL_JOB_STATUSES = new Set([
   "CANCELLED",
   "TIMED_OUT",
 ]);
-const ACTIVE_BUILD_STATUSES = ["QUEUED", "PREPARING", "RUNNING"];
+export const ACTIVE_BUILD_STATUSES = ["QUEUED", "PREPARING", "RUNNING"];
+export const activeBuildDeployment = {
+  status: { in: [...ACTIVE_BUILD_STATUSES, "TRANSFERRING"] },
+} satisfies Prisma.BuildDeploymentWhereInput;
+export const activeBuildExport = {
+  status: { in: ACTIVE_BUILD_STATUSES },
+} satisfies Prisma.BuildExportWhereInput;
+const MAX_BUILD_LOG_BATCH = 200;
 
 type JsonObject = Record<string, unknown>;
 
@@ -514,6 +523,42 @@ function commandPreview(input: {
     )
     .join(" ");
   return `cd ${JSON.stringify(input.folder)} && xcrun ${display}`;
+}
+
+export type BuildHistoryFilter = {
+  appId?: string | null;
+  repositoryId?: string | null;
+  configurationId?: string | null;
+  codebaseId?: string | null;
+  worktreeId?: string | null;
+  status?: string | null;
+  branch?: string | null;
+};
+
+export function buildHistoryWhere(
+  input: BuildHistoryFilter,
+): Prisma.BuildWhereInput {
+  return {
+    ...(input.repositoryId ? { repositoryId: input.repositoryId } : {}),
+    ...(input.configurationId
+      ? {
+          OR: [
+            { configurationId: input.configurationId },
+            { androidConfigurationId: input.configurationId },
+          ],
+        }
+      : {}),
+    ...(input.status ? { status: input.status } : {}),
+    ...(input.codebaseId ? { codebaseId: input.codebaseId } : {}),
+    ...(input.worktreeId ? { worktreeId: input.worktreeId } : {}),
+    ...(input.appId
+      ? {
+          repository: {
+            apps: { some: { appId: input.appId } },
+          },
+        }
+      : {}),
+  };
 }
 
 const buildInclude = {
@@ -4159,16 +4204,9 @@ export class BuildsService {
   }
 
   async builds(
-    input: {
+    input: BuildHistoryFilter & {
       first?: number | null;
       after?: string | null;
-      status?: string | null;
-      codebaseId?: string | null;
-      worktreeId?: string | null;
-      appId?: string | null;
-      repositoryId?: string | null;
-      configurationId?: string | null;
-      branch?: string | null;
     } = {},
   ) {
     const prisma = await getPrismaClient();
@@ -4189,27 +4227,7 @@ export class BuildsService {
       return { items, nextCursor: ids.length > take ? ids[take - 1]! : null };
     }
     const rows = await prisma.build.findMany({
-      where: {
-        ...(input.repositoryId ? { repositoryId: input.repositoryId } : {}),
-        ...(input.configurationId
-          ? {
-              OR: [
-                { configurationId: input.configurationId },
-                { androidConfigurationId: input.configurationId },
-              ],
-            }
-          : {}),
-        ...(input.status ? { status: input.status } : {}),
-        ...(input.codebaseId ? { codebaseId: input.codebaseId } : {}),
-        ...(input.worktreeId ? { worktreeId: input.worktreeId } : {}),
-        ...(input.appId
-          ? {
-              repository: {
-                apps: { some: { appId: input.appId } },
-              },
-            }
-          : {}),
-      },
+      where: buildHistoryWhere(input),
       orderBy: [{ createdAt: "desc" }, { id: "desc" }],
       ...(input.after ? { cursor: { id: input.after }, skip: 1 } : {}),
       take: take + 1,
@@ -4236,7 +4254,7 @@ export class BuildsService {
     return historicalBuildBranches(await getPrismaClient(), input);
   }
 
-  async deleteBuilds(ids: string[]): Promise<number> {
+  async deleteBuilds(ids: string[], reviewed = false): Promise<number> {
     const uniqueIds = [...new Set(ids)];
     if (!uniqueIds.length) return 0;
     if (uniqueIds.length > 200)
@@ -4256,11 +4274,11 @@ export class BuildsService {
         codebaseId: true,
         worktreeId: true,
         deployments: {
-          where: { status: { in: ACTIVE_BUILD_STATUSES } },
+          where: activeBuildDeployment,
           select: { id: true },
         },
         exports: {
-          where: { status: { in: ACTIVE_BUILD_STATUSES } },
+          where: activeBuildExport,
           select: { id: true },
         },
       },
@@ -4284,6 +4302,21 @@ export class BuildsService {
       ) {
         throw new Error(`Build folder is invalid for ${build.id}`);
       }
+      // Age-based cleanup may span many records. Make the eligibility check,
+      // database delete and artifact job one commit so an intervening deploy
+      // or export can never lose its build files.
+      const removeReviewed = async (transaction: Prisma.TransactionClient) => {
+        const result = await transaction.build.deleteMany({
+          where: {
+            id: build.id,
+            status: { notIn: ACTIVE_BUILD_STATUSES },
+            deployments: { none: activeBuildDeployment },
+            exports: { none: activeBuildExport },
+          },
+        });
+        if (result.count !== 1)
+          throw new Error("The build is no longer eligible for deletion");
+      };
       if (build.agentId) {
         const codebaseId = coordinationCodebaseId(build);
         const android = storedBuildPlatform(build) === "ANDROID";
@@ -4293,7 +4326,7 @@ export class BuildsService {
         if (!build.agent || !capabilities(build.agent).includes(deleteKind)) {
           throw new Error("Build agent must be updated to delete builds");
         }
-        await this.agentControl.createJob({
+        const job = {
           agentId: build.agentId,
           codebaseId,
           worktreeId: build.worktreeId,
@@ -4305,9 +4338,17 @@ export class BuildsService {
           },
           idempotencyKey: `${android ? "android" : "ios"}:build:delete:${build.id}`,
           timeoutSeconds: 300,
-          visibility: "SYSTEM",
-        });
+          visibility: "SYSTEM" as const,
+        };
+        if (reviewed) await this.agentControl.createJob(job, removeReviewed);
+        else await this.agentControl.createJob(job);
+      } else if (reviewed) {
+        await removeReviewed(prisma);
       }
+    }
+    if (reviewed) {
+      for (const build of builds) this.publish(build.id);
+      return builds.length;
     }
     const removed = await prisma.build.deleteMany({
       where: { id: { in: builds.map((build) => build.id) } },
@@ -4661,7 +4702,7 @@ export class BuildsService {
       createdAt: string;
     }>,
   ) {
-    if (!chunks.length || chunks.length > 200) {
+    if (!chunks.length || chunks.length > MAX_BUILD_LOG_BATCH) {
       throw new Error("Build log batches must contain 1 to 200 chunks");
     }
     const prisma = await getPrismaClient();
@@ -5192,6 +5233,7 @@ export class BuildsService {
     status: string;
     resultJson: string | null;
     error: string | null;
+    pendingCleanupLogs?: PendingBuildCleanupLog[];
   }) {
     const prisma = await getPrismaClient();
     const payload = parseJson(job.payloadJson ?? null, {}) as JsonObject | null;
@@ -5209,6 +5251,21 @@ export class BuildsService {
       include: { worktree: { select: { highlightColor: true } } },
     });
     if (!build) return;
+    if (job.pendingCleanupLogs?.length) {
+      if (!job.agentId)
+        throw new Error(
+          "Agent identity is unavailable for pending cleanup logs",
+        );
+      // A verified completion may carry the suffix the standalone log endpoint
+      // did not acknowledge. Retrying uses the same keys as the original upload.
+      const entries = job.pendingCleanupLogs;
+      for (let i = 0; i < entries.length; i += MAX_BUILD_LOG_BATCH) {
+        const chunks = entries
+          .slice(i, i + MAX_BUILD_LOG_BATCH)
+          .map((entry) => buildCleanupLogChunk(job.id, entry));
+        await this.appendLogChunks(job.agentId, build.id, chunks);
+      }
+    }
     const android = storedBuildPlatform(build) === "ANDROID";
     const result = objectValue(parseJson(job.resultJson, {}), "build result");
     const status =
@@ -5227,32 +5284,39 @@ export class BuildsService {
         ? new Date(result.codeStateObservedAt)
         : new Date();
     const completedAt = finalStateHash ? observedAt : new Date();
+    const warnings = stringArray(result.warnings);
     let snapshotJson = build.snapshotJson;
-    if (Array.isArray(result.warnings)) {
-      snapshotJson = JSON.stringify({
-        ...objectValue(parseJson(snapshotJson, {}), "build snapshot"),
-        warnings: stringArray(result.warnings),
-      });
-    }
-    if (sourceStateHash) {
-      const snapshot = objectValue(
-        parseJson(snapshotJson, {}),
-        "build snapshot",
-      );
-      const worktreeSnapshot = objectValue(
-        snapshot.worktree ?? {},
-        "build worktree snapshot",
-      );
-      snapshotJson = JSON.stringify({
-        ...snapshot,
-        worktree: {
-          ...worktreeSnapshot,
-          codeStateHash: sourceStateHash,
-        },
-      });
-    }
     let notification: NotificationRecord | null = null;
     await prisma.$transaction(async (transaction) => {
+      let snapshotChanged = false;
+      if (sourceStateHash || warnings.length) {
+        // Concurrent completion callbacks may already have projected newer warnings.
+        const current = await transaction.build.findUniqueOrThrow({
+          where: { id: build.id },
+          select: { snapshotJson: true },
+        });
+        snapshotJson = current.snapshotJson;
+        const snapshot = objectValue(
+          parseJson(snapshotJson, {}),
+          "build snapshot",
+        );
+        const existing = stringArray(snapshot.warnings);
+        if (warnings.some((warning) => !existing.includes(warning))) {
+          snapshot.warnings = [...new Set([...existing, ...warnings])];
+          snapshotChanged = true;
+        }
+        if (sourceStateHash) {
+          const worktree = objectValue(
+            snapshot.worktree ?? {},
+            "build worktree snapshot",
+          );
+          if (worktree.codeStateHash !== sourceStateHash) {
+            snapshot.worktree = { ...worktree, codeStateHash: sourceStateHash };
+            snapshotChanged = true;
+          }
+        }
+        if (snapshotChanged) snapshotJson = JSON.stringify(snapshot);
+      }
       await transaction.build.update({
         where: { id: build.id },
         data: {
@@ -5282,7 +5346,7 @@ export class BuildsService {
             (typeof result.error === "string" ? result.error : build.error),
           startedAt: build.startedAt ?? new Date(),
           finishedAt: completedAt,
-          snapshotJson,
+          ...(snapshotChanged && { snapshotJson }),
         },
       });
       if (build.worktreeId && finalStateHash) {

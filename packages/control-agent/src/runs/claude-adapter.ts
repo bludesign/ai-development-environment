@@ -2,10 +2,12 @@ import {
   spawnExecutionProcess,
   executionEnvironment,
 } from "../execution-recovery.js";
+import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { promisify } from "node:util";
 import type { RunSessionInfo } from "@ai-development-environment/agent-contract/runs";
 import { findClaudeSessionFile } from "../handlers/runs.js";
 import {
@@ -54,6 +56,8 @@ const MAX_SUBAGENT_MESSAGES = 10_000;
 const MAX_SUBAGENT_BYTES = 8 * 1024 * 1024;
 const MAX_SESSION_SUBAGENT_BYTES = 32 * 1024 * 1024;
 const MAX_SUBAGENT_CACHE_BYTES = 64 * 1024 * 1024;
+const execFileAsync = promisify(execFile);
+const SESSION_UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
 type SubagentHistoryCacheEntry = {
   fingerprint: string;
@@ -531,8 +535,74 @@ export class ClaudeAdapter implements ProviderAdapter {
     };
   }
 
-  delete(nativeId: string, cwd: string): Promise<void> {
-    return deleteSession(nativeId, { dir: cwd });
+  async assertInactive(nativeId: string, cwd: string): Promise<void> {
+    const executable = findClaudeCodeExecutable();
+    if (!executable)
+      throw new Error("Claude Code is unavailable to check active sessions");
+    let sessions: unknown;
+    try {
+      // --all was introduced in 2.1.169 when the listing gained blocked and
+      // newly dispatched background sessions. Older CLIs must fail this check.
+      const { stdout, stderr } = await execFileAsync(
+        executable,
+        ["agents", "--json", "--all"],
+        {
+          cwd,
+          timeout: 10_000,
+          killSignal: "SIGKILL",
+          maxBuffer: 8 * 1024 * 1024,
+        },
+      );
+      if (stderr.trim())
+        throw new Error("Claude Code reported a session listing diagnostic");
+      sessions = JSON.parse(stdout);
+    } catch (cause) {
+      throw new Error("Could not read Claude Code's active sessions", {
+        cause,
+      });
+    }
+    if (!Array.isArray(sessions))
+      throw new Error("Claude Code returned an invalid active session list");
+    for (const entry of sessions) {
+      // Both interactive and background entries identify the native conversation by
+      // sessionId. The optional id field identifies a background job instead.
+      const { kind, state, pid, status, sessionId } = asRecord(entry);
+      if (kind !== "interactive" && kind !== "background")
+        throw new Error("Claude Code reported an unrecognized session kind");
+      if (
+        kind === "background" &&
+        (state === "done" || state === "failed" || state === "stopped") &&
+        pid === undefined &&
+        status === undefined
+      )
+        continue;
+      if (typeof sessionId !== "string" || !SESSION_UUID.test(sessionId))
+        throw new Error(
+          "Claude Code reported an active session without its native ID",
+        );
+      if (sessionId.toLowerCase() === nativeId.toLowerCase())
+        throw new Error("The Claude Code session is still active");
+    }
+  }
+
+  async delete(
+    nativeId: string,
+    cwd: string,
+    finishedOnly = false,
+  ): Promise<void> {
+    if (finishedOnly) await this.assertInactive(nativeId, cwd);
+    try {
+      await deleteSession(nativeId, { dir: cwd });
+    } catch (error) {
+      if (
+        finishedOnly &&
+        error instanceof Error &&
+        error.message ===
+          `Session ${nativeId} not found in project directory for ${cwd}`
+      )
+        return;
+      throw error;
+    }
   }
 
   private async discoverSubagents(

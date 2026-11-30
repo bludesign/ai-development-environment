@@ -1,5 +1,7 @@
 "use client";
 
+import { DeleteOlderThanSheet } from "@/components/common/delete-older-than-sheet";
+
 import { Bug, Search, Trash2, X } from "lucide-react";
 import { useSearchParams } from "next/navigation";
 import { useTranslations } from "next-intl";
@@ -392,6 +394,24 @@ export function CrashesPage() {
             </button>
           </Badge>
         ) : null}
+        <DeleteOlderThanSheet
+          scope={{ resource: "CRASHES", crashes: filter }}
+          filters={[
+            search,
+            kind !== ALL &&
+              (kind === "CRASH"
+                ? t("crashesTab")
+                : t("formats.DISK_WRITES_IPS")),
+            status !== ALL && t(`statuses.${status}`),
+            bundleId !== ALL && bundleId,
+            appVersion !== ALL && appVersion,
+            signature,
+          ]}
+          onChanged={() => {
+            setSelected(new Set());
+            return load();
+          }}
+        />
         {selected.size ? (
           <ConfirmationDialog
             actionLabel={t("delete")}

@@ -94,7 +94,7 @@ function parseObject(value: string): TelemetryJsonObject {
   }
 }
 
-function viewEntry(entry: RawEntry): TelemetryEntryView {
+export function viewEntry(entry: RawEntry): TelemetryEntryView {
   return {
     id: entry.id,
     entryType: entry.entryType as TelemetryEntryType,

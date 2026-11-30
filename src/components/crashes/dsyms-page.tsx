@@ -1,5 +1,7 @@
 "use client";
 
+import { DeleteOlderThanSheet } from "@/components/common/delete-older-than-sheet";
+
 import { FileArchive, RotateCw, Search, Trash2, X } from "lucide-react";
 import { useSearchParams } from "next/navigation";
 import { useLocale, useTranslations } from "next-intl";
@@ -207,7 +209,7 @@ export function DsymTable({
                 {dsym.crashCount}
               </TableCell>
               <TableCell className="whitespace-nowrap">
-                <DateTime value={dsym.createdAt} />
+                <DateTime value={dsym.upload.createdAt} />
               </TableCell>
             </TableRow>
           );
@@ -440,6 +442,14 @@ export function DsymsPage() {
             </button>
           </Badge>
         ) : null}
+        <DeleteOlderThanSheet
+          scope={{ resource: "DSYMS", dsyms: filter }}
+          filters={[search, project !== ALL && project, buildId]}
+          onChanged={() => {
+            setSelected(new Set());
+            return load();
+          }}
+        />
         {selected.size ? (
           <ConfirmationDialog
             actionLabel={t("delete")}

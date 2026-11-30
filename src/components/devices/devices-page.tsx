@@ -1,12 +1,14 @@
 "use client";
 
-import { Download, Plus, Smartphone } from "lucide-react";
+import { Download, Plus, Smartphone, Trash2 } from "lucide-react";
 import { useLocale, useTranslations } from "next-intl";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
+import { ConfirmationDialog } from "@/components/confirmation-dialog";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import { Checkbox } from "@/components/ui/checkbox";
 import { DateTime } from "@/components/common/date-time";
 import {
   Empty,
@@ -32,10 +34,8 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { Link, useRouter } from "@/i18n/navigation";
-import {
-  formatAppleOsVersion,
-  formatAppleProductName,
-} from "@/lib/apple-device";
+import { formatAppleOsVersion } from "@/lib/apple-device";
+import { downloadBlob } from "@/lib/browser-utils";
 import {
   controlPlaneRequest,
   controlPlaneSubscriptions,
@@ -59,10 +59,12 @@ const STATUSES = [
   "REJECTED",
 ] as const;
 
-const SORTS = ["NEWEST", "NAME", "LAST_SEEN"] as const;
+const SORTS = ["NAME", "NEWEST", "LAST_SEEN"] as const;
+const EXPORT_URL = "/api/ios/devices/export.tsv";
 
 export function DevicesPage() {
   const t = useTranslations("devices");
+  const tc = useTranslations("common");
   const locale = useLocale();
   const router = useRouter();
   const [devices, setDevices] = useState<IosDeviceSummary[]>([]);
@@ -70,7 +72,9 @@ export function DevicesPage() {
     ApnsRegistrationSummary[]
   >([]);
   const [status, setStatus] = useState<(typeof STATUSES)[number]>("ALL");
-  const [sort, setSort] = useState<(typeof SORTS)[number]>("NEWEST");
+  const [sort, setSort] = useState<(typeof SORTS)[number]>("NAME");
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const requestSequence = useRef(0);
@@ -91,6 +95,14 @@ export function DevicesPage() {
       );
       if (requestId === requestSequence.current) {
         setDevices(data.iosDevices);
+        setSelectedIds(
+          (previous) =>
+            new Set(
+              data.iosDevices
+                .filter(({ id }) => previous.has(id))
+                .map(({ id }) => id),
+            ),
+        );
         setApnsRegistrations(data.apnsRegistrations ?? []);
         setError(null);
       }
@@ -145,6 +157,48 @@ export function DevicesPage() {
     [devices, locale, sort],
   );
 
+  const selected = sorted.filter(({ id }) => selectedIds.has(id));
+  const exportable = selected.filter(({ status }) => status !== "REJECTED");
+  const registering = selected.some(({ status }) => status === "REGISTERING");
+
+  async function exportSelected() {
+    if (!exportable.length || busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const response = await fetch(EXPORT_URL, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ ids: exportable.map(({ id }) => id) }),
+      });
+      if (!response.ok)
+        throw new Error(t("exportFailed", { status: response.status }));
+      downloadBlob(await response.blob(), "ios-devices.txt");
+    } catch (value) {
+      setError(value instanceof Error ? value.message : String(value));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function deleteSelected() {
+    if (!selected.length || registering || busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await controlPlaneRequest(
+        "mutation DeleteIosDevices($ids: [ID!]!) { deleteIosDevices(ids: $ids) }",
+        { ids: selected.map(({ id }) => id) },
+      );
+      setSelectedIds(new Set());
+      await load();
+    } catch (value) {
+      setError(value instanceof Error ? value.message : String(value));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return (
     <section className="mx-auto flex w-full max-w-[1500px] flex-col gap-6">
       <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-start">
@@ -157,11 +211,38 @@ export function DevicesPage() {
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
-          <Button asChild variant="outline">
-            <a href="/api/ios/devices/export.tsv">
-              <Download /> {t("export")}
-            </a>
-          </Button>
+          {selected.length > 0 ? (
+            <>
+              <Button
+                disabled={busy || loading || !exportable.length}
+                onClick={exportSelected}
+                variant="outline"
+              >
+                <Download /> {t("exportSelected", { count: exportable.length })}
+              </Button>
+              <ConfirmationDialog
+                actionLabel={t("delete")}
+                cancelLabel={tc("cancel")}
+                description={t("deleteSelectedDescription")}
+                onConfirm={deleteSelected}
+                title={t("deleteSelectedTitle", { count: selected.length })}
+                trigger={
+                  <Button
+                    disabled={busy || loading || registering}
+                    variant="destructive"
+                  >
+                    <Trash2 /> {t("deleteSelected", { count: selected.length })}
+                  </Button>
+                }
+              />
+            </>
+          ) : (
+            <Button asChild variant="outline">
+              <a href={EXPORT_URL}>
+                <Download /> {t("export")}
+              </a>
+            </Button>
+          )}
           <Button asChild>
             <Link href="/system/devices/enroll">
               <Plus /> {t("addDevice")}
@@ -178,7 +259,15 @@ export function DevicesPage() {
 
       <div className="flex flex-wrap gap-3">
         <Select
-          onValueChange={(value) => setStatus(value as typeof status)}
+          disabled={busy}
+          onValueChange={(value) => {
+            if (value === status) return;
+            requestSequence.current += 1;
+            setDevices([]);
+            setSelectedIds(new Set());
+            setLoading(true);
+            setStatus(value as typeof status);
+          }}
           value={status}
         >
           <SelectTrigger aria-label={t("filterStatus")} className="w-52">
@@ -209,6 +298,16 @@ export function DevicesPage() {
         </Select>
       </div>
 
+      {registering && (
+        <p className="text-sm text-muted-foreground">
+          {t("registeringSelection")}
+        </p>
+      )}
+      {exportable.length < selected.length && (
+        <p className="text-sm text-muted-foreground">
+          {t("rejectedSelection")}
+        </p>
+      )}
       {loading ? (
         <div className="flex items-center gap-2 text-sm text-muted-foreground">
           <Spinner /> {t("loading")}
@@ -228,6 +327,21 @@ export function DevicesPage() {
           <Table>
             <TableHeader>
               <TableRow className="hover:bg-transparent">
+                <TableHead className="w-10">
+                  <Checkbox
+                    aria-label={t("selectAll")}
+                    checked={
+                      selected.length === sorted.length ||
+                      (selected.length > 0 && "indeterminate")
+                    }
+                    disabled={busy}
+                    onCheckedChange={(checked) =>
+                      setSelectedIds(
+                        new Set(checked ? sorted.map(({ id }) => id) : []),
+                      )
+                    }
+                  />
+                </TableHead>
                 <TableHead>{t("device")}</TableHead>
                 <TableHead>{t("statusLabel")}</TableHead>
                 <TableHead>{t("hardware")}</TableHead>
@@ -245,7 +359,10 @@ export function DevicesPage() {
                   key={device.id}
                   onClick={() => router.push(`/system/devices/${device.id}`)}
                   onKeyDown={(event) => {
-                    if (event.key === "Enter" || event.key === " ") {
+                    if (
+                      event.target === event.currentTarget &&
+                      (event.key === "Enter" || event.key === " ")
+                    ) {
                       event.preventDefault();
                       router.push(`/system/devices/${device.id}`);
                     }
@@ -253,6 +370,23 @@ export function DevicesPage() {
                   role="link"
                   tabIndex={0}
                 >
+                  <TableCell onClick={(event) => event.stopPropagation()}>
+                    <Checkbox
+                      aria-label={t("selectDevice", {
+                        name: device.displayName,
+                      })}
+                      checked={selectedIds.has(device.id)}
+                      disabled={busy}
+                      onCheckedChange={(checked) => {
+                        setSelectedIds((previous) => {
+                          const next = new Set(previous);
+                          if (checked) next.add(device.id);
+                          else next.delete(device.id);
+                          return next;
+                        });
+                      }}
+                    />
+                  </TableCell>
                   <TableCell className="min-w-52 whitespace-normal">
                     <Link
                       className="font-medium hover:underline"
@@ -272,11 +406,7 @@ export function DevicesPage() {
                     />
                   </TableCell>
                   <TableCell>
-                    <div>
-                      {device.product
-                        ? formatAppleProductName(device.product)
-                        : t("unavailable")}
-                    </div>
+                    <div>{device.productName ?? t("unavailable")}</div>
                     <div className="text-xs text-muted-foreground">
                       {device.osVersion
                         ? formatAppleOsVersion(device.osVersion)

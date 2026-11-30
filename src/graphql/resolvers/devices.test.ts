@@ -11,6 +11,7 @@ describe("iOS device resolver authorization", () => {
   test("allows control-plane reads and mutations", async () => {
     const service = {
       devices: vi.fn().mockResolvedValue([]),
+      deleteDevices: vi.fn().mockResolvedValue(2),
       deviceFirmware: vi.fn().mockResolvedValue({
         name: "iPhone 11",
         identifier: "iPhone12,1",
@@ -20,6 +21,18 @@ describe("iOS device resolver authorization", () => {
     } as unknown as IosDevicesService;
     const resolvers = createIosDeviceResolvers(service);
 
+    expect(
+      resolvers.IosDeviceSummary.productName({ product: "iPhone19,7" }),
+    ).toBe("iPhone 18 Pro Max");
+    expect(resolvers.IosDevice.productName({ product: null })).toBeNull();
+    await expect(
+      resolvers.Mutation.deleteIosDevices(
+        {},
+        { ids: ["a", "b"] },
+        context(null),
+      ),
+    ).resolves.toBe(2);
+    expect(service.deleteDevices).toHaveBeenCalledWith(["a", "b"]);
     await expect(
       resolvers.Query.iosDevices({}, {}, context(null)),
     ).resolves.toEqual([]);
@@ -59,6 +72,9 @@ describe("iOS device resolver authorization", () => {
     );
     expect(() =>
       resolvers.Mutation.deleteIosDevice({}, { id: "device-1" }, agent),
+    ).toThrow(/cannot perform control-plane operations/);
+    expect(() =>
+      resolvers.Mutation.deleteIosDevices({}, { ids: ["device-1"] }, agent),
     ).toThrow(/cannot perform control-plane operations/);
     expect(() =>
       resolvers.Subscription.iosDevicesChanged.subscribe({}, {}, agent),

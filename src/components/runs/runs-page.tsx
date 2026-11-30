@@ -1,5 +1,7 @@
 "use client";
 
+import { DeleteOlderThanSheet } from "@/components/common/delete-older-than-sheet";
+
 import {
   Fragment,
   useCallback,
@@ -206,6 +208,18 @@ export function RunsPage({
   useEffect(() => {
     loadedCount.current = items.length;
   }, [items.length]);
+  const historyFilters = useMemo(
+    () => ({
+      agentId,
+      appId: appId ?? null,
+      search: search.trim() || null,
+      archive: archiveFilter,
+      provider: provider === "ALL" ? null : provider,
+      origin: origin === "ALL" ? null : origin,
+    }),
+    [agentId, appId, archiveFilter, origin, provider, search],
+  );
+
   const readPage = useCallback(
     async (after: string | null, first: number, signal: AbortSignal) => {
       const data = await controlPlaneRequest<{
@@ -222,12 +236,7 @@ export function RunsPage({
     }`,
         {
           kind,
-          agentId,
-          search: search.trim() || null,
-          archive: archiveFilter,
-          provider: provider === "ALL" ? null : provider,
-          origin: origin === "ALL" ? null : origin,
-          appId: appId ?? null,
+          ...historyFilters,
           after,
           first,
         },
@@ -235,7 +244,7 @@ export function RunsPage({
       );
       return data.agentRuns;
     },
-    [agentId, appId, archiveFilter, kind, origin, provider, search],
+    [kind, historyFilters],
   );
   const refresh = useCallback(async () => {
     await refreshOwner.current?.refresh();
@@ -427,7 +436,32 @@ export function RunsPage({
             {kind === "PLAN" ? t("plansDescription") : t("sessionsDescription")}
           </p>
         </div>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
+          {globalAgent.ready && (
+            <DeleteOlderThanSheet
+              scope={{
+                resource: session ? "SESSIONS" : "PLANS",
+                runs: historyFilters,
+              }}
+              filters={[
+                appId,
+                agentId &&
+                  (globalAgent.agents?.find((item) => item.id === agentId)
+                    ?.name ??
+                    agentId),
+                historyFilters.search,
+                archiveFilter !== "ALL" &&
+                  t(archiveFilter === "ACTIVE" ? "active" : "archived"),
+                historyFilters.provider,
+                historyFilters.origin &&
+                  t(origin === "MANAGED" ? "managed" : "imported"),
+              ]}
+              onChanged={() => {
+                setSelected(new Set());
+                return refresh();
+              }}
+            />
+          )}
           <Button
             onClick={() => setEditMode((value) => !value)}
             variant="outline"

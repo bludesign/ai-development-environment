@@ -1,3 +1,4 @@
+import { formatAppleProductName } from "@/lib/apple-device";
 import type { GraphQLContext } from "@/services/graphql-server/graphql-server.service";
 import type {
   AppStoreConnectSettingsInput,
@@ -16,6 +17,8 @@ function requireControlPlane(context: GraphQLContext): void {
 const iso = (value: Date | null) => value?.toISOString() ?? null;
 
 const deviceViewResolvers = {
+  productName: (value: { product: string | null }) =>
+    value.product ? formatAppleProductName(value.product) : null,
   maskedUdid: (value: { udid: string }) => {
     if (value.udid.length <= 8) return "••••••••";
     return `${value.udid.slice(0, 4)}••••${value.udid.slice(-4)}`;
@@ -101,6 +104,14 @@ export const createIosDeviceResolvers = (service: IosDevicesService) => ({
     ) => {
       requireControlPlane(context);
       return service.deleteDevice(id);
+    },
+    deleteIosDevices: (
+      _root: unknown,
+      { ids }: { ids: string[] },
+      context: GraphQLContext,
+    ) => {
+      requireControlPlane(context);
+      return service.deleteDevices(ids);
     },
     registerIosDevice: (
       _root: unknown,

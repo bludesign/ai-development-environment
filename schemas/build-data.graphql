@@ -197,12 +197,12 @@ type DerivedDataDeletionHistoryPage {
 }
 
 extend type Query {
-  "Returns a derived data collection, or null when it cannot be found."
+  "Returns a build data collection with Xcode and managed Gradle entries, or null when the collection does not exist."
   derivedDataCollection(
     "Identifier of the resource to return or affect."
     id: ID!
   ): DerivedDataCollection
-  "Returns a derived data deletion history page."
+  "Returns a page of Xcode and Gradle build data deletions."
   derivedDataDeletionHistory(
     "Maximum number of records to return. Defaults to `100`."
     first: Int = 100
@@ -214,14 +214,14 @@ extend type Query {
 }
 
 extend type Mutation {
-  "Refreshes derived data and returns a derived data collection."
+  "Queues a scan for Xcode and managed Gradle build data and returns the collection with its scan progress."
   refreshDerivedData(
     "Identifier of the request."
     requestId: ID!
     "Limits the scan to this agent when provided."
     agentId: ID
   ): DerivedDataCollection!
-  "Calculates derived data sizes and returns a derived data collection."
+  "Queues disk usage measurements for the selected build data entries and returns the collection with their current operation states."
   calculateDerivedDataSizes(
     "Identifier of the collection."
     collectionId: ID!
@@ -230,7 +230,7 @@ extend type Mutation {
     "Identifier of the request."
     requestId: ID!
   ): DerivedDataCollection!
-  "Deletes derived data entries and returns a derived data collection."
+  "Queues deletion of the selected build data entries and returns the collection with their current operation states."
   deleteDerivedDataEntries(
     "Identifier of the collection."
     collectionId: ID!

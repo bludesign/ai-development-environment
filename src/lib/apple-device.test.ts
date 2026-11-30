@@ -6,6 +6,12 @@ describe("formatAppleProductName", () => {
   test("names known hardware identifiers", () => {
     expect(formatAppleProductName("iPhone16,2")).toBe("iPhone 15 Pro Max");
     expect(formatAppleProductName("iPhone12,1")).toBe("iPhone 11");
+    expect(formatAppleProductName("iPhone18,5")).toBe("iPhone 17e");
+    expect(formatAppleProductName("iPhone19,2")).toBe("iPhone 18 Pro");
+    expect(formatAppleProductName("iPhone19,3")).toBe("iPhone 18 Pro Max");
+    expect(formatAppleProductName("iPhone19,4")).toBe("iPhone Duo");
+    expect(formatAppleProductName("iPhone19,7")).toBe("iPhone 18 Pro Max");
+    expect(formatAppleProductName("iPad17,2")).toBe("iPad Pro 11-inch (M5)");
     expect(formatAppleProductName("iPad14,1")).toBe(
       "iPad mini (6th generation)",
     );
