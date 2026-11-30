@@ -1,7 +1,7 @@
 import { mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import type { ProviderCallbacks, ProviderStartInput } from "./provider.js";
 
 const executionScope = vi.hoisted(() => ({
@@ -213,6 +213,137 @@ describe("Codex app-server", () => {
         },
       }),
     ).toBe("Fixed the issue.");
+  });
+});
+
+describe("guarded Codex history deletion", () => {
+  const threadId = "019da61f-1d20-7000-bbbc-483e0f3686ea";
+  const cwd = "/workspace";
+  let home: string;
+  let adapter: CodexAdapter;
+  let request: ReturnType<
+    typeof vi.fn<(method: string, params: unknown) => Promise<unknown>>
+  >;
+  let metadata: { userAgent: string; codexHome: string };
+  const thread = { id: threadId, cwd, status: { type: "notLoaded" } };
+
+  beforeEach(async () => {
+    home = await mkdtemp(join(tmpdir(), "codex-cleanup-"));
+    adapter = new CodexAdapter();
+    const { cleanupServer, server } = adapter as unknown as {
+      cleanupServer: {
+        initialized: Promise<void>;
+        initialization: typeof metadata;
+        request(method: string, params: unknown): Promise<unknown>;
+      };
+      server: { request(method: string): Promise<unknown> };
+    };
+    metadata = { userAgent: "Codex Desktop/0.172.0 (test)", codexHome: home };
+    cleanupServer.initialized = Promise.resolve();
+    cleanupServer.initialization = metadata;
+    request = vi.fn(async (method: string) => {
+      if (method === "thread/read") return { thread };
+      if (method === "thread/turns/list")
+        return { data: [{ status: "completed", completedAt: 1 }] };
+      if (method === "thread/delete") return {};
+      throw new Error(method);
+    });
+    cleanupServer.request = request;
+    vi.spyOn(server, "request").mockRejectedValue(
+      new Error("Unsafe server for guarded deletes"),
+    );
+  });
+  afterEach(async () => {
+    await rm(home, { recursive: true, force: true });
+  });
+
+  test("verifies the persisted latest turn again on the dedicated delete server", async () => {
+    await adapter.assertInactive(threadId, cwd);
+    await adapter.delete(threadId, cwd, true);
+    expect(request.mock.calls).toEqual([
+      ["thread/read", { threadId }],
+      [
+        "thread/turns/list",
+        { threadId, limit: 1, sortDirection: "desc", itemsView: "notLoaded" },
+      ],
+      ["thread/read", { threadId }],
+      [
+        "thread/turns/list",
+        { threadId, limit: 1, sortDirection: "desc", itemsView: "notLoaded" },
+      ],
+      ["thread/delete", { threadId }],
+    ]);
+  });
+
+  test("retains a resumed thread with a writer in another process", async () => {
+    await adapter.assertInactive(threadId, cwd);
+    await mkdir(join(home, "thread-writer-locks"));
+    await writeFile(join(home, "thread-writer-locks", `${threadId}.lock`), "");
+    request.mockClear();
+    await expect(adapter.delete(threadId, cwd, true)).rejects.toThrow(
+      "writer lock",
+    );
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  test.each([
+    { status: "inProgress", completedAt: null },
+    { status: "interrupted", completedAt: null },
+    { status: "unknown", completedAt: 1 },
+  ])(
+    "keeps the history when the latest turn cannot prove completion ($status)",
+    async (turn) => {
+      request
+        .mockResolvedValueOnce({ thread })
+        .mockResolvedValueOnce({ data: [turn] });
+      await expect(adapter.delete(threadId, cwd, true)).rejects.toThrow(
+        "latest turn",
+      );
+      expect(request).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  test.each(["Codex/0.146.0 (test)", "unknown"])(
+    "fails closed for an unsupported server %s",
+    async (userAgent) => {
+      metadata.userAgent = userAgent;
+      await expect(adapter.delete(threadId, cwd, true)).rejects.toThrow(
+        "0.147.0",
+      );
+      expect(request).not.toHaveBeenCalled();
+    },
+  );
+
+  test("accepts an already deleted thread and propagates ambiguous read errors", async () => {
+    const absent = Object.assign(new Error(`thread not loaded: ${threadId}`), {
+      code: -32600,
+    });
+    request.mockRejectedValueOnce(absent).mockRejectedValueOnce(absent);
+    await adapter.assertInactive(threadId, cwd);
+    await adapter.delete(threadId, cwd, true);
+    request.mockRejectedValueOnce(new Error("Codex executable not found"));
+    await expect(adapter.delete(threadId, cwd, true)).rejects.toThrow(
+      "executable not found",
+    );
+    expect(request.mock.calls.map(([method]) => method)).toEqual([
+      "thread/read",
+      "thread/read",
+      "thread/read",
+    ]);
+  });
+
+  test("propagates the native writer conflict if a writer wins the race with deletion", async () => {
+    request
+      .mockResolvedValueOnce({ thread })
+      .mockResolvedValueOnce({
+        data: [{ status: "completed", completedAt: 1 }],
+      })
+      .mockRejectedValueOnce(
+        new Error(`thread ${threadId} already has an active writer`),
+      );
+    await expect(adapter.delete(threadId, cwd, true)).rejects.toThrow(
+      "active writer",
+    );
   });
 });
 

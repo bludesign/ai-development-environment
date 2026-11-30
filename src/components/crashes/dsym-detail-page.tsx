@@ -323,7 +323,7 @@ export function DsymDetailPage({ dsymId }: { dsymId: string }) {
               {dsym.upload.uploadedBy ?? t(`sources.${dsym.upload.source}`)}
             </DetailItem>
             <DetailItem label={t("uploaded")}>
-              <DateTime value={dsym.createdAt} />
+              <DateTime value={dsym.upload.createdAt} />
             </DetailItem>
             <DetailItem label={t("size")}>
               {formatBytes(dsym.dwarfSizeBytes, locale)}

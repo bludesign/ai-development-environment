@@ -7,7 +7,7 @@ import "server-only";
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 
-import type { Prisma } from "@/generated/prisma/client";
+import { Prisma } from "@/generated/prisma/client";
 import type { McpToolSnapshot } from "@/services/tools/types";
 import {
   admitOperation,
@@ -29,6 +29,7 @@ import {
 } from "@/services/agent-control";
 import type { AgentControlService } from "@/services/agent-control";
 import {
+  DELETE_FINISHED_NATIVE_COMMAND,
   RUN_SESSION_READ_JOB_KIND,
   getRunSessionInfo,
   mergeRunSessionInfo,
@@ -66,6 +67,8 @@ const RUN_KINDS = ["PLAN", "SESSION"] as const;
 const PROVIDERS = ["CODEX", "CLAUDE", "OPENCODE"] as const;
 const resumedRunCleanupError =
   "The run is no longer finished. Its history was kept.";
+const retainedRunCleanupError =
+  "The agent still holds this run's worktree. Its history was kept.";
 
 function requiresFinishedRun(command: { type: string; payloadJson: string }) {
   return (
@@ -79,6 +82,72 @@ export const pendingNativeDeletion = {
   status: { in: ["QUEUED", "RUNNING"] },
 };
 export const TERMINAL_STATUSES = new Set(["COMPLETED", "CANCELLED", "FAILED"]);
+
+/** A reaped run can be terminal while its agent still owns the worktree. */
+export async function runsWithRetainedExecutions(
+  db: Prisma.TransactionClient,
+  runIds: string[],
+): Promise<Set<string>> {
+  if (!runIds.length) return new Set();
+  const rows = await db.$queryRaw<{ runId: string }[]>`
+    SELECT DISTINCT c.runId FROM RunCommand c
+    JOIN OperationHolder h ON h.ownerKind = 'AGENT_RUN' AND h.ownerId = c.id
+    WHERE c.runId IN (${Prisma.join(runIds)}) AND h.state IN ('HELD', 'RELEASING')
+  `;
+  return new Set(rows.map(({ runId }) => runId));
+}
+
+async function requireSettledExecution(
+  db: Prisma.TransactionClient,
+  runId: string,
+) {
+  if ((await runsWithRetainedExecutions(db, [runId])).size) {
+    throw new Error(retainedRunCleanupError);
+  }
+}
+
+async function completeFinishedNativeDeletion(
+  transaction: Prisma.TransactionClient,
+  commandId: string,
+) {
+  const { run, ...command } = await transaction.runCommand.findUniqueOrThrow({
+    where: { id: commandId },
+    include: {
+      run: {
+        select: {
+          status: true,
+          inputs: {
+            select: { attachments: { select: { storagePath: true } } },
+          },
+        },
+      },
+    },
+  });
+  if (command.status !== "RUNNING") return { command, paths: [] };
+  let blocker: string | null = null;
+  if (!TERMINAL_STATUSES.has(run.status)) blocker = resumedRunCleanupError;
+  else if (
+    (await runsWithRetainedExecutions(transaction, [command.runId])).size
+  )
+    blocker = retainedRunCleanupError;
+  const updated = await transaction.runCommand.update({
+    where: { id: commandId },
+    data: {
+      status: blocker ? "FAILED" : "SUCCEEDED",
+      error: blocker,
+      finishedAt: new Date(),
+    },
+  });
+  if (blocker) return { command: updated, paths: [] };
+  await transaction.agentRun.delete({ where: { id: command.runId } });
+  return {
+    command: updated,
+    paths: run.inputs.flatMap(({ attachments }) =>
+      attachments.map(({ storagePath }) => storagePath),
+    ),
+  };
+}
+
 const ANSWER_REVISION_LEASE_PURPOSE = "ANSWER_REVISION";
 const ATTEMPT_TERMINAL_STATUSES = [
   "PAUSED",
@@ -1514,6 +1583,7 @@ export class RunsService {
           ...(finishedOnly ? { finishedOnly: true } : {}),
         };
         const command = await prisma.$transaction(async (transaction) => {
+          if (finishedOnly) await requireSettledExecution(transaction, run.id);
           await transaction.agentRun.update({
             where: { ...eligible, id: run.id },
             data: { phase: "DELETE_REQUESTED" },
@@ -1540,7 +1610,18 @@ export class RunsService {
               include: runCommandInclude,
             });
           }
-          if (existing) return existing;
+          if (
+            finishedOnly &&
+            existing?.status === "SUCCEEDED" &&
+            requiresFinishedRun(existing)
+          ) {
+            // Older servers could commit the acknowledgement before removing the
+            // run. Have the agent recheck native activity under a fresh command ID.
+            await transaction.runCommand.update({
+              where: { id: existing.id },
+              data: { idempotencyKey: `${idempotencyKey}:${existing.id}` },
+            });
+          } else if (existing) return existing;
           return enqueueCommand(transaction, {
             runId: run.id,
             agentId: run.agentId!,
@@ -1555,7 +1636,16 @@ export class RunsService {
         const paths = run.inputs.flatMap((entry) =>
           entry.attachments.map(({ storagePath }) => storagePath),
         );
-        await prisma.agentRun.delete({ where: { ...eligible, id: run.id } });
+        if (finishedOnly) {
+          await prisma.$transaction(async (transaction) => {
+            await requireSettledExecution(transaction, run.id);
+            await transaction.agentRun.delete({
+              where: { ...eligible, id: run.id },
+            });
+          });
+        } else {
+          await prisma.agentRun.delete({ where: { id: run.id } });
+        }
         deletedCount += 1;
         await removeRunAttachmentFiles(paths);
       }
@@ -2335,6 +2425,20 @@ export class RunsService {
           ["HELD", "RELEASING"].includes(existing.state) &&
           current.status !== "QUEUED",
         );
+        if (!recovering) {
+          const cleanup = await transaction.runCommand.findUnique({
+            where: { idempotencyKey: `${current.runId}:delete-native` },
+            select: { type: true, payloadJson: true, status: true },
+          });
+          if (
+            cleanup &&
+            pendingNativeDeletion.status.in.includes(cleanup.status) &&
+            requiresFinishedRun(cleanup)
+          )
+            throw new ResourceBusyError(
+              "Run command is waiting for history cleanup",
+            );
+        }
         await admitOperation(
           transaction,
           "AGENT_RUN",
@@ -2375,20 +2479,24 @@ export class RunsService {
       throw new Error("Run command cannot be claimed");
     // An offline agent may claim this much later. An imported native session
     // can resume in the meantime and be reported by history sync.
-    if (
-      requiresFinishedRun(command) &&
-      !TERMINAL_STATUSES.has(command.run.status)
-    ) {
-      await prisma.runCommand.updateMany({
-        where: { id: commandId, status: "RUNNING" },
-        data: {
-          status: "FAILED",
-          error: resumedRunCleanupError,
-          finishedAt: new Date(),
-        },
-      });
-      publishRun(command.runId);
-      throw new Error(resumedRunCleanupError);
+    if (requiresFinishedRun(command)) {
+      const retained = await runsWithRetainedExecutions(prisma, [
+        command.runId,
+      ]);
+      const error = retained.size
+        ? retainedRunCleanupError
+        : resumedRunCleanupError;
+      if (retained.size || !TERMINAL_STATUSES.has(command.run.status)) {
+        await prisma.runCommand.updateMany({
+          where: { id: commandId, status: "RUNNING" },
+          data: { status: "FAILED", error, finishedAt: new Date() },
+        });
+        publishRun(command.runId);
+        throw new Error(error);
+      }
+      // Older agents reject this command type and cannot execute their
+      // unconditional delete for a previously queued age-based cleanup.
+      return { ...command, type: DELETE_FINISHED_NATIVE_COMMAND };
     }
     return command;
   }
@@ -2425,15 +2533,28 @@ export class RunsService {
           "Run execution token does not match its owner",
         );
     }
-    let updated = await prisma.runCommand.update({
-      where: { id: commandId },
-      data: {
-        status: status === "SUCCEEDED" ? "SUCCEEDED" : "FAILED",
-        error: optionalText(error, 20_000),
-        finishedAt: new Date(),
-      },
-    });
-    if (updated.type === "DELETE_NATIVE" && updated.status === "SUCCEEDED") {
+    const finishedCleanup =
+      status === "SUCCEEDED" && requiresFinishedRun(command)
+        ? await prisma.$transaction((transaction) =>
+            completeFinishedNativeDeletion(transaction, commandId),
+          )
+        : null;
+    const updated =
+      finishedCleanup?.command ??
+      (await prisma.runCommand.update({
+        where: { id: commandId },
+        data: {
+          status: status === "SUCCEEDED" ? "SUCCEEDED" : "FAILED",
+          error: optionalText(error, 20_000),
+          finishedAt: new Date(),
+        },
+      }));
+    if (finishedCleanup) {
+      await removeRunAttachmentFiles(finishedCleanup.paths);
+    } else if (
+      updated.type === "DELETE_NATIVE" &&
+      updated.status === "SUCCEEDED"
+    ) {
       const run = await prisma.agentRun.findUnique({
         where: { id: updated.runId },
         include: { inputs: { include: { attachments: true } } },
@@ -2442,21 +2563,8 @@ export class RunsService {
         const paths = run.inputs.flatMap((entry) =>
           entry.attachments.map(({ storagePath }) => storagePath),
         );
-        if (requiresFinishedRun(updated)) {
-          const removed = await prisma.agentRun.deleteMany({
-            where: { id: run.id, status: { in: [...TERMINAL_STATUSES] } },
-          });
-          if (removed.count) await removeRunAttachmentFiles(paths);
-          else {
-            updated = await prisma.runCommand.update({
-              where: { id: commandId },
-              data: { status: "FAILED", error: resumedRunCleanupError },
-            });
-          }
-        } else {
-          await prisma.agentRun.delete({ where: { id: run.id } });
-          await removeRunAttachmentFiles(paths);
-        }
+        await prisma.agentRun.delete({ where: { id: run.id } });
+        await removeRunAttachmentFiles(paths);
       }
     } else if (updated.status === "FAILED") {
       if (updated.type === "PREPARE_ANSWER_REVISION") {

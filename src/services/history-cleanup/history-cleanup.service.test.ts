@@ -287,7 +287,11 @@ test("limits runs to the page kind and archive and distinguishes native deletion
   expect(await service.delete(input, retry.token)).toMatchObject({
     queuedCount: 1,
   });
-  await runs.claimCommand("agent", command.id);
+  // An old agent dispatches by the returned command type. It must reject this
+  // claim instead of executing the unconditional DELETE_NATIVE handler.
+  expect((await runs.claimCommand("agent", command.id)).type).toBe(
+    "DELETE_NATIVE_IF_FINISHED",
+  );
   await db.agentRun.update({
     where: { id: "native" },
     data: { status: "IN_PROGRESS", phase: "IMPORTED_SYNCED" },
@@ -298,6 +302,91 @@ test("limits runs to the page kind and archive and distinguishes native deletion
   expect(
     await db.agentRun.findUnique({ where: { id: "native" } }),
   ).toMatchObject({ status: "IN_PROGRESS" });
+});
+
+test("retries an unprojected native deletion and commits its acknowledgement with the run deletion", async () => {
+  const id = "unprojected";
+  const agentId = `${id}-agent`;
+  await db.agent.create({
+    data: {
+      id: agentId,
+      name: agentId,
+      hostname: agentId,
+      version: "1",
+      osVersion: "test",
+      architecture: "arm64",
+      secretHash: agentId,
+      capabilitiesJson: "[]",
+    },
+  });
+  const original = `${id}-original`;
+  const key = `${id}:delete-native`;
+  await db.agentRun.create({
+    data: {
+      id,
+      agentId,
+      kind: "SESSION",
+      displayNumber: 1003,
+      provider: "CODEX",
+      status: "COMPLETED",
+      model: "test",
+      initialPrompt: id,
+      repositoryName: "Demo",
+      createdAt: old,
+      attempts: {
+        create: { id, nativeId: id, generation: 1, status: "COMPLETED" },
+      },
+      commands: {
+        create: {
+          id: original,
+          agentId,
+          type: "DELETE_NATIVE",
+          sequence: 0,
+          status: "SUCCEEDED",
+          payloadJson: '{"finishedOnly":true}',
+          idempotencyKey: key,
+        },
+      },
+    },
+  });
+  const input = { resource: "SESSIONS", days: 1, runs: { agentId } } as const;
+  const preview = await service.preview(input);
+  expect(await service.delete(input, preview.token)).toMatchObject({
+    queuedCount: 1,
+    failedCount: 0,
+  });
+  const retry = await db.runCommand.findUniqueOrThrow({
+    where: { idempotencyKey: key },
+  });
+  expect(retry.id).not.toBe(original);
+  expect(retry.status).toBe("QUEUED");
+  const runs = new RunsService();
+  // A delayed acknowledgement from the legacy command cannot consume the new attempt.
+  await runs.completeCommand(agentId, original, "SUCCEEDED");
+  expect((await runs.claimCommand(agentId, retry.id)).type).toBe(
+    "DELETE_NATIVE_IF_FINISHED",
+  );
+
+  const interrupted = db.$extends({
+    query: {
+      agentRun: {
+        async delete() {
+          throw new Error("Interrupted run deletion");
+        },
+      },
+    },
+  });
+  getPrismaClient.mockResolvedValueOnce(interrupted);
+  await expect(
+    runs.completeCommand(agentId, retry.id, "SUCCEEDED"),
+  ).rejects.toThrow("Interrupted run deletion");
+  expect(
+    await db.runCommand.findUnique({ where: { id: retry.id } }),
+  ).toMatchObject({ status: "RUNNING" });
+  expect(
+    await runs.completeCommand(agentId, retry.id, "SUCCEEDED"),
+  ).toMatchObject({ status: "SUCCEEDED" });
+  expect(await db.agentRun.findUnique({ where: { id } })).toBeNull();
 });
 
 test("uses indexed dSYM bundles and crash upload dates with their existing list filters", async () => {
@@ -318,17 +407,18 @@ test("uses indexed dSYM bundles and crash upload dates with their existing list 
     })),
   });
   await db.dsymUpload.createMany({
-    data: ["ready", "processing"].map((id) => ({
+    data: ["ready", "processing", "new-upload"].map((id) => ({
       id,
       filename: id,
       sizeBytes: 1,
       source: "UPLOAD",
-      status: id === "ready" ? "READY" : "PROCESSING",
+      status: id === "processing" ? "PROCESSING" : "READY",
       projectName: "Demo",
+      createdAt: id === "new-upload" ? new Date() : old,
     })),
   });
   await db.dsym.createMany({
-    data: ["ready", "processing"].map((id) => ({
+    data: ["ready", "processing", "new-upload"].map((id) => ({
       id,
       uploadId: id,
       bundleName: "Demo.dSYM",
@@ -336,7 +426,7 @@ test("uses indexed dSYM bundles and crash upload dates with their existing list 
       dwarfPath: id,
       dwarfSha256: id,
       dwarfSizeBytes: 1,
-      createdAt: old,
+      createdAt: new Date(),
     })),
   });
   for (const [input, deleteMethod, id] of [
@@ -356,7 +446,9 @@ test("uses indexed dSYM bundles and crash upload dates with their existing list 
     ],
   ] as const) {
     const preview = await service.preview(input);
-    expect(preview.items.map((row) => row.id)).toEqual([id]);
+    expect(preview.items).toEqual([
+      expect.objectContaining({ id, timestamp: old.toISOString() }),
+    ]);
     deleteMethod.mockResolvedValue(1);
     expect(await service.delete(input, preview.token)).toMatchObject({
       deletedCount: 1,
@@ -406,7 +498,7 @@ test("rejects mismatched filters, invalid inputs and agent credentials on both o
   ).toThrow("Agent credentials");
 });
 
-test("rolls back the build artifact job when an export starts during confirmation", async () => {
+test("protects build artifacts while an export or cross-agent deployment is in progress", async () => {
   const agentId = "build-agent";
   await db.agent.create({
     data: {
@@ -498,6 +590,43 @@ test("rolls back the build artifact job when an export starts during confirmatio
   ).toBe(0);
   expect(await db.build.count({ where: { id } })).toBe(1);
   await db.buildExport.delete({ where: { id: "race-export" } });
+  const beforeTransfer = await guarded.preview(input);
+  vi.mocked(control.createJob).mockImplementationOnce(async (job, onStored) => {
+    await db.buildDeployment.create({
+      data: {
+        id: "race-deployment",
+        buildId: id,
+        batchId: "batch",
+        requestId: "start-deployment",
+        destinationJson: "{}",
+        destinationKey: "device",
+        commandSummary: "deploy",
+        status: "TRANSFERRING",
+      },
+    });
+    return realCreateJob(job, onStored);
+  });
+  expect(await guarded.delete(input, beforeTransfer.token)).toMatchObject({
+    deletedCount: 0,
+    failedCount: 1,
+    error: "The build is no longer eligible for deletion",
+  });
+  expect(await guarded.preview(input)).toMatchObject({
+    totalCount: 0,
+    excludedCount: 1,
+  });
+  await expect(new BuildsService(control).deleteBuilds([id])).rejects.toThrow(
+    "running deployments or exports",
+  );
+  expect(
+    await db.agentJob.count({
+      where: { agentId, kind: IOS_BUILD_DELETE_JOB_KIND },
+    }),
+  ).toBe(0);
+  await db.buildDeployment.update({
+    where: { id: "race-deployment" },
+    data: { status: "SUCCEEDED" },
+  });
   const next = await guarded.preview(input);
   expect(await guarded.delete(input, next.token)).toMatchObject({
     deletedCount: 1,
@@ -529,12 +658,13 @@ test("a run which resumed after lookup is protected by the final database delete
   const racing = db.$extends({
     query: {
       agentRun: {
-        async delete({ args, query }) {
+        async findMany({ args, query }) {
+          const runs = await query(args);
           await db.agentRun.update({
             where: { id },
             data: { status: "IN_PROGRESS" },
           });
-          return query(args);
+          return runs;
         },
       },
     },
@@ -547,3 +677,121 @@ test("a run which resumed after lookup is protected by the final database delete
     status: "IN_PROGRESS",
   });
 });
+
+test.each(["HELD", "RELEASING"])(
+  "age cleanup preserves a run command with a %s worktree lock",
+  async (state) => {
+    const id = `retained-${state}`;
+    const commandId = `${id}-command`;
+    const agentId = `${id}-agent`;
+    await db.agent.create({
+      data: {
+        id: agentId,
+        name: agentId,
+        hostname: agentId,
+        version: "1",
+        osVersion: "test",
+        architecture: "arm64",
+        secretHash: agentId,
+        capabilitiesJson: "[]",
+      },
+    });
+    await db.agentRun.create({
+      data: {
+        id,
+        agentId,
+        kind: "SESSION",
+        displayNumber: state === "HELD" ? 1001 : 1002,
+        status: "FAILED",
+        phase: "AGENT_OFFLINE",
+        provider: "CODEX",
+        model: "test",
+        initialPrompt: id,
+        repositoryName: "Demo",
+        createdAt: old,
+        commands: {
+          create: {
+            id: commandId,
+            agentId,
+            sequence: 0,
+            type: "START",
+            status: "FAILED",
+            payloadJson: "{}",
+            idempotencyKey: commandId,
+          },
+        },
+      },
+    });
+    await db.operationHolder.create({
+      data: { id, ownerKind: "AGENT_RUN", ownerId: commandId, state },
+    });
+    if (state === "RELEASING") {
+      await db.runAttempt.create({
+        data: { id, runId: id, nativeId: id, generation: 1, status: "FAILED" },
+      });
+    }
+    const input = { resource: "SESSIONS", days: 1, runs: { agentId } } as const;
+    expect(await service.preview(input)).toMatchObject({
+      totalCount: 0,
+      excludedCount: 1,
+    });
+    await db.operationHolder.update({
+      where: { id },
+      data: { state: "RELEASED" },
+    });
+    expect(await service.preview(input)).toMatchObject({
+      totalCount: 1,
+      excludedCount: 0,
+    });
+
+    // The terminal status is unchanged when a reconnecting agent recovers its command.
+    const racing = db.$extends({
+      query: {
+        agentRun: {
+          async findMany({ args, query }) {
+            const runs = await query(args);
+            await db.operationHolder.update({ where: { id }, data: { state } });
+            return runs;
+          },
+        },
+      },
+    });
+    getPrismaClient.mockResolvedValueOnce(racing);
+    await expect(
+      new RunsService().deleteRunsWithOutcome([id], true),
+    ).rejects.toThrow("still holds");
+    expect(
+      await db.runCommand.findUnique({ where: { id: commandId } }),
+    ).toMatchObject({ runId: id });
+    expect(
+      await db.runCommand.count({
+        where: { runId: id, type: "DELETE_NATIVE" },
+      }),
+    ).toBe(0);
+    if (state === "RELEASING") {
+      // A command queued before the guard was introduced can still arrive.
+      const deletion = await db.runCommand.create({
+        data: {
+          id: `${id}-delete`,
+          runId: id,
+          agentId,
+          sequence: 1,
+          type: "DELETE_NATIVE",
+          payloadJson: '{"finishedOnly":true}',
+          idempotencyKey: `${id}:delete-native`,
+        },
+      });
+      const runs = new RunsService();
+      await expect(runs.claimCommand(agentId, deletion.id)).rejects.toThrow(
+        "still holds",
+      );
+      expect(
+        await runs.completeCommand(agentId, deletion.id, "SUCCEEDED"),
+      ).toMatchObject({
+        status: "FAILED",
+        error: expect.stringContaining("still holds"),
+      });
+      expect(await db.runCommand.count({ where: { id: commandId } })).toBe(1);
+    }
+  },
+);

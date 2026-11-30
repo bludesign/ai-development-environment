@@ -209,7 +209,7 @@ export function DsymTable({
                 {dsym.crashCount}
               </TableCell>
               <TableCell className="whitespace-nowrap">
-                <DateTime value={dsym.createdAt} />
+                <DateTime value={dsym.upload.createdAt} />
               </TableCell>
             </TableRow>
           );

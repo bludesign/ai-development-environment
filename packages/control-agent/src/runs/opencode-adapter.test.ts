@@ -180,6 +180,47 @@ beforeEach(() => {
 });
 
 describe("OpenCode 2 discovery", () => {
+  test("guards native deletion using shared activity and persisted busy times", async () => {
+    const { api, adapter } = prepare();
+    const shared = client();
+    runtime.shared.mockResolvedValue(shared);
+    shared.session.active.mockResolvedValueOnce({
+      [session.id]: { type: "running" },
+    });
+    await expect(
+      adapter.delete(session.id, "/workspace", true),
+    ).rejects.toThrow("active");
+    shared.session.active.mockRejectedValueOnce(
+      new Error("Activity unavailable"),
+    );
+    await expect(
+      adapter.assertInactive(session.id, "/workspace"),
+    ).rejects.toThrow("Activity unavailable");
+    api.session.get.mockResolvedValueOnce({
+      ...session,
+      time: { ...session.time, busy: 4 },
+    } as typeof session);
+    await expect(
+      adapter.assertInactive(session.id, "/workspace"),
+    ).rejects.toThrow("verify");
+    await expect(
+      adapter.assertInactive(session.id, "/workspace"),
+    ).resolves.toBeUndefined();
+    expect(api.session.remove).not.toHaveBeenCalled();
+    await adapter.delete(session.id, "/workspace", true);
+    expect(api.session.remove).toHaveBeenCalledOnce();
+    // Retry after native removal succeeded but its acknowledgement was lost.
+    const missing = { _tag: "SessionNotFoundError", sessionID: session.id };
+    api.session.get.mockRejectedValueOnce(missing);
+    await expect(
+      adapter.delete(session.id, "/workspace", true),
+    ).resolves.toBeUndefined();
+    expect(api.session.remove).toHaveBeenCalledOnce();
+    api.session.remove.mockRejectedValueOnce(missing);
+    await expect(
+      adapter.delete(session.id, "/workspace", true),
+    ).resolves.toBeUndefined();
+  });
   test("follows native session/message cursors and preserves complete histories", async () => {
     const { api, adapter } = prepare();
     api.session.list

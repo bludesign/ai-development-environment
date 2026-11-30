@@ -1,6 +1,8 @@
 import { getPrismaClient } from "@/data/prisma-client";
 import {
   ACTIVE_BUILD_STATUSES,
+  activeBuildDeployment,
+  activeBuildExport,
   buildHistoryWhere,
   type BuildHistoryFilter,
 } from "@/services/builds/builds.service";
@@ -13,6 +15,7 @@ import {
 import {
   pendingNativeDeletion,
   runListWhere,
+  runsWithRetainedExecutions,
   TERMINAL_STATUSES,
   type RunListFilter,
 } from "@/services/runs/runs.service";
@@ -149,7 +152,6 @@ export async function visitOlderCandidates(
   switch (input.resource) {
     case "BUILDS": {
       const filter = input.builds ?? {};
-      const active = { where: { status: { in: ACTIVE_BUILD_STATUSES } } };
       return scan(
         (after) =>
           db.build.findMany({
@@ -167,7 +169,12 @@ export async function visitOlderCandidates(
               snapshotJson: true,
               action: true,
               status: true,
-              _count: { select: { deployments: active, exports: active } },
+              _count: {
+                select: {
+                  deployments: { where: activeBuildDeployment },
+                  exports: { where: activeBuildExport },
+                },
+              },
             },
           }),
         (row) => row.createdAt,
@@ -202,8 +209,8 @@ export async function visitOlderCandidates(
       const kind = input.resource === "PLANS" ? "PLAN" : "SESSION";
       const where = runListWhere({ ...input.runs, kind });
       return scan(
-        (after) =>
-          db.agentRun.findMany({
+        async (after) => {
+          const rows = await db.agentRun.findMany({
             where: { AND: [where, windowWhere("createdAt", cutoff, after)] },
             orderBy: [...createdOrder],
             take: PAGE_SIZE,
@@ -218,14 +225,25 @@ export async function visitOlderCandidates(
                 select: { commands: { where: pendingNativeDeletion } },
               },
             },
-          }),
+          });
+          const retained = await runsWithRetainedExecutions(
+            db,
+            rows.map((row) => row.id),
+          );
+          return rows.map((row) => ({
+            ...row,
+            retainedExecution: retained.has(row.id),
+          }));
+        },
         (row) => row.createdAt,
         (row) => ({
           label: [`#${row.displayNumber}`, row.repositoryName, row.branch]
             .filter(Boolean)
             .join(" · "),
           excluded:
-            !TERMINAL_STATUSES.has(row.status) || row._count.commands > 0,
+            !TERMINAL_STATUSES.has(row.status) ||
+            row._count.commands > 0 ||
+            row.retainedExecution,
         }),
         visit,
       );
@@ -260,18 +278,26 @@ export async function visitOlderCandidates(
       return scan(
         (after) =>
           db.dsym.findMany({
-            where: { AND: [where, windowWhere("createdAt", cutoff, after)] },
-            orderBy: [...createdOrder],
+            where: {
+              AND: [where, { upload: { createdAt: { lt: cutoff } } }],
+              ...(after && {
+                OR: [
+                  { upload: { createdAt: { gt: after.time } } },
+                  { upload: { createdAt: after.time }, id: { gt: after.id } },
+                ],
+              }),
+            },
+            orderBy: [{ upload: { createdAt: "asc" } }, { id: "asc" }],
             take: PAGE_SIZE,
             select: {
               id: true,
-              createdAt: true,
+              upload: { select: { createdAt: true } },
               bundleName: true,
               shortVersion: true,
               bundleVersion: true,
             },
           }),
-        (row) => row.createdAt,
+        (row) => row.upload.createdAt,
         (row) => ({
           label: [row.bundleName, row.shortVersion, row.bundleVersion]
             .filter(Boolean)

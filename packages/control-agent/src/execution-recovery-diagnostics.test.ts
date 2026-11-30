@@ -116,6 +116,30 @@ describe.skipIf(process.platform === "win32")(
       expect(process.kill).not.toHaveBeenCalled();
     });
 
+    test("retains the completed build when ownership is lost after SIGTERM", async () => {
+      const helper = group + 1;
+      let leaderAlive = true;
+      ps.mockImplementation((_executable, args) => {
+        if (args[0] === "-p") return `${helper} ${group} helper`;
+        const rows = [`${helper} ${group} S helper`];
+        if (leaderAlive)
+          rows.push(`${group} ${group} S aide-execution:${marker}`);
+        return rows.join("\n");
+      });
+      vi.mocked(process.kill).mockImplementation(() => {
+        leaderAlive = false;
+        return true;
+      });
+      vi.spyOn(Date, "now").mockReturnValueOnce(0).mockReturnValue(2_000);
+
+      await expect(recoverExecution(identity)).rejects.toMatchObject({
+        name: "UnverifiedProcessGroupError",
+        diagnostic: `Process group ${group} (leader absent): PID ${helper} helper (marker match: unknown).`,
+      });
+      expect(vi.mocked(process.kill).mock.calls).toEqual([[-group, "SIGTERM"]]);
+      expect(executionCompletion(identity)).toEqual(completion);
+    });
+
     test("fingerprints all PIDs and their ownership even when diagnostic details fluctuate", async () => {
       const pids = Array.from({ length: 22 }, (_, i) => group + i + 1);
       let detailsAvailable = true;

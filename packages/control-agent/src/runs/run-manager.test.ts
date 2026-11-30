@@ -140,6 +140,76 @@ describe("RunManager command priority", () => {
     expect(remove).toHaveBeenCalledWith("thread-1", "/workspace/aide");
     expect(completeRunCommand).toHaveBeenCalledWith("delete-1", "SUCCEEDED");
   });
+
+  test.each(["DELETE_NATIVE_IF_FINISHED", "DELETE_NATIVE"])(
+    "checks every native attempt before a guarded %s deletes history",
+    async (type) => {
+      const claimed = {
+        ...command("delete", type),
+        payload: type === "DELETE_NATIVE" ? { finishedOnly: true } : {},
+        run: {
+          id: "run-1",
+          kind: "SESSION",
+          origin: "IMPORTED",
+          status: "COMPLETED",
+          provider: "CODEX",
+          worktree: { folder: "/repo" },
+          attempts: [{ nativeId: "first" }, { nativeId: "resumed" }],
+        },
+      } as RunCommand;
+      const client = {
+        claimRunCommand: vi.fn().mockResolvedValue(claimed),
+        completeRunCommand: vi.fn().mockResolvedValue({}),
+      };
+      const manager = new RunManager(client as never);
+      const provider = {
+        assertInactive: vi.fn(async (id) => {
+          if (id === "resumed") throw new Error("Session is active");
+        }),
+        delete: vi.fn(),
+      };
+      vi.spyOn(manager["adapters"], "get").mockReturnValue(provider as never);
+      await manager.execute(claimed);
+      expect(provider.delete).not.toHaveBeenCalled();
+      expect(client.completeRunCommand).toHaveBeenCalledWith(
+        "delete",
+        "FAILED",
+        "Session is active",
+      );
+      provider.assertInactive.mockResolvedValue(undefined);
+      await manager.execute(claimed);
+      expect(provider.delete.mock.calls).toEqual([
+        ["first", "/repo", true],
+        ["resumed", "/repo", true],
+      ]);
+      expect(client.completeRunCommand).toHaveBeenLastCalledWith(
+        "delete",
+        "SUCCEEDED",
+      );
+    },
+  );
+
+  test("a guarded native deletion leaves a locally active provider running", async () => {
+    const claimed = {
+      ...command("delete", "DELETE_NATIVE_IF_FINISHED"),
+      run: {
+        id: "run-1",
+        provider: "CLAUDE",
+        status: "COMPLETED",
+        worktree: { folder: "/repo" },
+        attempts: [{ nativeId: "live" }],
+      },
+    } as RunCommand;
+    const manager = new RunManager({} as never);
+    manager["active"].set("run-1", { handle: { interrupt: vi.fn() } } as never);
+    const adapter = { delete: vi.fn(), assertInactive: vi.fn() };
+    vi.spyOn(manager["adapters"], "get").mockReturnValue(adapter as never);
+    await expect(manager["deleteNative"](claimed)).rejects.toThrow(
+      "no longer finished",
+    );
+    expect(manager["interruptionRequests"].size).toBe(0);
+    expect(adapter.delete).not.toHaveBeenCalled();
+  });
 });
 
 describe("RunManager history sync", () => {

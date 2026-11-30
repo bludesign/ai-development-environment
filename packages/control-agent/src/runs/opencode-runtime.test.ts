@@ -5,6 +5,7 @@ const mocks = vi.hoisted(() => ({
   ensure: vi.fn(),
   stop: vi.fn(),
   discover: vi.fn(),
+  stat: vi.fn(),
   headers: vi.fn(),
   make: vi.fn(),
   lookup: vi.fn(),
@@ -18,13 +19,18 @@ vi.mock("node:child_process", () => ({
     [Symbol.for("nodejs.util.promisify.custom")]: mocks.execute,
   }),
 }));
-vi.mock("node:fs/promises", () => ({ mkdir: vi.fn(), rm: vi.fn() }));
+vi.mock("node:fs/promises", () => ({
+  mkdir: vi.fn(),
+  rm: vi.fn(),
+  stat: mocks.stat,
+}));
 vi.mock("../config.js", () => ({
   configPath: () => "/tmp/control/config.json",
 }));
 vi.mock("../executable-lookup.js", () => ({ findExecutable: mocks.lookup }));
 vi.mock("@opencode/client", () => ({ OpenCode: { make: mocks.make } }));
 vi.mock("@opencode/client/service", () => ({
+  fallback: () => "/tmp/opencode/service.json",
   Service: {
     ensure: mocks.ensure,
     stop: mocks.stop,
@@ -53,6 +59,17 @@ beforeEach(() => {
   mocks.stop.mockResolvedValue(undefined);
 });
 describe("OpenCode runtime ownership", () => {
+  test("guarded discovery distinguishes an absent service from an unreachable registration", async () => {
+    mocks.discover.mockResolvedValue(undefined);
+    mocks.stat.mockResolvedValueOnce({});
+    await expect(sharedOpenCodeClient(true)).rejects.toThrow(
+      "Cannot verify activity",
+    );
+    mocks.stat.mockRejectedValueOnce(
+      Object.assign(new Error(), { code: "ENOENT" }),
+    );
+    await expect(sharedOpenCodeClient(true)).resolves.toBeUndefined();
+  });
   test("passes only the execution-owned marker to its private service without changing global env", async () => {
     const original = process.env.AIDE_EXECUTION_MARKER;
     mocks.executionEnv = { AIDE_EXECUTION_MARKER: "owned-run-marker" };

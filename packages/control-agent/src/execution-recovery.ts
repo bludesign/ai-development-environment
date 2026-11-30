@@ -427,10 +427,8 @@ async function cleanupGroups(
       await delay(25, signal);
     if (members.length) {
       // Verify identity again before escalation; a PID can be reused meanwhile.
-      if (unverifiedMembers(group, journal.marker, members))
-        throw new Error(
-          `Execution process group ${group} changed identity before cleanup completed`,
-        );
+      const remaining = unverifiedMembers(group, journal.marker, members);
+      if (remaining) throw unverifiedGroupError(group, remaining);
       try {
         process.kill(-group, "SIGKILL");
       } catch (error) {

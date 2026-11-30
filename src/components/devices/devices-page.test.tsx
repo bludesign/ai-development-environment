@@ -288,6 +288,32 @@ describe("DevicesPage", () => {
     );
   });
 
+  test("does not offer bulk actions on previous rows after a filter request fails", async () => {
+    request
+      .mockResolvedValueOnce({ iosDevices: [device({ status: "REGISTERED" })] })
+      .mockRejectedValueOnce(new Error("Could not load rejected devices"));
+    render(<DevicesPage />);
+    fireEvent.click(
+      await screen.findByRole("checkbox", { name: "Select Test iPhone" }),
+    );
+    const filter = screen.getByRole("combobox", {
+      name: "Filter devices by status",
+    });
+    filter.focus();
+    fireEvent.keyDown(filter, { key: "ArrowDown" });
+    fireEvent.click(await screen.findByRole("option", { name: "Rejected" }));
+    expect(
+      await screen.findByText("Could not load rejected devices"),
+    ).toBeDefined();
+    expect(
+      screen.queryByRole("checkbox", { name: "Select all visible devices" }),
+    ).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: /Delete selected/ }),
+    ).toBeNull();
+    expect(screen.queryByText("Test iPhone")).toBeNull();
+  });
+
   test("does not apply a response from a previously selected status", async () => {
     let resolveAll!: (value: unknown) => void;
     let resolvePending!: (value: unknown) => void;

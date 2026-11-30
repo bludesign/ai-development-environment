@@ -130,6 +130,12 @@ const FINAL_JOB_STATUSES = new Set([
   "TIMED_OUT",
 ]);
 export const ACTIVE_BUILD_STATUSES = ["QUEUED", "PREPARING", "RUNNING"];
+export const activeBuildDeployment = {
+  status: { in: [...ACTIVE_BUILD_STATUSES, "TRANSFERRING"] },
+} satisfies Prisma.BuildDeploymentWhereInput;
+export const activeBuildExport = {
+  status: { in: ACTIVE_BUILD_STATUSES },
+} satisfies Prisma.BuildExportWhereInput;
 const MAX_BUILD_LOG_BATCH = 200;
 
 type JsonObject = Record<string, unknown>;
@@ -4268,11 +4274,11 @@ export class BuildsService {
         codebaseId: true,
         worktreeId: true,
         deployments: {
-          where: { status: { in: ACTIVE_BUILD_STATUSES } },
+          where: activeBuildDeployment,
           select: { id: true },
         },
         exports: {
-          where: { status: { in: ACTIVE_BUILD_STATUSES } },
+          where: activeBuildExport,
           select: { id: true },
         },
       },
@@ -4300,13 +4306,12 @@ export class BuildsService {
       // database delete and artifact job one commit so an intervening deploy
       // or export can never lose its build files.
       const removeReviewed = async (transaction: Prisma.TransactionClient) => {
-        const active = { status: { in: ACTIVE_BUILD_STATUSES } };
         const result = await transaction.build.deleteMany({
           where: {
             id: build.id,
             status: { notIn: ACTIVE_BUILD_STATUSES },
-            deployments: { none: active },
-            exports: { none: active },
+            deployments: { none: activeBuildDeployment },
+            exports: { none: activeBuildExport },
           },
         });
         if (result.count !== 1)

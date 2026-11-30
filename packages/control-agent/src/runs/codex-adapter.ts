@@ -2,9 +2,9 @@ import {
   execFile,
   type ChildProcessWithoutNullStreams,
 } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 import type { RunSessionInfo } from "@ai-development-environment/agent-contract/runs";
@@ -43,10 +43,20 @@ type JsonRpcMessage = {
   method?: string;
   params?: unknown;
   result?: unknown;
-  error?: { message?: string };
+  error?: { code?: number; message?: string };
 };
 
 const execFileAsync = promisify(execFile);
+
+function missingCodexThread(error: unknown, id: string): boolean {
+  return (
+    error instanceof Error &&
+    "code" in error &&
+    error.code === -32600 &&
+    (error.message === `thread not found: ${id}` ||
+      error.message === `no rollout found for thread id ${id}`)
+  );
+}
 
 async function codexSessionInfo(
   thread: Record<string, unknown>,
@@ -167,6 +177,7 @@ class CodexAppServer {
     Set<(message: JsonRpcMessage) => void>
   >();
   private initialized?: Promise<void>;
+  private initialization: Record<string, unknown> = {};
   private modelCatalogDirectory?: string;
 
   private ensureStarted(): Promise<void> {
@@ -225,14 +236,16 @@ class CodexAppServer {
       child.once("spawn", resolve);
       child.once("error", reject);
     });
-    await this.requestDirect("initialize", {
-      clientInfo: {
-        name: "ai-development-environment-control-agent",
-        title: "AI Development Environment",
-        version: "0.1.0",
-      },
-      capabilities: { experimentalApi: true },
-    });
+    this.initialization = asRecord(
+      await this.requestDirect("initialize", {
+        clientInfo: {
+          name: "ai-development-environment-control-agent",
+          title: "AI Development Environment",
+          version: "0.1.0",
+        },
+        capabilities: { experimentalApi: true },
+      }),
+    );
     this.notify("initialized", {});
     await this.requestDirect("model/list", {
       cursor: null,
@@ -308,7 +321,12 @@ class CodexAppServer {
       this.pending.delete(message.id);
       if (message.error)
         pending.reject(
-          new Error(message.error.message || "Codex request failed"),
+          Object.assign(
+            new Error(message.error.message || "Codex request failed"),
+            {
+              code: message.error.code,
+            },
+          ),
         );
       else pending.resolve(message.result);
       return;
@@ -341,6 +359,25 @@ class CodexAppServer {
   async request(method: string, params: unknown): Promise<unknown> {
     await this.ensureStarted();
     return this.requestDirect(method, params);
+  }
+
+  async writerLockHome(): Promise<string> {
+    await this.ensureStarted();
+    const { userAgent, codexHome } = this.initialization;
+    // 0.147.0 extended the cross-process writer lock to legacy threads.
+    const version =
+      typeof userAgent === "string" &&
+      /^[^/]+\/(\d+)\.(\d+)\.\d+(?:\s|$)/.exec(userAgent);
+    if (
+      !version ||
+      (Number(version[1]) === 0 && Number(version[2]) < 147) ||
+      typeof codexHome !== "string" ||
+      !isAbsolute(codexHome)
+    )
+      throw new Error(
+        "Verifying inactive threads requires Codex 0.147.0 or newer with a local Codex home.",
+      );
+    return codexHome;
   }
 
   notify(method: string, params: unknown): void {
@@ -459,6 +496,9 @@ export class CodexAdapter implements ProviderAdapter {
     nativeDelete: true,
   } as const;
   private readonly server = new CodexAppServer();
+  // thread/delete stops threads loaded by its own server before acquiring the
+  // store's writer locks. This server never starts or resumes a thread.
+  private readonly cleanupServer = new CodexAppServer();
   private readonly isolatedServers = new Set<CodexAppServer>();
   private readonly hydrationCache = new Map<
     string,
@@ -739,8 +779,91 @@ export class CodexAdapter implements ProviderAdapter {
     };
   }
 
-  async delete(nativeId: string): Promise<void> {
-    await this.server.request("thread/delete", { threadId: nativeId });
+  async assertInactive(nativeId: string, cwd: string): Promise<void> {
+    await this.inactiveThreadExists(nativeId, cwd);
+  }
+
+  private async inactiveThreadExists(
+    nativeId: string,
+    cwd: string,
+  ): Promise<boolean> {
+    const home = await this.cleanupServer.writerLockHome();
+    if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(nativeId))
+      throw new Error("Invalid Codex thread ID for cleanup");
+    // A different Codex process can own an unloaded thread. Stale lock files
+    // are conservatively retained until Codex sweeps them. The delete RPC
+    // re-acquires the actual lock atomically if a writer appears after this check.
+    const lock = await lstat(
+      join(home, "thread-writer-locks", `${nativeId}.lock`),
+    ).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    });
+    if (lock)
+      throw new Error("Codex thread has a writer lock; its history was kept.");
+    let thread: Record<string, unknown>;
+    try {
+      const response = asRecord(
+        await this.cleanupServer.request("thread/read", { threadId: nativeId }),
+      );
+      thread = asRecord(response.thread);
+    } catch (error) {
+      // A metadata-only read falls back to persisted storage. This error is
+      // returned when neither a live thread nor a persisted record exists.
+      if (
+        missingCodexThread(error, nativeId) ||
+        (error instanceof Error &&
+          "code" in error &&
+          error.code === -32600 &&
+          error.message === `thread not loaded: ${nativeId}`)
+      )
+        return false;
+      throw error;
+    }
+    if (
+      thread.id !== nativeId ||
+      typeof thread.cwd !== "string" ||
+      resolve(thread.cwd) !== resolve(cwd) ||
+      asRecord(thread.status).type !== "notLoaded"
+    )
+      throw new Error(
+        "Codex could not verify an inactive thread in this worktree.",
+      );
+    const page = asRecord(
+      await this.cleanupServer.request("thread/turns/list", {
+        threadId: nativeId,
+        limit: 1,
+        sortDirection: "desc",
+        itemsView: "notLoaded",
+      }),
+    );
+    const latest = asRecord(Array.isArray(page.data) ? page.data[0] : null);
+    if (
+      !["completed", "failed", "interrupted"].includes(String(latest.status)) ||
+      typeof latest.completedAt !== "number" ||
+      !Number.isFinite(latest.completedAt)
+    )
+      throw new Error(
+        "Codex could not verify that the latest turn finished; its history was kept.",
+      );
+    return true;
+  }
+
+  async delete(
+    nativeId: string,
+    cwd: string,
+    finishedOnly = false,
+  ): Promise<void> {
+    if (!finishedOnly) {
+      await this.server.request("thread/delete", { threadId: nativeId });
+      return;
+    }
+    if (!(await this.inactiveThreadExists(nativeId, cwd))) return;
+    try {
+      await this.cleanupServer.request("thread/delete", { threadId: nativeId });
+    } catch (error) {
+      if (!missingCodexThread(error, nativeId)) throw error;
+    }
   }
 
   async discover(
@@ -850,6 +973,7 @@ export class CodexAdapter implements ProviderAdapter {
   async close(): Promise<void> {
     await Promise.all([
       this.server.close(),
+      this.cleanupServer.close(),
       ...[...this.isolatedServers].map((server) => server.close()),
     ]);
     this.isolatedServers.clear();

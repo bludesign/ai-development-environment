@@ -261,7 +261,11 @@ export function DevicesPage() {
         <Select
           disabled={busy}
           onValueChange={(value) => {
+            if (value === status) return;
+            requestSequence.current += 1;
+            setDevices([]);
             setSelectedIds(new Set());
+            setLoading(true);
             setStatus(value as typeof status);
           }}
           value={status}

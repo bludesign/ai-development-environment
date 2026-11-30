@@ -1,10 +1,10 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdir, rm } from "node:fs/promises";
+import { mkdir, rm, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { OpenCode, type OpenCodeClient } from "@opencode/client";
-import { Service } from "@opencode/client/service";
+import { fallback, Service } from "@opencode/client/service";
 import { executionEnvironment } from "../execution-recovery.js";
 import { configPath } from "../config.js";
 import { findExecutable } from "../executable-lookup.js";
@@ -125,12 +125,25 @@ export class OpenCodeRuntime {
 }
 
 /** Read-only discovery never starts or stops the user's service. */
-export async function sharedOpenCodeClient(): Promise<
-  OpenCodeClient | undefined
-> {
+export async function sharedOpenCodeClient(
+  verifyRegistration = false,
+): Promise<OpenCodeClient | undefined> {
   const endpoint = await Service.discover({
     version: supportedOpenCodeVersion,
   });
+  // Discovery also returns undefined for unhealthy or incompatible services.
+  // For deletion, only a missing registration can be treated as absent.
+  if (verifyRegistration && !endpoint) {
+    try {
+      await stat(fallback());
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      throw error;
+    }
+    throw new Error(
+      "Cannot verify activity on the registered OpenCode service",
+    );
+  }
   return endpoint
     ? OpenCode.make({
         baseUrl: endpoint.url,

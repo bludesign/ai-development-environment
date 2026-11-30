@@ -40,6 +40,7 @@ import {
   forgetExecution,
 } from "../execution-recovery.js";
 import type { OperationResource } from "@ai-development-environment/agent-contract/operation-resources";
+import { DELETE_FINISHED_NATIVE_COMMAND } from "@ai-development-environment/agent-contract/runs";
 
 type RunExecutionIdentity = {
   agentId: string;
@@ -378,6 +379,7 @@ export class RunManager {
         case "REVISE_ANSWER":
           await this.reviseAnswer(claimed);
           return;
+        case DELETE_FINISHED_NATIVE_COMMAND:
         case "DELETE_NATIVE":
           await this.deleteNative(claimed);
           return;
@@ -1029,7 +1031,35 @@ export class RunManager {
 
   private async deleteNative(command: RunCommand): Promise<void> {
     if (!command.run.worktree) throw new Error("Run worktree is unavailable");
+    const cwd = command.run.worktree.folder;
+    const adapter = this.adapters.get(command.run.provider);
+    if (!adapter)
+      throw new Error(`Provider ${command.run.provider} is unavailable`);
+    const nativeIds = [
+      ...new Set(
+        command.run.attempts.flatMap(({ nativeId }) =>
+          nativeId ? [nativeId] : [],
+        ),
+      ),
+    ];
+    const finishedOnly =
+      command.type === DELETE_FINISHED_NATIVE_COMMAND ||
+      command.payload.finishedOnly === true;
     const active = this.active.get(command.runId);
+    if (finishedOnly) {
+      if (
+        active ||
+        !["COMPLETED", "FAILED", "CANCELLED"].includes(command.run.status)
+      )
+        throw new Error("The run is no longer finished. Its history was kept.");
+      // Check every attempt before removing any part of a multi-attempt run.
+      if (nativeIds.length > 1) {
+        for (const id of nativeIds) await adapter.assertInactive(id, cwd);
+      }
+      for (const id of nativeIds) await adapter.delete(id, cwd, true);
+      await this.completeCommand(command.id, "SUCCEEDED");
+      return;
+    }
     if (active) {
       this.interruptionRequests.set(command.runId, "CANCELLED");
       await this.interruptActive(active, "CANCELLED");
@@ -1062,13 +1092,9 @@ export class RunManager {
       ),
     );
     for (const entry of deferred) this.executingCommands.delete(entry.id);
-    const adapter = this.adapters.get(command.run.provider);
-    if (!adapter)
-      throw new Error(`Provider ${command.run.provider} is unavailable`);
-    for (const attempt of command.run.attempts) {
-      if (!attempt.nativeId) continue;
+    for (const id of nativeIds) {
       try {
-        await adapter.delete(attempt.nativeId, command.run.worktree.folder);
+        await adapter.delete(id, cwd);
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         if (!/(?:not found|unknown (?:session|thread)|\b404\b)/i.test(message))
