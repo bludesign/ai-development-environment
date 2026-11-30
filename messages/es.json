@@ -1,4 +1,35 @@
 {
+  "ageCleanup": {
+    "action": "Eliminar registros antiguos…",
+    "days": "Número de días",
+    "invalid": "Introduce un número entero positivo de días.",
+    "filters": "Filtros actuales",
+    "all": "Todos los registros de esta vista",
+    "stale": "Los registros coincidentes han cambiado. Revisa la nueva vista previa antes de eliminar.",
+    "deleted": "{count, plural, one {# registro eliminado.} other {# registros eliminados.}}",
+    "queued": "{count, plural, one {# ejecución en cola para eliminar su historial nativo.} other {# ejecuciones en cola para eliminar su historial nativo.}}",
+    "failed": "{count, plural, one {# eliminación fallida.} other {# eliminaciones fallidas.}}",
+    "close": "Cerrar",
+    "excluded": "{count, plural, one {# registro protegido excluido.} other {# registros protegidos excluidos.}}",
+    "loading": "Cargando vista previa…",
+    "retry": "Actualizar vista previa",
+    "matching": "{count, plural, =0 {Ningún registro coincidente} one {# registro coincidente} other {# registros coincidentes}}",
+    "before": "Antes de",
+    "sources": "Registros de consola: {console} · Eventos de analítica: {analytics}",
+    "more": "Cargar más",
+    "cancel": "Cancelar",
+    "delete": "{count, plural, one {Eliminar # registro} other {Eliminar # registros}}",
+    "description": {
+      "BUILDS": "Revisa las compilaciones finalizadas por fecha de creación. Al eliminarlas, se borran sus registros y carpetas.",
+      "ANALYTICS_EVENTS": "Revisa los eventos de analítica según la hora del evento en el cliente. Se conservan los separadores.",
+      "CONSOLE_LOGS": "Revisa los registros de consola según la hora del evento en el cliente. Se conservan los separadores.",
+      "UNIFIED": "Revisa los registros de consola y eventos de analítica según la hora del evento en el cliente. Se conservan los separadores.",
+      "CRASHES": "Revisa los informes de fallos por fecha de subida. También se eliminan los archivos de informe que ya no tienen referencias.",
+      "DSYMS": "Revisa los paquetes dSYM indexados por fecha de subida. Los informes ya simbolizados conservan sus símbolos.",
+      "SESSIONS": "Revisa las sesiones finalizadas por fecha de creación. También se elimina su historial nativo.",
+      "PLANS": "Revisa los planes finalizados por fecha de creación. También se elimina su historial nativo."
+    }
+  },
   "metadata": {
     "title": "AI Development Environment",
     "description": "Un entorno de desarrollo centrado en la inteligencia artificial."
@@ -5125,6 +5156,15 @@
     "runFailed": "No se pudo ejecutar la compilación en este destino."
   },
   "devices": {
+    "selectAll": "Seleccionar todos los dispositivos visibles",
+    "selectDevice": "Seleccionar {name}",
+    "exportSelected": "Exportar selección a TSV ({count})",
+    "deleteSelected": "Eliminar selección ({count})",
+    "deleteSelectedTitle": "¿Eliminar los dispositivos seleccionados ({count})?",
+    "deleteSelectedDescription": "Se eliminarán los dispositivos locales seleccionados, sus intentos de inscripción y su historial de IP. Apple conservará sus registros.",
+    "registeringSelection": "Espera a que termine el registro en Apple o desmarca los dispositivos que se están registrando para eliminar los demás.",
+    "rejectedSelection": "Los dispositivos rechazados se excluyen de las exportaciones TSV para Apple.",
+    "exportFailed": "No se pudo exportar el TSV (HTTP {status}).",
     "title": "Dispositivos",
     "description": "Inscribe iPhone y iPad, revisa el historial de conexión y registra en Apple los dispositivos aprobados.",
     "export": "Exportar TSV para Apple",

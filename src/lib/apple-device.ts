@@ -71,6 +71,11 @@ const PRODUCT_NAMES: Record<string, string> = {
   "iPhone18,2": "iPhone 17 Pro Max",
   "iPhone18,3": "iPhone 17",
   "iPhone18,4": "iPhone Air",
+  "iPhone18,5": "iPhone 17e",
+  "iPhone19,2": "iPhone 18 Pro",
+  "iPhone19,3": "iPhone 18 Pro Max",
+  "iPhone19,4": "iPhone Duo",
+  "iPhone19,7": "iPhone 18 Pro Max",
 
   // iPad
   "iPad6,11": "iPad (5th generation)",
@@ -135,6 +140,16 @@ const PRODUCT_NAMES: Record<string, string> = {
   "iPad16,4": "iPad Pro 11-inch (M4)",
   "iPad16,5": "iPad Pro 13-inch (M4)",
   "iPad16,6": "iPad Pro 13-inch (M4)",
+  "iPad16,8": "iPad Air 11-inch (M4)",
+  "iPad16,9": "iPad Air 11-inch (M4)",
+  "iPad16,10": "iPad Air 13-inch (M4)",
+  "iPad16,11": "iPad Air 13-inch (M4)",
+  "iPad17,1": "iPad Pro 11-inch (M5)",
+  "iPad17,2": "iPad Pro 11-inch (M5)",
+  "iPad17,3": "iPad Pro 13-inch (M5)",
+  "iPad17,4": "iPad Pro 13-inch (M5)",
+  "iPad19,1": "iPad mini (A20 Pro)",
+  "iPad19,2": "iPad mini (A20 Pro)",
 
   // iPod touch
   "iPod5,1": "iPod touch (5th generation)",

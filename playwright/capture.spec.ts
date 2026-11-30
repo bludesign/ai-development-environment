@@ -404,6 +404,26 @@ test.describe("app screenshots", () => {
           page.getByText("Simulator operation result", { exact: true }),
         ).toBeVisible();
       }
+      if (route.deviceSelection) {
+        for (const name of ["Acme Device Lab", "Acme QA iPhone"]) {
+          await page
+            .getByRole("checkbox", { name: `Select ${name}`, exact: true })
+            .click();
+        }
+        await expect(
+          page.getByRole("button", { name: "Export selected TSV (2)" }),
+        ).toBeEnabled();
+      }
+      if (route.cleanupDays) {
+        await page.getByRole("button", { name: "Delete older than…" }).click();
+        const sheet = page.getByRole("dialog");
+        await sheet
+          .getByRole("spinbutton", { name: "Number of days" })
+          .fill(String(route.cleanupDays));
+        await expect(
+          sheet.getByRole("button", { name: /^Delete [1-9][0-9]* records?$/ }),
+        ).toBeEnabled();
+      }
       if (route.simulatorSelection) {
         await page.getByRole("button", { name: "Edit", exact: true }).click();
         const group = page.getByRole("checkbox", {

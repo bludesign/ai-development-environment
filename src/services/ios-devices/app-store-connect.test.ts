@@ -168,14 +168,16 @@ function json(value: unknown, status = 200): Response {
 
 function setupPrisma() {
   const matchesWhere = (where: {
-    id?: string;
+    id?: string | { in: string[] };
     status?: string | { in?: string[]; not?: string };
     registrationClaimedAt?: Date;
     OR?: Array<{
       registrationClaimedAt: null | { lt: Date };
     }>;
   }) => {
-    if (where.id && where.id !== device.id) return false;
+    if (typeof where.id === "string" && where.id !== device.id) return false;
+    if (typeof where.id === "object" && !where.id.in.includes(device.id))
+      return false;
     if (typeof where.status === "string" && where.status !== device.status) {
       return false;
     }
@@ -214,7 +216,7 @@ function setupPrisma() {
     }
     return true;
   };
-  const prisma = {
+  const models = {
     iosDeviceSettings: {
       upsert: vi.fn(async () => settings),
       update: vi.fn(async ({ data }: { data: Partial<SettingsState> }) => {
@@ -223,6 +225,10 @@ function setupPrisma() {
       }),
     },
     iosDevice: {
+      count: vi.fn(
+        async ({ where }: { where: Parameters<typeof matchesWhere>[0] }) =>
+          matchesWhere(where) ? 1 : 0,
+      ),
       findUnique: vi.fn(async () => device),
       updateMany: vi.fn(
         async ({
@@ -249,6 +255,12 @@ function setupPrisma() {
         return device;
       }),
     },
+  };
+  const prisma = {
+    ...models,
+    $transaction: vi.fn((operation: (tx: typeof models) => Promise<unknown>) =>
+      operation(models),
+    ),
   };
   getPrismaClient.mockResolvedValue(prisma);
   return prisma;
@@ -444,19 +456,46 @@ describe("App Store Connect device registration", () => {
     });
   });
 
-  test("does not delete a device claimed for registration after the initial read", async () => {
+  test("does not delete a device claimed for registration while deleting", async () => {
     const prisma = await getPrismaClient();
-    vi.mocked(prisma.iosDevice.findUnique).mockImplementationOnce(async () => {
-      const snapshot = { ...device };
+    vi.mocked(prisma.iosDevice.deleteMany).mockImplementationOnce(async () => {
       device.status = "REGISTERING";
       device.registrationClaimedAt = new Date();
-      return snapshot;
+      return { count: 0 };
     });
 
     await expect(
       new IosDevicesService(fetcher).deleteDevice(device.id),
     ).rejects.toThrow("Wait for Apple registration");
     expect(device.status).toBe("REGISTERING");
+    expect(prisma.iosDevice.deleteMany).toHaveBeenCalledWith({
+      where: { id: { in: [device.id] }, status: { not: "REGISTERING" } },
+    });
+  });
+
+  test("atomically deletes exactly the selected devices", async () => {
+    const prisma = await getPrismaClient();
+    prisma.iosDevice.deleteMany.mockResolvedValueOnce({ count: 2 });
+    const service = new IosDevicesService(fetcher);
+    await expect(
+      service.deleteDevices([device.id, "second", device.id]),
+    ).resolves.toBe(2);
+    expect(prisma.iosDevice.deleteMany).toHaveBeenCalledWith({
+      where: {
+        id: { in: [device.id, "second"] },
+        status: { not: "REGISTERING" },
+      },
+    });
+    await expect(service.deleteDevices([])).rejects.toThrow(
+      "Select at least one device",
+    );
+    await expect(service.deleteDevices([device.id, "missing"])).rejects.toThrow(
+      "Device not found",
+    );
+    expect(prisma.$transaction).toHaveBeenCalledTimes(2);
+    await expect(prisma.$transaction.mock.results[1].value).rejects.toThrow(
+      "Device not found",
+    );
   });
 
   test("excludes rejected devices from the Apple TSV", async () => {
@@ -483,6 +522,24 @@ describe("App Store Connect device registration", () => {
       where: { status: { not: "REJECTED" } },
       orderBy: { displayName: "asc" },
     });
+  });
+
+  test("scopes selected TSV exports to the supplied IDs and non-rejected devices", async () => {
+    const prisma = await getPrismaClient();
+    const service = new IosDevicesService(fetcher);
+    const tsv = await service.exportTsv([device.id, device.id]);
+    expect(tsv.split("\n")).toEqual([
+      "Device ID\tDevice Name\tDevice Platform",
+      `${device.udid}\t${device.displayName}\tios`,
+    ]);
+    expect(prisma.iosDevice.findMany).toHaveBeenCalledWith({
+      where: { id: { in: [device.id] }, status: { not: "REJECTED" } },
+      orderBy: { displayName: "asc" },
+    });
+    await expect(service.exportTsv([])).rejects.toThrow(
+      "Select at least one device",
+    );
+    expect(prisma.iosDevice.findMany).toHaveBeenCalledTimes(1);
   });
 
   test("validates, stores, verifies, and redacts a new .p8 key", async () => {

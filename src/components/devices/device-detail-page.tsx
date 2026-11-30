@@ -375,7 +375,7 @@ export function DeviceDetailPage({ id }: { id: string }) {
             />
           </div>
           <p className="mt-1 text-sm text-muted-foreground">
-            {firmware?.name ?? device.product ?? t("unavailable")}
+            {firmware?.name ?? device.productName ?? t("unavailable")}
           </p>
           <p className="mt-1 font-mono text-xs text-muted-foreground">
             {device.maskedUdid}
@@ -469,7 +469,7 @@ export function DeviceDetailPage({ id }: { id: string }) {
                 {t("deviceModel")}
               </dt>
               <dd className="mt-1">
-                {firmware?.name ?? device.product ?? t("unavailable")}
+                {firmware?.name ?? device.productName ?? t("unavailable")}
                 {firmware && (
                   <span className="ml-2 font-mono text-xs text-muted-foreground">
                     {firmware.identifier}

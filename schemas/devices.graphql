@@ -92,6 +92,8 @@ type IosDevice {
   displayName: String!
   "The product associated with this iOS device. May be null when unavailable or not applicable."
   product: String
+  "Marketing name for the hardware, falling back to the reported product identifier."
+  productName: String
   "The OS version associated with this iOS device. May be null when unavailable or not applicable."
   osVersion: String
   "The platform associated with this iOS device."
@@ -130,6 +132,8 @@ type IosDeviceSummary {
   displayName: String!
   "The product associated with this iOS device summary. May be null when unavailable or not applicable."
   product: String
+  "Marketing name for the hardware, falling back to the reported product identifier."
+  productName: String
   "The OS version associated with this iOS device summary. May be null when unavailable or not applicable."
   osVersion: String
   "The platform associated with this iOS device summary."
@@ -272,6 +276,8 @@ extend type Mutation {
     "Identifier of the resource to return or affect."
     id: ID!
   ): Boolean!
+  "Deletes the selected local devices and returns the number removed. Active Apple registrations must finish first."
+  deleteIosDevices("Identifiers of the devices to delete." ids: [ID!]!): Int!
   "Registers an iOS device and returns an iOS device."
   registerIosDevice(
     "Identifier of the resource to return or affect."

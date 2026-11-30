@@ -70,6 +70,8 @@ export type RouteEntry = {
   sessionAgents?: boolean;
   /** Show simulator Edit mode with one agent's eligible devices selected. */
   simulatorSelection?: boolean;
+  deviceSelection?: boolean;
+  cleanupDays?: number;
   /** Show simulator automation entries in the tool catalog or workflow palette. */
   simulatorAutomation?: "tools" | "workflows";
   commandPortCapture?: "addresses" | "conflict";
@@ -180,6 +182,12 @@ export const routes: RouteEntry[] = [
 
   // Runs
   { name: "sessions", path: "/ai/sessions" },
+  {
+    name: "sessions-cleanup-preview",
+    path: "/ai/sessions",
+    cleanupDays: 2,
+    desktopOnly: true,
+  },
   {
     name: "session-detail",
     path: `/ai/sessions/${ids.runs.sessionSearch}`,
@@ -563,6 +571,12 @@ export const routes: RouteEntry[] = [
 
   // Devices
   { name: "devices", path: "/system/devices" },
+  {
+    name: "devices-selection",
+    path: "/system/devices",
+    deviceSelection: true,
+    desktopOnly: true,
+  },
   { name: "device-detail", path: `/system/devices/${ids.devices.iphone}` },
   { name: "device-enroll", path: "/system/devices/enroll" },
 

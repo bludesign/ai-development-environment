@@ -1,0 +1,131 @@
+"History lists that support one-time age-based deletion."
+enum OlderThanResource {
+  "Build history, including iOS and Android builds."
+  BUILDS
+  "Analytics events."
+  ANALYTICS_EVENTS
+  "Console log entries."
+  CONSOLE_LOGS
+  "Uploaded crash and diagnostic reports."
+  CRASHES
+  "Indexed dSYM bundles."
+  DSYMS
+  "Console logs and analytics events in the unified timeline."
+  UNIFIED
+  "Agent sessions."
+  SESSIONS
+  "Agent plans."
+  PLANS
+}
+
+"Filters from the build history being reviewed."
+input OlderBuildFilter {
+  "Only builds belonging to this app."
+  appId: ID
+  "Only builds from this repository."
+  repositoryId: ID
+  "Only builds from this iOS or Android configuration."
+  configurationId: ID
+  "Historical branch recorded in the build snapshot."
+  branch: String
+  "Only builds with this status."
+  status: BuildStatus
+}
+
+"Filters from the session or plan list being reviewed."
+input OlderRunFilter {
+  "Only runs belonging to this app."
+  appId: ID
+  "Only runs on this agent."
+  agentId: ID
+  "ACTIVE (unarchived), ARCHIVED, or ALL."
+  archive: String = "ACTIVE"
+  "Only runs from this provider."
+  provider: String
+  "Only runs with this origin."
+  origin: RunOrigin
+  "Text search used by the run list."
+  search: String
+}
+
+"Age and list filters for a single cleanup. Only supply the filter for the chosen resource."
+input DeleteOlderThanInput {
+  "List whose records are being reviewed."
+  resource: OlderThanResource!
+  "Positive number of complete 24-hour periods before the time the preview was created."
+  days: Int!
+  "Build history filters."
+  builds: OlderBuildFilter
+  "Session or plan filters."
+  runs: OlderRunFilter
+  "Telemetry view and filters. Timeline pagination and separator visibility are ignored."
+  telemetry: TelemetryTimelineInput
+  "Crash report filters."
+  crashes: CrashReportFilter
+  "Indexed dSYM bundle filters."
+  dsyms: DsymFilter
+}
+
+"One eligible record in a deletion preview."
+type DeleteOlderThanItem {
+  "Stable record identifier."
+  id: ID!
+  "Identifying text from the history list."
+  label: String!
+  "ISO 8601 timestamp used to evaluate the age of the record."
+  timestamp: String!
+}
+
+"A page of eligible records from one fixed-cutoff preview."
+type DeleteOlderThanPreview {
+  "Opaque token required to page or confirm this preview."
+  token: String!
+  "Exclusive ISO 8601 UTC cutoff. Records exactly at this instant are kept."
+  cutoff: String!
+  "Number of eligible records across all pages."
+  totalCount: Int!
+  "Number of matching older records protected because work is still active or deletion is pending."
+  excludedCount: Int!
+  "Number of eligible console rows, or zero for other resource types."
+  consoleCount: Int!
+  "Number of eligible analytics rows, or zero for other resource types."
+  analyticsCount: Int!
+  "Requested slice of eligible records, oldest first."
+  items: [DeleteOlderThanItem!]!
+}
+
+"Outcome of confirming an age-based cleanup."
+type DeleteOlderThanResult {
+  "Number of records removed immediately."
+  deletedCount: Int!
+  "Number of native run deletions accepted for agent cleanup."
+  queuedCount: Int!
+  "Number of reviewed records whose deletion did not complete or queue."
+  failedCount: Int!
+  "First failure message when one or more records could not be processed."
+  error: String
+}
+
+extend type Query {
+  "Previews all eligible records older than the requested age without deleting them."
+  previewDeleteOlderThan(
+    "Age, resource, and current list filters."
+    input: DeleteOlderThanInput!
+    "Prior preview token to retain its cutoff and verify its membership while paging."
+    previewToken: String
+    "Number of eligible records to skip."
+    offset: Int = 0
+    "Number of sample records to return, from 1 to 100."
+    first: Int = 25
+  ): DeleteOlderThanPreview!
+}
+
+extend type Mutation {
+  "Deletes or queues the reviewed records. Changed membership requires a new preview."
+  deleteOlderThan(
+    "Same age, resource, and filters used to preview."
+    input: DeleteOlderThanInput!
+    "Token from the matching preview."
+    previewToken: String!
+  ): DeleteOlderThanResult!
+}

@@ -1,5 +1,7 @@
 "use client";
 
+import { DeleteOlderThanSheet } from "@/components/common/delete-older-than-sheet";
+
 import { OutOfDateBadge } from "@/components/builds/out-of-date-badge";
 
 import { Hammer, Plus, ScrollText, Trash2, TriangleAlert } from "lucide-react";
@@ -262,6 +264,16 @@ export function BuildsPage({
     loadedCount.current = builds.length;
     listedBuildIds.current = new Set(builds.map(({ id }) => id));
   }, [builds]);
+  const historyFilters = useMemo(
+    () => ({
+      status: status === "ALL" ? null : status,
+      appId: appId ?? null,
+      configurationId: configurationId ?? null,
+      repositoryId: repositoryId || null,
+      branch: branch || null,
+    }),
+    [appId, status, configurationId, repositoryId, branch],
+  );
   const readPage = useCallback(
     async (after: string | null, first: number, signal: AbortSignal) => {
       const data = await controlPlaneRequest<{
@@ -273,17 +285,13 @@ export function BuildsPage({
         {
           after,
           first,
-          status: status === "ALL" ? null : status,
-          appId: appId ?? null,
-          configurationId: configurationId ?? null,
-          repositoryId: repositoryId || null,
-          branch: branch || null,
+          ...historyFilters,
         },
         { signal },
       );
       return data.builds;
     },
-    [appId, status, configurationId, repositoryId, branch],
+    [historyFilters],
   );
   const load = useCallback(
     async (after?: string | null) => {
@@ -503,6 +511,21 @@ export function BuildsPage({
   const history = (
     <div className="space-y-4">
       <div className="flex flex-wrap justify-end gap-2">
+        <DeleteOlderThanSheet
+          scope={{ resource: "BUILDS", builds: historyFilters }}
+          filters={[
+            appId,
+            configurationId,
+            repositories.find((item) => item.id === repositoryId)?.name ??
+              repositoryId,
+            branch,
+            status !== "ALL" && t(`statuses.${status}`),
+          ]}
+          onChanged={() => {
+            setSelected(new Set());
+            return load();
+          }}
+        />
         {selected.size > 0 && (
           <Button
             disabled={deleting}

@@ -301,6 +301,20 @@ describe("control-plane HTTP requests", () => {
     await Promise.all([...occupying, active]);
   });
 
+  test("waits for a long-running cleanup mutation beyond the ordinary deadline", async () => {
+    vi.useFakeTimers();
+    const { pending } = pendingFetches();
+    const request = controlPlaneRequest(
+      "mutation Cleanup { deleteOlderThan }",
+      undefined,
+      { timeoutMs: null },
+    );
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(pending[0]!.signal.aborted).toBe(false);
+    pending[0]!.resolve(graphQLResponse({ deleteOlderThan: true }));
+    await expect(request).resolves.toEqual({ deleteOlderThan: true });
+  });
+
   test("reports an actual timeout distinctly from consumer cancellation", async () => {
     vi.useFakeTimers();
     const { pending } = pendingFetches();

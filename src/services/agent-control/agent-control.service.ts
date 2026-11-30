@@ -237,6 +237,7 @@ import {
 } from "@ai-development-environment/agent-contract/tailscale";
 
 import { getPrismaClient } from "@/data/prisma-client";
+import type { Prisma } from "@/generated/prisma/client";
 import type { AgentJob } from "@/generated/prisma/client";
 import {
   CodebaseBusyError,
@@ -1332,20 +1333,23 @@ export class AgentControlService {
     return attempt?.run.snapshotName ?? null;
   }
 
-  async createJob(input: {
-    agentId: string;
-    kind: string;
-    payload: unknown;
-    idempotencyKey: string;
-    timeoutSeconds?: number | null;
-    ccusageCollectionId?: string | null;
-    buildDataCollectionId?: string | null;
-    codebaseId?: string | null;
-    worktreeId?: string | null;
-    visibility?: "USER" | "SYSTEM";
-    blocksGitOperations?: boolean;
-    pipelineRepairAttemptId?: string;
-  }) {
+  async createJob(
+    input: {
+      agentId: string;
+      kind: string;
+      payload: unknown;
+      idempotencyKey: string;
+      timeoutSeconds?: number | null;
+      ccusageCollectionId?: string | null;
+      buildDataCollectionId?: string | null;
+      codebaseId?: string | null;
+      worktreeId?: string | null;
+      visibility?: "USER" | "SYSTEM";
+      blocksGitOperations?: boolean;
+      pipelineRepairAttemptId?: string;
+    },
+    onStored?: (transaction: Prisma.TransactionClient) => Promise<void>,
+  ) {
     validateJob(input.kind, input.payload);
     if (!input.idempotencyKey.trim())
       throw new Error("idempotencyKey is required");
@@ -1382,6 +1386,7 @@ export class AgentControlService {
       },
     });
     if (existing) {
+      if (onStored) await prisma.$transaction(onStored);
       if (
         input.ccusageCollectionId &&
         existing.ccusageCollectionId !== input.ccusageCollectionId
@@ -1503,6 +1508,7 @@ export class AgentControlService {
           created.id,
           descriptor,
         );
+        await onStored?.(transaction);
         return created;
       });
     } catch (error) {
@@ -1522,6 +1528,7 @@ export class AgentControlService {
         if (isActiveCodebaseJobConflict(error)) throw new CodebaseBusyError();
         throw error;
       }
+      if (onStored) await prisma.$transaction(onStored);
       if (
         input.ccusageCollectionId &&
         concurrent.ccusageCollectionId !== input.ccusageCollectionId

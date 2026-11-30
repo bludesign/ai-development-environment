@@ -20,6 +20,7 @@ const INFO = {
   auth: "better-auth-secret",
   credential: "credential-encryption",
   ota: "ota-artifact-token",
+  historyCleanup: "history-cleanup-preview",
 } as const;
 
 const REQUIRED_BYTES = 32;
@@ -39,6 +40,8 @@ export type AppSecrets = {
   credentialKey: Buffer;
   /** HMAC key for signed OTA artifact download links, hex. */
   otaTokenSecret: string;
+  /** HMAC key for binding history deletion to the reviewed records. */
+  historyCleanupSecret: Buffer;
   /**
    * True when derived from the build-phase placeholder rather than a configured
    * `APP_SECRET`. Callers that read or write persisted secrets must refuse.
@@ -97,6 +100,7 @@ function expand(material: Buffer, ephemeral: boolean): AppSecrets {
     authSecret: derive(material, INFO.auth).toString("base64"),
     credentialKey: derive(material, INFO.credential),
     otaTokenSecret: derive(material, INFO.ota).toString("hex"),
+    historyCleanupSecret: derive(material, INFO.historyCleanup),
     ephemeral,
   };
 }

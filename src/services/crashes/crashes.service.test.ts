@@ -399,7 +399,12 @@ describe("CrashesService", () => {
     await service.reconcile();
     await completeLatestJob(crash.id);
 
-    await service.deleteDsyms([upload.dsyms[0]!.id]);
+    const ids = [upload.dsyms[0]!.id];
+    const deleted = await Promise.all([
+      service.deleteDsyms(ids),
+      service.deleteDsyms(ids),
+    ]);
+    expect(deleted.sort()).toEqual([0, 1]);
     const after = await service.crashReport(crash.id);
     expect(after!.status).toBe("SYMBOLICATED");
     expect(after!.binaryImages[0]!.dsymId).toBeNull();

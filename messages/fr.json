@@ -1,4 +1,35 @@
 {
+  "ageCleanup": {
+    "action": "Supprimer les anciens enregistrements…",
+    "days": "Nombre de jours",
+    "invalid": "Saisissez un nombre entier de jours supérieur à zéro.",
+    "filters": "Filtres actifs",
+    "all": "Tous les enregistrements de cette vue",
+    "stale": "Les enregistrements correspondants ont changé. Vérifiez le nouvel aperçu avant de les supprimer.",
+    "deleted": "{count, plural, one {# enregistrement supprimé.} other {# enregistrements supprimés.}}",
+    "queued": "{count, plural, one {# exécution en attente de suppression de son historique natif.} other {# exécutions en attente de suppression de leur historique natif.}}",
+    "failed": "{count, plural, one {# échec de suppression.} other {# échecs de suppression.}}",
+    "close": "Fermer",
+    "excluded": "{count, plural, one {# enregistrement protégé exclu.} other {# enregistrements protégés exclus.}}",
+    "loading": "Chargement de l’aperçu…",
+    "retry": "Actualiser l’aperçu",
+    "matching": "{count, plural, =0 {Aucun enregistrement correspondant} one {# enregistrement correspondant} other {# enregistrements correspondants}}",
+    "before": "Avant le",
+    "sources": "Journaux de console : {console} · Événements analytiques : {analytics}",
+    "more": "Charger la suite",
+    "cancel": "Annuler",
+    "delete": "{count, plural, one {Supprimer # enregistrement} other {Supprimer # enregistrements}}",
+    "description": {
+      "BUILDS": "Vérifiez les builds terminés par date de création. La suppression efface les enregistrements et les dossiers de build.",
+      "ANALYTICS_EVENTS": "Vérifiez les événements analytiques selon l’heure de l’événement sur le client. Les séparateurs sont conservés.",
+      "CONSOLE_LOGS": "Vérifiez les journaux de console selon l’heure de l’événement sur le client. Les séparateurs sont conservés.",
+      "UNIFIED": "Vérifiez les journaux de console et les événements analytiques selon leur heure sur le client. Les séparateurs sont conservés.",
+      "CRASHES": "Vérifiez les rapports de plantage par date d’envoi. Les fichiers de rapport qui ne sont plus référencés sont également supprimés.",
+      "DSYMS": "Vérifiez les bundles dSYM indexés par date d’envoi. Les rapports de plantage déjà symboliqués conservent leurs symboles.",
+      "SESSIONS": "Vérifiez les sessions terminées par date de création. Leur historique natif est également supprimé.",
+      "PLANS": "Vérifiez les plans terminés par date de création. Leur historique natif est également supprimé."
+    }
+  },
   "metadata": {
     "title": "AI Development Environment",
     "description": "Un environnement de développement axé sur l’intelligence artificielle."
@@ -5125,6 +5156,15 @@
     "runFailed": "Impossible d’exécuter le build sur cette destination."
   },
   "devices": {
+    "selectAll": "Sélectionner tous les appareils visibles",
+    "selectDevice": "Sélectionner {name}",
+    "exportSelected": "Exporter la sélection en TSV ({count})",
+    "deleteSelected": "Supprimer la sélection ({count})",
+    "deleteSelectedTitle": "Supprimer les appareils sélectionnés ({count}) ?",
+    "deleteSelectedDescription": "Les appareils locaux sélectionnés, leurs tentatives d’inscription et leur historique d’adresses IP seront supprimés. Apple conserve leurs enregistrements.",
+    "registeringSelection": "Attendez la fin de l’enregistrement auprès d’Apple ou désélectionnez les appareils en cours d’enregistrement pour supprimer les autres.",
+    "rejectedSelection": "Les appareils rejetés sont exclus des exports TSV pour Apple.",
+    "exportFailed": "L’export TSV a échoué (HTTP {status}).",
     "title": "Appareils",
     "description": "Enrôlez des iPhone et iPad, consultez leur historique de connexion et enregistrez les appareils approuvés auprès d’Apple.",
     "export": "Exporter le TSV Apple",

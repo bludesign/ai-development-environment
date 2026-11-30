@@ -1,4 +1,35 @@
 {
+  "ageCleanup": {
+    "action": "Delete older than…",
+    "days": "Number of days",
+    "invalid": "Enter a positive whole number of days.",
+    "filters": "Current filters",
+    "all": "All records in this view",
+    "stale": "The matching records changed. Review the updated preview before deleting.",
+    "deleted": "{count, plural, one {# record deleted.} other {# records deleted.}}",
+    "queued": "{count, plural, one {# run queued for native deletion.} other {# runs queued for native deletion.}}",
+    "failed": "{count, plural, one {# deletion failed.} other {# deletions failed.}}",
+    "close": "Close",
+    "excluded": "{count, plural, one {# protected record excluded.} other {# protected records excluded.}}",
+    "loading": "Loading preview…",
+    "retry": "Refresh preview",
+    "matching": "{count, plural, =0 {No matching records} one {# matching record} other {# matching records}}",
+    "before": "Before",
+    "sources": "Console logs: {console} · Analytics events: {analytics}",
+    "more": "Load more",
+    "cancel": "Cancel",
+    "delete": "{count, plural, one {Delete # record} other {Delete # records}}",
+    "description": {
+      "BUILDS": "Review finished builds by creation date. Deletion removes their records and build folders.",
+      "ANALYTICS_EVENTS": "Review analytics events by client event time. Timeline separators are kept.",
+      "CONSOLE_LOGS": "Review console logs by client event time. Timeline separators are kept.",
+      "UNIFIED": "Review console logs and analytics events by client event time. Timeline separators are kept.",
+      "CRASHES": "Review crash reports by upload date. Deletion also removes unreferenced report files.",
+      "DSYMS": "Review indexed dSYM bundles by upload date. Previously symbolicated crashes retain their symbols.",
+      "SESSIONS": "Review finished sessions by creation date. Deletion includes their native history.",
+      "PLANS": "Review finished plans by creation date. Deletion includes their native history."
+    }
+  },
   "metadata": {
     "title": "AI Development Environment",
     "description": "An AI-focused development environment."
@@ -5125,6 +5156,15 @@
     "runFailed": "Could not run the build on this destination."
   },
   "devices": {
+    "selectAll": "Select all visible devices",
+    "selectDevice": "Select {name}",
+    "exportSelected": "Export selected TSV ({count})",
+    "deleteSelected": "Delete selected ({count})",
+    "deleteSelectedTitle": "Delete selected devices ({count})?",
+    "deleteSelectedDescription": "This deletes the selected local devices and their enrollment attempts and IP history. Apple retains their registrations.",
+    "registeringSelection": "Wait for Apple registration to finish or deselect registering devices to delete the others.",
+    "rejectedSelection": "Rejected devices are excluded from Apple TSV exports.",
+    "exportFailed": "The TSV export failed (HTTP {status}).",
     "title": "Devices",
     "description": "Enroll iPhones and iPads, review connection history, and register approved devices with Apple.",
     "export": "Export Apple TSV",

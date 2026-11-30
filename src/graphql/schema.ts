@@ -86,6 +86,8 @@ import type { SseService } from "@/services/sse";
 import { createSseResolvers } from "./resolvers/sse";
 import type { CrashesService } from "@/services/crashes/crashes.service";
 import { createCrashResolvers } from "./resolvers/crashes";
+import { createHistoryCleanupResolvers } from "./resolvers/history-cleanup";
+import { HistoryCleanupService } from "@/services/history-cleanup/history-cleanup.service";
 
 // Pre-generated SDL strings (see scripts/prebuild-schema.ts) → DocumentNodes for the subgraph.
 const typeDefs = concatAST(schemaDefinitions.map((schema) => gql(schema)));
@@ -179,6 +181,14 @@ export const createSchema = (
     createTailscaleResolvers(tailscaleServeService),
     createSseResolvers(sseService),
     createCrashResolvers(crashesService),
+    createHistoryCleanupResolvers(
+      new HistoryCleanupService({
+        builds: buildsService,
+        crashes: crashesService,
+        runs: runsService,
+        telemetry: telemetryService,
+      }),
+    ),
     createRepositoryTransferResolvers(repositoryTransferService),
     createReviewerResolvers(reviewersService),
   ]);

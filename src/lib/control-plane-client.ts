@@ -28,6 +28,8 @@ type SharedQuery = {
 const inFlightQueries = new Map<string, SharedQuery>();
 
 export type ControlPlaneRequestOptions = {
+  /** Use null for long-running operations whose result is needed after the normal request deadline. */
+  timeoutMs?: number | null;
   signal?: AbortSignal;
   /** Opt in only for disposable work: cancel while queued, never after dispatch. */
   cancelBeforeDispatch?: boolean;
@@ -107,16 +109,20 @@ async function executeRequest<T>(
   query: string,
   variables?: Record<string, unknown>,
   signal?: AbortSignal,
+  timeoutMs: number | null = REQUEST_TIMEOUT_MS,
 ): Promise<T> {
   const controller = new AbortController();
   const abort = () => controller.abort(signal?.reason);
   if (signal?.aborted) abort();
   else signal?.addEventListener("abort", abort, { once: true });
   let timedOut = false;
-  const timeout = setTimeout(() => {
-    timedOut = true;
-    controller.abort();
-  }, REQUEST_TIMEOUT_MS);
+  const timeout =
+    timeoutMs === null
+      ? null
+      : setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, timeoutMs);
   try {
     const response = await fetch("/api/graphql", {
       method: "POST",
@@ -157,7 +163,7 @@ async function executeRequest<T>(
     if (signal?.aborted) throw abortReason(signal);
     throw error;
   } finally {
-    clearTimeout(timeout);
+    if (timeout !== null) clearTimeout(timeout);
     signal?.removeEventListener("abort", abort);
   }
 }
@@ -219,7 +225,7 @@ export async function controlPlaneRequest<T>(
   // cancel before dispatch; ordinary mutations retain their queue semantics.
   if (!isQuery(query)) {
     const data = await scheduleRequest<T>(
-      () => executeRequest(query, variables),
+      () => executeRequest(query, variables, undefined, options?.timeoutMs),
       options?.cancelBeforeDispatch ? options.signal : undefined,
     );
     // A failed invalidation consumer must not turn a successful write into an
@@ -235,7 +241,9 @@ export async function controlPlaneRequest<T>(
   }
 
   if (options?.signal?.aborted) throw abortReason(options.signal);
-  const key = operationKey([query, variables ?? null]);
+  const timeoutMs =
+    options?.timeoutMs === undefined ? REQUEST_TIMEOUT_MS : options.timeoutMs;
+  const key = operationKey([query, variables ?? null, timeoutMs]);
   let shared = inFlightQueries.get(key);
   if (!shared) {
     const controller = new AbortController();
@@ -244,7 +252,7 @@ export async function controlPlaneRequest<T>(
       consumers: 0,
       settled: false,
       promise: scheduleRequest(
-        () => executeRequest<T>(query, variables, controller.signal),
+        () => executeRequest<T>(query, variables, controller.signal, timeoutMs),
         controller.signal,
       ),
     };

@@ -1,4 +1,6 @@
 "use client";
+
+import { DeleteOlderThanSheet } from "@/components/common/delete-older-than-sheet";
 import {
   EndpointUrls,
   ServerUrlSettingsLink,
@@ -913,6 +915,54 @@ export function TelemetryPage({ view }: { view: TelemetryView }) {
           </p>
         </div>
         <div className="flex flex-wrap items-center justify-end gap-2">
+          {configuration && (
+            <DeleteOlderThanSheet
+              scope={{
+                resource:
+                  view === "UNIFIED"
+                    ? "UNIFIED"
+                    : view === "CONSOLE"
+                      ? "CONSOLE_LOGS"
+                      : "ANALYTICS_EVENTS",
+                telemetry: queryInput,
+              }}
+              filters={[
+                search &&
+                  `${t(`searchModes.${searchMode.toLowerCase()}`)} · ${search}`,
+                Boolean(search) && caseSensitive && t("caseSensitive"),
+                ...Object.entries(quickFilters)
+                  .filter(([, values]) => values.length)
+                  .map(
+                    ([field, values]) =>
+                      `${columnLabel(field, t)} · ${values.join(", ")}`,
+                  ),
+                advancedFilter.conditions.length > 0 &&
+                  t(
+                    advancedFilter.mode === "ALL"
+                      ? "allConditions"
+                      : "anyCondition",
+                  ),
+                ...advancedFilter.conditions.map((condition) =>
+                  [
+                    columnLabel(condition.field, t),
+                    t(`operators.${condition.operator}`),
+                    condition.value,
+                    condition.sources?.join(", "),
+                    condition.caseSensitive && t("caseSensitive"),
+                  ]
+                    .filter(Boolean)
+                    .join(" "),
+                ),
+              ]}
+              onChanged={() => {
+                setSelected(new Set());
+                setExcluded(new Set());
+                setSelectionRanges([]);
+                setSelectAll(false);
+                return refresh();
+              }}
+            />
+          )}
           {configuration && (
             <CollectionControls
               onChanged={(settings) =>

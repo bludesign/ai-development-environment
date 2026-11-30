@@ -640,7 +640,7 @@ export class IosDevicesService {
       include: {
         ipObservations: { orderBy: { observedAt: "desc" }, take: 1 },
       },
-      orderBy: [{ createdAt: "desc" }, { displayName: "asc" }],
+      orderBy: [{ displayName: "asc" }, { id: "asc" }],
     });
   }
 
@@ -701,21 +701,35 @@ export class IosDevicesService {
   }
 
   async deleteDevice(id: string): Promise<boolean> {
+    await this.deleteDevices([id]);
+    return true;
+  }
+
+  async deleteDevices(ids: string[]): Promise<number> {
+    const selected = [...new Set(ids)];
+    if (!selected.length) throw new Error("Select at least one device");
     await this.recoverStaleRegistrationClaims();
     const prisma = await getPrismaClient();
-    const device = await prisma.iosDevice.findUnique({ where: { id } });
-    if (!device) throw new Error("Device not found");
-    if (device.status === "REGISTERING") {
-      throw new Error("Wait for Apple registration to finish before deleting");
-    }
-    const deleted = await prisma.iosDevice.deleteMany({
-      where: { id, status: { not: "REGISTERING" } },
+    const count = await prisma.$transaction(async (transaction) => {
+      const id = { in: selected };
+      const deleted = await transaction.iosDevice.deleteMany({
+        where: { id, status: { not: "REGISTERING" } },
+      });
+      if (deleted.count !== selected.length) {
+        const registering = await transaction.iosDevice.count({
+          where: { id, status: "REGISTERING" },
+        });
+        if (registering) {
+          throw new Error(
+            "Wait for Apple registration to finish before deleting",
+          );
+        }
+        throw new Error("Device not found");
+      }
+      return deleted.count;
     });
-    if (deleted.count !== 1) {
-      throw new Error("Wait for Apple registration to finish before deleting");
-    }
-    this.changed(id);
-    return true;
+    this.changed(selected.length === 1 ? selected[0] : null);
+    return count;
   }
 
   private async appleDeveloperCredentials(): Promise<AppleDeveloperCredentials> {
@@ -1008,10 +1022,14 @@ export class IosDevicesService {
     return this.device(id);
   }
 
-  async exportTsv(): Promise<string> {
+  async exportTsv(ids?: string[]): Promise<string> {
+    if (ids && !ids.length) throw new Error("Select at least one device");
     const prisma = await getPrismaClient();
     const devices = await prisma.iosDevice.findMany({
-      where: { status: { not: "REJECTED" } },
+      where: {
+        status: { not: "REJECTED" },
+        ...(ids && { id: { in: [...new Set(ids)] } }),
+      },
       orderBy: { displayName: "asc" },
     });
     return [

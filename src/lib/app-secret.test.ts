@@ -36,7 +36,7 @@ describe("parseAppSecretMaterial", () => {
 });
 
 describe("getAppSecrets", () => {
-  test("derives three distinct secrets from one root", () => {
+  test("derives distinct secrets from one root", () => {
     const secrets = getAppSecrets({ APP_SECRET: ROOT });
     expect(secrets.credentialKey).toHaveLength(32);
     expect(secrets.ephemeral).toBe(false);
@@ -45,8 +45,9 @@ describe("getAppSecrets", () => {
       secrets.authSecret,
       secrets.credentialKey.toString("base64"),
       secrets.otaTokenSecret,
+      secrets.historyCleanupSecret.toString("hex"),
     ];
-    expect(new Set(values).size).toBe(3);
+    expect(new Set(values).size).toBe(values.length);
   });
 
   test("is deterministic for a root and diverges across roots", () => {

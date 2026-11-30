@@ -1,5 +1,7 @@
 "use client";
 
+import { DeleteOlderThanSheet } from "@/components/common/delete-older-than-sheet";
+
 import { FileArchive, RotateCw, Search, Trash2, X } from "lucide-react";
 import { useSearchParams } from "next/navigation";
 import { useLocale, useTranslations } from "next-intl";
@@ -440,6 +442,14 @@ export function DsymsPage() {
             </button>
           </Badge>
         ) : null}
+        <DeleteOlderThanSheet
+          scope={{ resource: "DSYMS", dsyms: filter }}
+          filters={[search, project !== ALL && project, buildId]}
+          onChanged={() => {
+            setSelected(new Set());
+            return load();
+          }}
+        />
         {selected.size ? (
           <ConfirmationDialog
             actionLabel={t("delete")}
