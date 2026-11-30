@@ -46,13 +46,15 @@ const service = new HistoryCleanupService({
 });
 const old = new Date("2020-01-01T00:00:00Z");
 
-beforeAll(() => {
-  const database = new Database(databasePath);
+beforeAll(async () => {
+  // Replay migrations in memory to avoid syncing every schema change to disk in CI.
+  const database = new Database(":memory:");
   try {
     for (const migration of readdirSync("prisma/migrations").sort()) {
       const sql = join("prisma/migrations", migration, "migration.sql");
       if (existsSync(sql)) database.exec(readFileSync(sql, "utf8"));
     }
+    await database.backup(databasePath);
   } finally {
     database.close();
   }
