@@ -202,6 +202,20 @@ test.describe("app screenshots", () => {
           }),
         ).toBeEnabled({ timeout: 30_000 });
       }
+      if (route.name === "build-detail") {
+        await expect(page.getByTestId("build-summary")).toContainText(
+          "Succeeded",
+        );
+        await expect(
+          page.getByRole("alert").filter({
+            hasText:
+              "The agent could not verify process ownership during cleanup. See the Cleanup entry in the build log for process details.",
+          }),
+        ).toBeVisible();
+        await expect(page.locator(".xterm-rows").first()).toContainText(
+          "swiftlint",
+        );
+      }
       if (route.scrollTo) {
         await scrollToLazyTarget(
           page,

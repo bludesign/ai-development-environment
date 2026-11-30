@@ -10,6 +10,10 @@ import { parseOperationDescriptor } from "@ai-development-environment/agent-cont
 import { randomUUID } from "node:crypto";
 
 import { AgentGraphQLClient, type AgentJob } from "./graphql-client.js";
+import {
+  buildAcknowledgementResult,
+  settleCompletedBuild,
+} from "./build-cleanup.js";
 import { handlers } from "./handlers/index.js";
 import { closeAllWorktreeWatches } from "./handlers/worktrees.js";
 import type { ProcessResult } from "./process-runner.js";
@@ -21,12 +25,9 @@ import {
   recoverExecution,
   forgetExecution,
   executionCompletion,
-  ProcessInspectionTimeoutError,
+  checkpointRecoveredCompletion,
   type ExecutionCompletion,
 } from "./execution-recovery.js";
-
-const PROCESS_INSPECTION_WARNING =
-  "Process inspection timed out after 30 seconds. The completed build result and artifacts were preserved; process cleanup will be retried.";
 
 const resultStatus = (result: ProcessResult): ExecutionCompletion["status"] =>
   result.cancelled
@@ -36,15 +37,6 @@ const resultStatus = (result: ProcessResult): ExecutionCompletion["status"] =>
       : result.exitCode === 0
         ? "SUCCEEDED"
         : "FAILED";
-
-function warnPreservedBuild(completion: ExecutionCompletion): void {
-  completion.result.warnings = [
-    ...new Set([
-      ...(completion.result.warnings ?? []),
-      PROCESS_INSPECTION_WARNING,
-    ]),
-  ];
-}
 
 function resourceSignature(value: unknown): string {
   return JSON.stringify(
@@ -135,11 +127,26 @@ export class JobExecutor {
                 )
                   completedStatus = completion.status;
               }
-              await recoverExecution(identity, this.shutdown.signal);
+              const settle = () =>
+                recoverExecution(identity, this.shutdown.signal);
+              if (completion) {
+                await settleCompletedBuild({
+                  job,
+                  client: this.client,
+                  status: completedStatus,
+                  completion,
+                  checkpoint: (value) =>
+                    checkpointRecoveredCompletion(identity, value),
+                  settle,
+                  signal: this.shutdown.signal,
+                });
+              } else {
+                await settle();
+              }
               await this.client.completeJob(
                 job.id,
                 completedStatus,
-                completion?.result,
+                completion ? buildAcknowledgementResult(completion) : undefined,
                 completion?.error ??
                   (completion
                     ? undefined
@@ -149,27 +156,6 @@ export class JobExecutor {
               forgetExecution(identity);
               return;
             } catch (error) {
-              if (
-                completion &&
-                error instanceof ProcessInspectionTimeoutError
-              ) {
-                warnPreservedBuild(completion);
-                try {
-                  await this.client.completeJob(
-                    job.id,
-                    completedStatus,
-                    completion.result,
-                    completion.error,
-                    job.executionToken,
-                    false,
-                  );
-                } catch (reportError) {
-                  console.error(
-                    `Could not preserve completed build ${job.id}:`,
-                    reportError,
-                  );
-                }
-              }
               if (!reported) {
                 console.error(
                   `Cleanup verification required for job ${job.id}; execution resources remain protected:`,
@@ -250,6 +236,7 @@ export class JobExecutor {
     let status: AgentJob["status"];
     let result: ProcessResult | undefined;
     let completionError: string | undefined;
+    let completedBuild: ExecutionCompletion | undefined;
     try {
       if (resourceAware && !claimed.executionToken)
         throw new Error("The execution grant is missing its cleanup token");
@@ -352,44 +339,18 @@ export class JobExecutor {
                           }
                         : {}),
                     };
+                    completedBuild = completion;
                     execution.checkpointCompletion(completion);
                     this.cleanupPending.add(claimed.id);
-                    try {
-                      await execution.settle();
-                      return;
-                    } catch (error) {
-                      if (!(error instanceof ProcessInspectionTimeoutError))
-                        throw error;
-                    }
-                    warnPreservedBuild(completion);
-                    execution.checkpointCompletion(completion);
-                    let preserved = false;
-                    while (!this.shutdown.signal.aborted) {
-                      try {
-                        if (!preserved) {
-                          await this.client.completeJob(
-                            claimed.id,
-                            completion.status,
-                            completion.result,
-                            completion.error,
-                            claimed.executionToken,
-                            false,
-                          );
-                          preserved = true;
-                        }
-                        await execution.settle();
-                        return;
-                      } catch (error) {
-                        console.error(
-                          `Build ${claimed.id} result is preserved; cleanup verification will retry:`,
-                          error instanceof Error ? error.message : error,
-                        );
-                        await waitForAgentRetry(1_000, this.shutdown.signal);
-                      }
-                    }
-                    throw new Error(
-                      "Build cleanup interrupted by agent shutdown; its result remains protected",
-                    );
+                    await settleCompletedBuild({
+                      job: claimed,
+                      client: this.client,
+                      status: completion.status,
+                      completion,
+                      checkpoint: execution.checkpointCompletion,
+                      settle: execution.settle,
+                      signal: this.shutdown.signal,
+                    });
                   },
                 }
               : {}),
@@ -500,7 +461,9 @@ export class JobExecutor {
           await this.client.completeJob(
             claimed.id,
             status,
-            result,
+            completedBuild
+              ? buildAcknowledgementResult(completedBuild)
+              : result,
             completionError,
             claimed.executionToken,
           );

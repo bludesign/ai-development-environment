@@ -10,6 +10,7 @@ vi.mock("./handlers/index.js", () => ({
     "codebase.git.inspect": vi.fn(),
     "worktree.diff.asset": vi.fn(),
     "ios.build.run": vi.fn(),
+    "android.build.run": vi.fn(),
     "worktree.auto-sync": vi.fn(),
   },
 }));
@@ -25,6 +26,7 @@ import { JobExecutor } from "./job-executor.js";
 import type { FetchedCodebaseRefresh } from "./refresh-fetched-codebase.js";
 import { RepositoryCoordinator } from "./repository-coordinator.js";
 import { AgentRequestError } from "./request-errors.js";
+import * as requestErrors from "./request-errors.js";
 import * as executionRecovery from "./execution-recovery.js";
 
 const job: AgentJob = {
@@ -37,97 +39,145 @@ const job: AgentJob = {
 };
 
 describe("JobExecutor", () => {
-  test("preserves completed artifacts on inspection timeout and holds learned output paths until verified cleanup", async () => {
-    const cleanup = Promise.withResolvers<void>();
-    const checkpoint = vi.fn();
-    const settle = vi
-      .fn()
-      .mockRejectedValueOnce(
-        new executionRecovery.ProcessInspectionTimeoutError(),
-      )
-      .mockImplementation(() => cleanup.promise);
-    vi.spyOn(executionRecovery, "withExecutionJournal").mockImplementation(
-      async (_identity, task) =>
-        task({
-          cleanupProcesses: settle,
-          settle,
-          checkpointCompletion: checkpoint,
-        }),
-    );
-    vi.spyOn(executionRecovery, "recoverExecution").mockResolvedValue();
-    const coordinator = new RepositoryCoordinator();
-    const api = {
-      claimJob: vi.fn(async () => claimed),
-      completeJob: vi.fn().mockResolvedValue({}),
-    };
-    const claimed: AgentJob = {
-      ...job,
-      kind: "ios.build.run",
-      executionToken: "owner",
-      operationResources: { version: 1, resources: [] },
-    };
-    const result = {
-      exitCode: 0,
-      signal: null,
-      timedOut: false,
-      cancelled: false,
-      artifacts: [{ kind: "RUNNABLE_APP", relativePath: "products/App.app" }],
-    };
-    let buildSignal: AbortSignal | undefined;
-    vi.mocked(handlers["ios.build.run"]!).mockImplementation(
-      async (_payload, _timeout, signal, _onLog, context) => {
-        buildSignal = signal;
-        return context!.withOperationResources!(
-          [{ kind: "WORKTREE", key: "learned-output", mode: "WRITE" }],
-          async () => {
-            await context!.finalizeBuildResult!(result);
-            return result;
+  test.each([
+    { kind: "ios.build.run", status: "SUCCEEDED", timeout: true },
+    { kind: "ios.build.run", status: "SUCCEEDED", timeout: false },
+    { kind: "android.build.run", status: "SUCCEEDED", timeout: false },
+    { kind: "ios.build.run", status: "FAILED", timeout: false },
+    { kind: "android.build.run", status: "CANCELLED", timeout: false },
+    { kind: "ios.build.run", status: "TIMED_OUT", timeout: false },
+  ])(
+    "preserves $kind $status and holds output paths during cleanup (inspection timeout $timeout)",
+    async ({ kind, status, timeout }) => {
+      const diagnostic =
+        "Process group 7412 (leader absent): PID 7413 swiftlint (marker match: no).";
+      const warning = timeout
+        ? expect.stringContaining("30 seconds")
+        : "The agent could not verify process ownership during cleanup. See the Cleanup entry in the build log for process details.";
+      const serviceLog = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const cleanup = Promise.withResolvers<void>();
+      const checkpoint = vi.fn();
+      const settle = vi
+        .fn()
+        .mockRejectedValueOnce(
+          timeout
+            ? new executionRecovery.ProcessInspectionTimeoutError()
+            : new executionRecovery.UnverifiedProcessGroupError(
+                7412,
+                diagnostic,
+              ),
+        )
+        .mockImplementation(() => cleanup.promise);
+      vi.spyOn(executionRecovery, "withExecutionJournal").mockImplementation(
+        async (_identity, task) =>
+          task({
+            cleanupProcesses: settle,
+            settle,
+            checkpointCompletion: checkpoint,
+          }),
+      );
+      vi.spyOn(executionRecovery, "recoverExecution").mockResolvedValue();
+      const coordinator = new RepositoryCoordinator();
+      const api = {
+        claimJob: vi.fn(async () => claimed),
+        completeJob: vi.fn().mockResolvedValue({}),
+        appendBuildLogChunks: vi.fn().mockResolvedValue({}),
+      };
+      const claimed: AgentJob = {
+        ...job,
+        kind,
+        payload: { buildId: "build-1" },
+        executionToken: "owner",
+        operationResources: { version: 1, resources: [] },
+      };
+      const result = {
+        exitCode: status === "SUCCEEDED" ? 0 : status === "FAILED" ? 1 : null,
+        signal: null,
+        timedOut: status === "TIMED_OUT",
+        cancelled: status === "CANCELLED",
+        warnings: ["Prior warning"],
+        artifacts:
+          kind === "android.build.run"
+            ? [{ kind: "APK", relativePath: "products/App.apk" }]
+            : [{ kind: "RUNNABLE_APP", relativePath: "products/App.app" }],
+        reports: [{ kind: "TEST_RESULTS", status: "READY" }],
+      };
+      let buildSignal: AbortSignal | undefined;
+      vi.mocked(handlers[kind]!)
+        .mockReset()
+        .mockImplementation(
+          async (_payload, _timeout, signal, _onLog, context) => {
+            buildSignal = signal;
+            return context!.withOperationResources!(
+              [{ kind: "WORKTREE", key: "learned-output", mode: "WRITE" }],
+              async () => {
+                await context!.finalizeBuildResult!(result);
+                return result;
+              },
+            );
           },
         );
-      },
-    );
-    const executor = new JobExecutor(
-      api as unknown as AgentGraphQLClient,
-      coordinator,
-    );
-    executor.execute(claimed);
-    await vi.waitFor(() =>
-      expect(api.completeJob).toHaveBeenCalledWith(
-        job.id,
-        "SUCCEEDED",
-        expect.objectContaining({
-          artifacts: result.artifacts,
-          warnings: [expect.stringContaining("30 seconds")],
-        }),
-        undefined,
-        "owner",
-        false,
-      ),
-    );
-    const writer = vi.fn(async () => undefined);
-    const waiting = coordinator.withResources(
-      [{ kind: "WORKTREE", key: "learned-output", mode: "WRITE" }],
-      writer,
-    );
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(writer).not.toHaveBeenCalled();
-    expect(executor.cancel(job.id)).toBe(true);
-    expect(buildSignal?.aborted).toBe(false);
-    cleanup.resolve();
-    await waiting;
-    await vi.waitFor(() =>
-      expect(api.completeJob).toHaveBeenLastCalledWith(
-        job.id,
-        "SUCCEEDED",
-        result,
-        undefined,
-        "owner",
-      ),
-    );
-    expect(checkpoint).toHaveBeenCalled();
-    expect(handlers["ios.build.run"]).toHaveBeenCalledOnce();
-    await executor.cancelAll();
-  });
+      const executor = new JobExecutor(
+        api as unknown as AgentGraphQLClient,
+        coordinator,
+      );
+      executor.execute(claimed);
+      await vi.waitFor(() =>
+        expect(api.completeJob).toHaveBeenCalledWith(
+          job.id,
+          status,
+          expect.objectContaining({
+            artifacts: result.artifacts,
+            reports: result.reports,
+            warnings: ["Prior warning", warning],
+          }),
+          status === "FAILED" ? "Process exited with code 1" : undefined,
+          "owner",
+          false,
+        ),
+      );
+      if (!timeout) {
+        expect(serviceLog).toHaveBeenCalledWith(
+          `Job ${job.id} [Cleanup] ${diagnostic}`,
+        );
+        expect(api.appendBuildLogChunks).toHaveBeenCalledWith("build-1", [
+          expect.objectContaining({
+            scope: "CLEANUP",
+            scopeId: job.id,
+            sequence: 0,
+            phase: "CLEANUP",
+            stream: "SYSTEM",
+            dataBase64: Buffer.from(`[Cleanup] ${diagnostic}\r\n`).toString(
+              "base64",
+            ),
+          }),
+        ]);
+      }
+      const writer = vi.fn(async () => undefined);
+      const waiting = coordinator.withResources(
+        [{ kind: "WORKTREE", key: "learned-output", mode: "WRITE" }],
+        writer,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(writer).not.toHaveBeenCalled();
+      expect(executor.cancel(job.id)).toBe(true);
+      expect(buildSignal?.aborted).toBe(false);
+      cleanup.resolve();
+      await waiting;
+      await vi.waitFor(() =>
+        expect(api.completeJob).toHaveBeenLastCalledWith(
+          job.id,
+          status,
+          result,
+          status === "FAILED" ? "Process exited with code 1" : undefined,
+          "owner",
+        ),
+      );
+      expect(checkpoint).toHaveBeenCalled();
+      expect(handlers[kind]).toHaveBeenCalledOnce();
+      await executor.cancelAll();
+    },
+  );
 
   test("recovers a durable completed build checkpoint instead of replacing it with an interrupted failure", async () => {
     const result = {
@@ -164,6 +214,180 @@ describe("JobExecutor", () => {
     );
     await executor.cancelAll();
   });
+  test("restart resumes pending log delivery and only records a changed process list once", async () => {
+    const original =
+      "Process group 51 (leader absent): PID 52 swiftlint (marker match: no).";
+    const changed =
+      "Process group 51 (leader absent): PID 53 swiftlint (marker match: no).";
+    const warning =
+      "The agent could not verify process ownership during cleanup. See the Cleanup entry in the build log for process details.";
+    const completion: executionRecovery.ExecutionCompletion = {
+      status: "SUCCEEDED",
+      result: {
+        exitCode: 0,
+        signal: null,
+        cancelled: false,
+        timedOut: false,
+        warnings: [warning],
+      },
+      cleanupDiagnostics: [
+        {
+          fingerprint: "first-group",
+          message: original,
+          createdAt: "2026-11-30T10:00:00Z",
+        },
+      ],
+    };
+    vi.spyOn(executionRecovery, "executionCompletion").mockReturnValue(
+      completion,
+    );
+    const checkpoint = vi
+      .spyOn(executionRecovery, "checkpointRecoveredCompletion")
+      .mockImplementation(() => {});
+    const cleanup = vi
+      .spyOn(executionRecovery, "recoverExecution")
+      .mockRejectedValueOnce(
+        new executionRecovery.UnverifiedProcessGroupError(
+          51,
+          "Same process with executable name temporarily unavailable",
+          "first-group",
+        ),
+      )
+      .mockRejectedValueOnce(
+        new executionRecovery.UnverifiedProcessGroupError(
+          51,
+          changed,
+          "changed-group",
+        ),
+      )
+      .mockRejectedValueOnce(
+        new executionRecovery.UnverifiedProcessGroupError(
+          51,
+          changed,
+          "changed-group",
+        ),
+      )
+      .mockResolvedValue();
+    vi.spyOn(requestErrors, "waitForAgentRetry").mockResolvedValue();
+    const log = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const api = {
+      completeJob: vi.fn().mockResolvedValue({}),
+      appendBuildLogChunks: vi
+        .fn<AgentGraphQLClient["appendBuildLogChunks"]>()
+        .mockRejectedValueOnce(
+          new Error("Network lost after storing the chunk"),
+        )
+        .mockResolvedValue({ appendBuildLogChunks: [] }),
+    };
+    const executor = new JobExecutor(api as unknown as AgentGraphQLClient);
+    await executor.recover(
+      {
+        ...job,
+        kind: "android.build.run",
+        status: "RUNNING",
+        executionToken: "owner",
+        payload: { buildId: "build-1" },
+      },
+      "FAILED",
+      true,
+    );
+    expect(cleanup).toHaveBeenCalledTimes(4);
+    expect(api.completeJob).toHaveBeenCalledTimes(2);
+    expect(api.completeJob).toHaveBeenLastCalledWith(
+      job.id,
+      "SUCCEEDED",
+      completion.result,
+      undefined,
+      "owner",
+    );
+    const chunks = api.appendBuildLogChunks.mock.calls.flatMap(
+      ([, batch]) => batch,
+    );
+    expect(chunks.map(({ sequence }) => sequence)).toEqual([0, 0, 1]);
+    expect(chunks[0]).toEqual(chunks[1]);
+    expect(Buffer.from(chunks[2]!.dataBase64, "base64").toString()).toContain(
+      changed,
+    );
+    expect(
+      log.mock.calls.filter(([message]) =>
+        String(message).includes("[Cleanup]"),
+      ),
+    ).toEqual([[`Job ${job.id} [Cleanup] ${changed}`]]);
+    expect(completion.result.warnings).toEqual([warning]);
+    expect(completion.uploadedCleanupDiagnostics).toBe(2);
+    expect(checkpoint).toHaveBeenCalled();
+    await executor.cancelAll();
+  });
+
+  test("sends undelivered logs with the verified acknowledgement when the log upload is unavailable", async () => {
+    const completion: executionRecovery.ExecutionCompletion = {
+      status: "SUCCEEDED",
+      result: { exitCode: 0, signal: null, cancelled: false, timedOut: false },
+      cleanupDiagnostics: [
+        {
+          message: "Earlier process group",
+          createdAt: "2026-11-30T10:00:00Z",
+          fingerprint: "earlier",
+        },
+      ],
+      uploadedCleanupDiagnostics: 1,
+    };
+    vi.spyOn(executionRecovery, "executionCompletion").mockReturnValue(
+      completion,
+    );
+    vi.spyOn(
+      executionRecovery,
+      "checkpointRecoveredCompletion",
+    ).mockImplementation(() => {});
+    vi.spyOn(executionRecovery, "recoverExecution")
+      .mockRejectedValueOnce(
+        new executionRecovery.UnverifiedProcessGroupError(
+          51,
+          "Process group 51",
+          "current",
+        ),
+      )
+      .mockResolvedValue();
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const api = {
+      completeJob: vi.fn().mockResolvedValue({}),
+      appendBuildLogChunks: vi
+        .fn()
+        .mockRejectedValue(new Error("Log upload unavailable")),
+    };
+    const executor = new JobExecutor(api as unknown as AgentGraphQLClient);
+    await executor.recover(
+      {
+        ...job,
+        kind: "ios.build.run",
+        status: "RUNNING",
+        executionToken: "owner",
+        payload: { buildId: "build-1" },
+      },
+      "FAILED",
+      true,
+    );
+    expect(api.completeJob).toHaveBeenCalledTimes(2);
+    expect(api.completeJob).toHaveBeenLastCalledWith(
+      job.id,
+      "SUCCEEDED",
+      {
+        ...completion.result,
+        pendingCleanupLogs: [
+          {
+            sequence: 1,
+            message: "Process group 51",
+            createdAt: completion.cleanupDiagnostics![1]!.createdAt,
+          },
+        ],
+      },
+      undefined,
+      "owner",
+    );
+    expect(api.appendBuildLogChunks).toHaveBeenCalledOnce();
+    await executor.cancelAll();
+  });
+
   test("keeps legacy builds on their original completion path without cleanup checkpoints", async () => {
     const legacy = {
       ...job,

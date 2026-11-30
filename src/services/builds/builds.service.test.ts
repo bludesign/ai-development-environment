@@ -850,6 +850,17 @@ describe("BuildsService", () => {
           error: string | null;
         }) => Promise<void>)
       | undefined;
+    const storedSnapshot = {
+      snapshotJson: JSON.stringify({
+        worktree: {
+          id: "worktree-1",
+          codeStateHash: "queued-state",
+          branch: "main",
+        },
+        warnings: ["Process ownership could not be verified"],
+        configuration: { name: "Release" },
+      }),
+    };
     const buildUpdate = vi.fn();
     const worktreeUpdate = vi.fn().mockResolvedValue({ count: 1 });
     const finalScriptResult = {
@@ -863,7 +874,10 @@ describe("BuildsService", () => {
       error: "Optional hook failed",
     };
     const transaction = {
-      build: { update: buildUpdate },
+      build: {
+        update: buildUpdate,
+        findUniqueOrThrow: vi.fn().mockResolvedValue(storedSnapshot),
+      },
       worktree: { updateMany: worktreeUpdate },
       buildArtifact: { upsert: vi.fn() },
       buildScriptExecution: { updateMany: vi.fn() },
@@ -912,11 +926,19 @@ describe("BuildsService", () => {
         }),
       }),
     );
-    expect(
-      JSON.parse(buildUpdate.mock.calls[0][0].data.snapshotJson),
-    ).toMatchObject({
-      warnings: ["Process inspection timed out; result preserved"],
-      worktree: { codeStateHash: "state-before-hooks" },
+    storedSnapshot.snapshotJson =
+      buildUpdate.mock.calls[0][0].data.snapshotJson;
+    expect(JSON.parse(storedSnapshot.snapshotJson)).toEqual({
+      warnings: [
+        "Process ownership could not be verified",
+        "Process inspection timed out; result preserved",
+      ],
+      worktree: {
+        id: "worktree-1",
+        codeStateHash: "state-before-hooks",
+        branch: "main",
+      },
+      configuration: { name: "Release" },
     });
     expect(transaction.buildScriptExecution.updateMany).toHaveBeenCalledWith({
       where: { buildId: "build-1", phase: "PRE_BUILD", position: 0 },
@@ -943,6 +965,19 @@ describe("BuildsService", () => {
         cleanForAutoBuild: false,
       },
     });
+    // An older callback can arrive after both warnings have been recorded.
+    await completeBuild!({
+      id: "job-1",
+      status: "SUCCEEDED",
+      resultJson: JSON.stringify({
+        sourceStateHash: "state-before-hooks",
+        warnings: ["Process ownership could not be verified"],
+      }),
+      error: null,
+    });
+    expect(buildUpdate.mock.lastCall![0].data).not.toHaveProperty(
+      "snapshotJson",
+    );
   });
 
   test.each([
@@ -2135,6 +2170,80 @@ describe("BuildsService", () => {
         }),
       }),
     );
+  });
+
+  test("projects a verified cleanup log suffix using the original upload keys and redaction on retry", async () => {
+    let completeBuild:
+      | Parameters<AgentControlService["registerCompletionHandler"]>[1]
+      | undefined;
+    const build = {
+      id: "build-1",
+      agentId: "agent-1",
+      status: "SUCCEEDED",
+      snapshotJson: "{}",
+    };
+    const stored = new Map<number, { dataBase64: string }>();
+    const findBuild = vi.fn().mockResolvedValue(build);
+    const upsert = vi.fn(async ({ where, create, update }) => {
+      expect(where.scope_scopeId_sequence).toEqual({
+        scope: "CLEANUP",
+        scopeId: "job-1",
+        sequence: create.sequence,
+      });
+      expect(update).toEqual({});
+      if (!stored.has(create.sequence)) stored.set(create.sequence, create);
+      return stored.get(create.sequence);
+    });
+    getPrismaClient.mockResolvedValue({
+      build: {
+        findFirst: findBuild,
+        findUnique: vi.fn().mockResolvedValue(build),
+      },
+      buildLogChunk: { upsert },
+      $transaction: vi.fn((callback) =>
+        callback({ build: { update: vi.fn() } }),
+      ),
+    });
+    new BuildsService({
+      registerCompletionHandler: vi.fn((kind, handler) => {
+        if (kind === IOS_BUILD_JOB_KIND) completeBuild = handler;
+      }),
+    } as unknown as AgentControlService);
+    const createdAt = "2026-11-30T12:00:00.000Z";
+    const pendingCleanupLogs = Array.from({ length: 201 }, (_, i) => ({
+      sequence: i + 3,
+      message: "API_TOKEN=example-secret",
+      createdAt,
+    }));
+    const job = {
+      id: "job-1",
+      agentId: "agent-1",
+      status: "SUCCEEDED",
+      resultJson: "{}",
+      error: null,
+      pendingCleanupLogs,
+    };
+    await completeBuild!(job as never);
+    await completeBuild!(job as never);
+    expect(stored.size).toBe(201);
+    expect(upsert).toHaveBeenCalledTimes(402);
+    expect(upsert.mock.calls[0][0].create).toMatchObject({
+      buildId: build.id,
+      scope: "CLEANUP",
+      scopeId: job.id,
+      sequence: 3,
+      stream: "SYSTEM",
+      phase: "CLEANUP",
+      createdAt: new Date(createdAt),
+    });
+    const line = Buffer.from(stored.get(3)!.dataBase64, "base64").toString(
+      "utf8",
+    );
+    expect(line).toMatch(/^\[Cleanup\].*\[REDACTED\]\r\n$/);
+    expect(line).not.toContain("example-secret");
+    findBuild.mockResolvedValue(null);
+    await expect(completeBuild!(job as never)).resolves.toBeUndefined();
+    expect(upsert).toHaveBeenCalledTimes(402);
   });
 
   test("redacts common credentials again before central log persistence", async () => {

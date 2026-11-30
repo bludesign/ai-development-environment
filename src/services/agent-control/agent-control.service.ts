@@ -66,6 +66,7 @@ import {
   AUTO_BUILD_CHECKOUT_CHANGED,
   CLEAN_WORKTREE_BUILD_CAPABILITY,
   isBuildRunJob,
+  type PendingBuildCleanupLog,
   parseAndroidBuildPayload,
   parseAndroidSourcePayload,
   parseAndroidDeployPayload,
@@ -236,6 +237,7 @@ import {
 } from "@ai-development-environment/agent-contract/tailscale";
 
 import { getPrismaClient } from "@/data/prisma-client";
+import type { AgentJob } from "@/generated/prisma/client";
 import {
   CodebaseBusyError,
   isActiveCodebaseJobConflict,
@@ -302,6 +304,7 @@ type CompletionHandler = (job: {
   status: string;
   resultJson: string | null;
   error: string | null;
+  pendingCleanupLogs?: PendingBuildCleanupLog[];
 }) => Promise<void>;
 type CompletionObserver = (
   job: Parameters<CompletionHandler>[0] & {
@@ -689,6 +692,69 @@ function publishJob(job: {
   }
 }
 
+// A later cleanup attempt can discover a different reason for deferral after the
+// first terminal result was published. Only append warnings to that result.
+async function mergeProtectedBuildWarnings(
+  job: AgentJob,
+  result: unknown,
+  token?: string | null,
+) {
+  if (
+    !isBuildRunJob(job.kind) ||
+    !token ||
+    !result ||
+    typeof result !== "object" ||
+    !("warnings" in result) ||
+    !Array.isArray(result.warnings)
+  )
+    return job;
+  const additions = result.warnings.filter(
+    (warning): warning is string => typeof warning === "string",
+  );
+  while (job.executionToken === token && job.resultJson && additions.length) {
+    const stored = JSON.parse(job.resultJson);
+    if (!stored || typeof stored !== "object" || Array.isArray(stored))
+      return job;
+    const previous = Array.isArray(stored.warnings) ? stored.warnings : [];
+    if (additions.every((warning) => previous.includes(warning))) return job;
+    const resultJson = JSON.stringify({
+      ...stored,
+      warnings: [...new Set([...previous, ...additions])],
+    });
+    const prisma = await getPrismaClient();
+    const update = await prisma.agentJob.updateMany({
+      where: { id: job.id, executionToken: token, resultJson: job.resultJson },
+      data: { resultJson },
+    });
+    if (update.count) return { ...job, resultJson };
+    job = await prisma.agentJob.findUniqueOrThrow({ where: { id: job.id } });
+  }
+  return job;
+}
+
+function parsePendingCleanupLogs(value: unknown): PendingBuildCleanupLog[] {
+  if (!Array.isArray(value))
+    throw new Error("Pending cleanup logs must be an array");
+  let previous: number | undefined;
+  return value.map((entry: unknown) => {
+    const { sequence, message, createdAt } = parsePayload(entry);
+    if (
+      typeof sequence !== "number" ||
+      !Number.isInteger(sequence) ||
+      sequence < 0 ||
+      sequence > 2_147_483_647 ||
+      (previous !== undefined && sequence !== previous + 1) ||
+      typeof message !== "string" ||
+      !message ||
+      typeof createdAt !== "string" ||
+      !Number.isFinite(Date.parse(createdAt))
+    )
+      throw new Error("Invalid pending cleanup log entry");
+    previous = sequence;
+    return { sequence, message, createdAt };
+  });
+}
+
 export class AgentControlService {
   private readonly completionHandlers = new Map<string, CompletionHandler>();
   private readonly completionObservers = new Set<CompletionObserver>();
@@ -808,8 +874,17 @@ export class AgentControlService {
     });
   }
 
-  private async projectCompletion(job: Parameters<CompletionObserver>[0]) {
-    await this.completionHandlers.get(job.kind)?.(job);
+  private async projectCompletion(
+    job: Parameters<CompletionObserver>[0],
+    pendingCleanupLogs?: PendingBuildCleanupLog[],
+  ) {
+    const handler = this.completionHandlers.get(job.kind);
+    if (pendingCleanupLogs?.length) {
+      if (!handler) throw new Error("Build cleanup log handler is unavailable");
+      await handler({ ...job, pendingCleanupLogs });
+    } else {
+      await handler?.(job);
+    }
     await Promise.allSettled(
       [...this.completionObservers].map((observer) => observer(job)),
     );
@@ -1901,69 +1976,56 @@ export class AgentControlService {
         "Legacy execution cleanup cannot be verified after restart; let the original agent finish its work before upgrading",
       );
     }
-    if (FINAL_JOB_STATUSES.has(job.status)) {
-      await this.projectCompletion(job);
-      if (!cleanupVerified) {
-        publishJob(job);
-        return job;
-      }
-      await releaseOperation(
-        "AGENT_JOB",
-        jobId,
-        executionToken ?? (job.executionToken ? undefined : `legacy:${jobId}`),
-      );
-      const acknowledged = job.executionToken
-        ? await prisma.agentJob.update({
-            where: { id: jobId },
-            data: { executionToken: null },
-          })
-        : job;
-      publishJob(acknowledged);
-      return acknowledged;
+    let pendingCleanupLogs: PendingBuildCleanupLog[] | undefined;
+    if (
+      isBuildRunJob(job.kind) &&
+      result &&
+      typeof result === "object" &&
+      "pendingCleanupLogs" in result
+    ) {
+      const { pendingCleanupLogs: entries, ...buildResult } = result;
+      result = buildResult;
+      if (
+        cleanupVerified &&
+        job.executionToken &&
+        job.executionToken === executionToken
+      )
+        pendingCleanupLogs = parsePendingCleanupLogs(entries);
     }
-    const completed = await prisma.agentJob.updateMany({
-      where: { id: jobId, agentId, status: { in: ACTIVE_JOB_STATUSES } },
-      data: {
-        status,
-        resultJson:
-          result === undefined || result === null
-            ? job.kind === CODEBASE_BRANCHES_DELETE_JOB_KIND
-              ? job.resultJson
-              : null
-            : JSON.stringify(result),
-        error,
-        finishedAt: new Date(),
-      },
-    });
-    const updated = await prisma.agentJob.findUnique({ where: { id: jobId } });
-    if (!updated || updated.agentId !== agentId) {
-      throw new Error("Job not found for this agent");
+    let updated = job;
+    if (!FINAL_JOB_STATUSES.has(job.status)) {
+      await prisma.agentJob.updateMany({
+        where: { id: jobId, agentId, status: { in: ACTIVE_JOB_STATUSES } },
+        data: {
+          status,
+          resultJson:
+            result === undefined || result === null
+              ? job.kind === CODEBASE_BRANCHES_DELETE_JOB_KIND
+                ? job.resultJson
+                : null
+              : JSON.stringify(result),
+          error,
+          finishedAt: new Date(),
+        },
+      });
+      const fresh = await prisma.agentJob.findUnique({ where: { id: jobId } });
+      if (!fresh || fresh.agentId !== agentId)
+        throw new Error("Job not found for this agent");
+      if (!FINAL_JOB_STATUSES.has(fresh.status))
+        throw new Error(`Job cannot be completed from status ${fresh.status}`);
+      updated = fresh;
     }
-    if (completed.count !== 1) {
-      if (FINAL_JOB_STATUSES.has(updated.status)) {
-        await this.projectCompletion(updated);
-        if (!cleanupVerified) {
-          publishJob(updated);
-          return updated;
-        }
-        await releaseOperation(
-          "AGENT_JOB",
-          jobId,
-          executionToken ??
-            (job.executionToken ? undefined : `legacy:${jobId}`),
-        );
-        const acknowledged = updated.executionToken
-          ? await prisma.agentJob.update({
-              where: { id: jobId },
-              data: { executionToken: null },
-            })
-          : updated;
-        publishJob(acknowledged);
-        return acknowledged;
-      }
-      throw new Error(`Job cannot be completed from status ${updated.status}`);
-    }
-    await this.projectCompletion(updated);
+    updated = await mergeProtectedBuildWarnings(
+      updated,
+      result,
+      executionToken,
+    );
+    await this.projectCompletion(
+      updated,
+      updated.executionToken === executionToken
+        ? pendingCleanupLogs
+        : undefined,
+    );
     if (!cleanupVerified) {
       publishJob(updated);
       return updated;

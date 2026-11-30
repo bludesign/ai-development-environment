@@ -402,7 +402,7 @@ describe("AgentControlService branch deletion progress", () => {
 describe("AgentControlService.completeJob", () => {
   beforeEach(() => vi.clearAllMocks());
 
-  test("projects a preserved build result before cleanup acknowledgement without releasing its execution resources", async () => {
+  test("persists each cleanup warning once while preserving the original build outcome and execution claim", async () => {
     const job = {
       ...persistedJob("RUNNING"),
       kind: "ios.build.run",
@@ -412,13 +412,14 @@ describe("AgentControlService.completeJob", () => {
     const holder = { id: "holder", state: "HELD", executionToken: "owner" };
     const updateHolder = vi.fn(async ({ data }) => Object.assign(holder, data));
     const updateJob = vi.fn(async ({ data }) => Object.assign(job, data));
+    const updateMany = vi.fn(async ({ data }) => {
+      Object.assign(job, data);
+      return { count: 1 };
+    });
     getPrismaClient.mockResolvedValue({
       agentJob: {
         findUnique: vi.fn(async () => job),
-        updateMany: vi.fn(async ({ data }) => {
-          Object.assign(job, data);
-          return { count: 1 };
-        }),
+        updateMany,
         update: updateJob,
       },
       operationHolder: {
@@ -432,13 +433,21 @@ describe("AgentControlService.completeJob", () => {
     const result = {
       exitCode: 0,
       artifacts: [{ kind: "RUNNABLE_APP", relativePath: "products/App.app" }],
-      warnings: ["Cleanup pending"],
+      reports: [{ kind: "CODE_COVERAGE" }],
+      warnings: ["Process inspection timed out"],
     };
+    const pendingCleanupLogs = [
+      {
+        sequence: 2,
+        message: "Process group 123 (leader absent)",
+        createdAt: "2026-11-30T10:00:00.000Z",
+      },
+    ];
     await service.completeJob(
       "agent-1",
       "job-1",
       "SUCCEEDED",
-      result,
+      { ...result, pendingCleanupLogs },
       null,
       "owner",
       false,
@@ -446,29 +455,104 @@ describe("AgentControlService.completeJob", () => {
     expect(job.status).toBe("SUCCEEDED");
     expect(JSON.parse(job.resultJson!)).toEqual(result);
     expect(project).toHaveBeenCalledOnce();
+    expect(project).not.toHaveBeenCalledWith(
+      expect.objectContaining({ pendingCleanupLogs }),
+    );
     expect(updateHolder).not.toHaveBeenCalled();
+    expect(job.executionToken).toBe("owner");
+    const furtherWarning = "Process ownership could not be verified";
+    const merged = {
+      ...result,
+      warnings: [...result.warnings, furtherWarning],
+    };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await service.completeJob(
+        "agent-1",
+        "job-1",
+        "FAILED",
+        {
+          exitCode: 1,
+          artifacts: [],
+          reports: [],
+          warnings: [furtherWarning, furtherWarning],
+        },
+        "Late cleanup error",
+        "owner",
+        false,
+      );
+    }
+    expect(updateMany).toHaveBeenCalledTimes(2);
+    expect(updateMany).toHaveBeenLastCalledWith({
+      where: {
+        id: job.id,
+        executionToken: "owner",
+        resultJson: JSON.stringify(result),
+      },
+      data: { resultJson: JSON.stringify(merged) },
+    });
+    expect(project).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        status: "SUCCEEDED",
+        error: null,
+        resultJson: JSON.stringify(merged),
+      }),
+    );
+    expect(updateHolder).not.toHaveBeenCalled();
+    expect(job.executionToken).toBe("owner");
+    const verifiedResult = { pendingCleanupLogs, artifacts: [], exitCode: 1 };
+    await expect(
+      service.completeJob(
+        job.agentId,
+        job.id,
+        "SUCCEEDED",
+        { pendingCleanupLogs: [{ ...pendingCleanupLogs[0], sequence: -1 }] },
+        null,
+        "owner",
+      ),
+    ).rejects.toThrow("Invalid pending cleanup log entry");
+    project.mockRejectedValueOnce(new Error("Log persistence unavailable"));
+    await expect(
+      service.completeJob(
+        job.agentId,
+        job.id,
+        "SUCCEEDED",
+        verifiedResult,
+        null,
+        "owner",
+      ),
+    ).rejects.toThrow("Log persistence unavailable");
+    expect(holder.state).toBe("HELD");
     expect(job.executionToken).toBe("owner");
     await service.completeJob(
       "agent-1",
       "job-1",
       "SUCCEEDED",
-      result,
-      null,
-      "owner",
-      false,
-    );
-    expect(updateHolder).not.toHaveBeenCalled();
-    await service.completeJob(
-      "agent-1",
-      "job-1",
-      "SUCCEEDED",
-      undefined,
+      verifiedResult,
       null,
       "owner",
     );
     expect(holder.state).toBe("RELEASED");
+    expect(project).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        pendingCleanupLogs,
+        resultJson: JSON.stringify(merged),
+        status: "SUCCEEDED",
+      }),
+    );
     expect(job.executionToken).toBeNull();
-    expect(JSON.parse(job.resultJson!)).toEqual(result);
+    expect(JSON.parse(job.resultJson!)).toEqual(merged);
+    // An old delivery retried after release cannot append further log entries.
+    await service.completeJob(
+      job.agentId,
+      job.id,
+      "SUCCEEDED",
+      verifiedResult,
+      null,
+      "owner",
+    );
+    expect(project).toHaveBeenLastCalledWith(
+      expect.not.objectContaining({ pendingCleanupLogs }),
+    );
   });
 
   test("rejects completion from a different execution owner before releasing its resources", async () => {

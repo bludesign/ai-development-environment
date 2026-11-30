@@ -70,6 +70,30 @@ export type BuildLogChunk = {
   createdAt: string;
 };
 
+export type PendingBuildCleanupLog = {
+  sequence: number;
+  message: string;
+  createdAt: string;
+};
+
+/** Both live uploads and verified completion retries address the same log entry. */
+export function buildCleanupLogChunk(
+  jobId: string,
+  entry: PendingBuildCleanupLog,
+): BuildLogChunk {
+  const data = Buffer.from(`[Cleanup] ${entry.message}\r\n`);
+  return {
+    scope: "CLEANUP",
+    scopeId: jobId,
+    sequence: entry.sequence,
+    phase: "CLEANUP",
+    stream: "SYSTEM",
+    dataBase64: data.toString("base64"),
+    byteLength: data.length,
+    createdAt: entry.createdAt,
+  };
+}
+
 export type BuildScriptExecutionProgress = {
   phase: "PRE_BUILD" | "POST_BUILD";
   position: number;
