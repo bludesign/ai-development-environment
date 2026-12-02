@@ -297,6 +297,7 @@ export type WorktreeMove = {
 };
 
 export type WorktreeDetail = {
+  /** Branch commits in the agent's newest-first Git log order. */
   commits: Array<{
     sha: string;
     subject: string;

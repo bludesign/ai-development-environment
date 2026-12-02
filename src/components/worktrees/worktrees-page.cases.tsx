@@ -3123,6 +3123,41 @@ export function registerWorktreesPageTests(
         expect(await screen.findAllByRole("option")).toHaveLength(2);
       });
 
+      test("lists commits oldest first on the expanded worktree card", async () => {
+        const response = (await request("query Fixture")) as unknown as {
+          worktreeOverview: WorktreeOverview;
+        };
+        response.worktreeOverview.agents[0]!.codebases[0]!.worktrees[0]!.baseAhead = 2;
+        render(<WorktreesPage />);
+        const commitsBadge = await screen.findByRole("button", {
+          name: "Commits: 2",
+        });
+        request.mockResolvedValueOnce({
+          inspectWorktree: {
+            commits: [
+              { sha: "11111111", subject: "Update search", additions: 2 },
+              { sha: "22222222", subject: "Add search", additions: 1 },
+            ].map((commit) => ({
+              ...commit,
+              authorName: "Codex",
+              authoredAt: new Date(0).toISOString(),
+              deletions: 0,
+            })),
+            changes: [],
+            commitsTruncated: false,
+            changesTruncated: false,
+          },
+        } as never);
+        fireEvent.click(commitsBadge);
+
+        const table = await screen.findByRole("table", { name: "Commits (2)" });
+        expect(
+          within(table)
+            .getAllByRole("row")
+            .map((row) => within(row).getAllByRole("cell")[0]?.textContent),
+        ).toEqual(["22222222", "11111111"]);
+      });
+
       test("toggles commits and expandable file changes from the commits badge", async () => {
         window.localStorage.setItem("worktrees-layout", "table");
         render(<WorktreesPage />);

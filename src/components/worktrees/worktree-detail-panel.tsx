@@ -85,7 +85,7 @@ export function WorktreeDetailPanel({
         </h2>
         <div className="divide-y rounded-md border">
           {detail.commits.length ? (
-            detail.commits.map((commit) => (
+            detail.commits.toReversed().map((commit) => (
               <ExpandableRow
                 copyTarget={{ commit }}
                 key={commit.sha}
@@ -177,7 +177,7 @@ function InlineWorktreeDetail({
               className="min-w-[36rem] table-fixed text-xs"
             >
               <TableBody>
-                {detail.commits.map((commit) => (
+                {detail.commits.toReversed().map((commit) => (
                   <WorktreeChangeContextMenu commit={commit} key={commit.sha}>
                     <TableRow>
                       <TableCell className="w-24 px-2 py-1.5 font-mono text-muted-foreground">
