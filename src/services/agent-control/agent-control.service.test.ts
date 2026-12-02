@@ -833,6 +833,47 @@ describe("AgentControlService.claimJob", () => {
   );
 });
 
+describe("Android Build Data claims", () => {
+  test.each([
+    [
+      "buildData.scan",
+      { mode: "DEFAULT", path: null, worktrees: [], androidCheckouts: [] },
+    ],
+    [
+      "buildData.size",
+      {
+        targets: [
+          {
+            path: "/Users/build/.gradle/caches",
+            rootPath: "/Users/build/.gradle",
+            androidDirectoryKind: "GRADLE_USER_CACHE",
+          },
+        ],
+      },
+    ],
+  ])("requires an updated agent to claim %s", async (kind, payload) => {
+    getPrismaClient.mockResolvedValue({
+      derivedDataCleanupLease: { deleteMany: vi.fn() },
+      agent: {
+        findUnique: vi
+          .fn()
+          .mockResolvedValue({ capabilitiesJson: JSON.stringify([kind]) }),
+      },
+      agentJob: {
+        findUnique: vi.fn().mockResolvedValue({
+          agentId: "agent-1",
+          status: "QUEUED",
+          kind,
+          payloadJson: JSON.stringify(payload),
+        }),
+      },
+    });
+    await expect(
+      new AgentControlService().claimJob("agent-1", "android-job"),
+    ).rejects.toThrow("Update the agent to manage Android directories");
+  });
+});
+
 describe("AgentControlService.createJob", () => {
   beforeEach(() => vi.clearAllMocks());
 

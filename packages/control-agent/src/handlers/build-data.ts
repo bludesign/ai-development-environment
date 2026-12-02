@@ -39,7 +39,15 @@ import type {
 } from "@ai-development-environment/agent-contract/disk-space";
 
 import { captureCommand } from "../capture-command.js";
+import {
+  gradleCheckoutIdentity,
+  scanAndroidBuildData,
+  validateAndroidBuildDataDelete,
+  verifyGradleDirectoryContents,
+} from "./android-build-data.js";
 import type { AgentJobHandler } from "./index.js";
+
+export { gradleCheckoutIdentity } from "./android-build-data.js";
 
 const successfulProcess = {
   exitCode: 0,
@@ -384,13 +392,6 @@ async function gradleProjectRecord(cache: string) {
   };
 }
 
-export async function gradleCheckoutIdentity(
-  gitDirectory: string,
-): Promise<string> {
-  const { dev, ino } = await lstat(gitDirectory, { bigint: true });
-  return `${dev}:${ino}`;
-}
-
 async function generatedGradleDirectories(
   target: BuildDataDeleteTarget,
   signal: AbortSignal,
@@ -532,6 +533,19 @@ export const scanBuildData: AgentJobHandler = async (
   );
   entries.push(...gradle.entries);
   warnings.push(...gradle.warnings);
+  if (payload.androidCheckouts) {
+    const android = await scanAndroidBuildData(
+      payload.androidCheckouts,
+      signal,
+    );
+    const byPath = new Map(entries.map((entry) => [entry.path, entry]));
+    for (const entry of android.entries) byPath.set(entry.path, entry);
+    return {
+      ...successfulProcess,
+      entries: [...byPath.values()],
+      warnings: [...warnings, ...android.warnings],
+    };
+  }
   return { ...successfulProcess, entries, warnings };
 };
 
@@ -680,7 +694,14 @@ export const sizeBuildData: AgentJobHandler = async (
       if (!stats.isDirectory() || stats.isSymbolicLink()) {
         throw new Error("Build Data target is not a directory");
       }
-      const generated = await generatedGradleDirectories(target, signal);
+      if (
+        target.androidDirectoryKind &&
+        (await realpath(target.path)) !== target.path
+      )
+        throw new Error("Android Build Data target changed since the scan");
+      const generated = target.androidDirectoryKind
+        ? []
+        : await generatedGradleDirectories(target, signal);
       let sizeBytes = await allocatedBytes(target.path, signal);
       for (const directory of generated)
         sizeBytes += await allocatedBytes(directory, signal);
@@ -726,13 +747,25 @@ export const deleteBuildData: AgentJobHandler = async (
         if (!stats.isDirectory() || stats.isSymbolicLink()) {
           throw new Error("Build Data target is not a directory");
         }
-        for (const directory of await generatedGradleDirectories(
-          target,
-          signal,
-          payload.source === "AUTOMATIC",
-        )) {
-          await rm(directory, { recursive: true, force: false, maxRetries: 3 });
+        if (target.androidDirectoryKind) {
+          await validateAndroidBuildDataDelete(target, payload.source, signal);
+        } else {
+          const generatedDirectories = await generatedGradleDirectories(
+            target,
+            signal,
+            payload.source === "AUTOMATIC",
+          );
+          for (const directory of generatedDirectories)
+            await verifyGradleDirectoryContents(directory, signal);
+          for (const directory of generatedDirectories) {
+            await rm(directory, {
+              recursive: true,
+              force: false,
+              maxRetries: 3,
+            });
+          }
         }
+        signal.throwIfAborted();
         await rm(target.path, { recursive: true, force: false, maxRetries: 3 });
       };
       if (context?.withOperationResources)

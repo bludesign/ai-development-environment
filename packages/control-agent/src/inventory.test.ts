@@ -50,12 +50,19 @@ describe("agent inventory", () => {
   test("does not advertise macOS-only jobs on Linux", () => {
     const capabilities = capabilitiesForPlatform("linux");
     expect(capabilities).not.toContain("buildData.scan");
+    expect(capabilities).not.toContain("buildData.android-directories.v1");
     expect(capabilities).not.toContain("ios.build.run");
     expect(capabilities).not.toContain("ios.signing.assets.scan");
     expect(capabilities).not.toContain("ios.crash.symbolicate");
     expect(capabilities).not.toContain("simulators.inventory");
     expect(capabilities).toContain("codebase.refresh");
     expect(capabilities).toContain("runs.protocol.v1");
+  });
+
+  test("advertises Android Build Data inventory on macOS", () => {
+    expect(capabilitiesForPlatform("darwin")).toContain(
+      "buildData.android-directories.v1",
+    );
   });
 
   test("advertises simulator administration on macOS", () => {

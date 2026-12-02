@@ -14,6 +14,20 @@ export function buildDataWorktree<T extends { id: string; folder: string }>(
 ): T | undefined {
   if (!entry.workspacePath) return undefined;
   const workspace = entry.workspacePath;
+  if (entry.kind === "ANDROID_DIRECTORY") {
+    const relativePath = posix.relative(workspace, entry.path);
+    if (
+      !posix.isAbsolute(workspace) ||
+      !relativePath ||
+      relativePath === ".." ||
+      relativePath.startsWith("../")
+    ) {
+      return undefined;
+    }
+    return worktrees.find(
+      ({ folder }) => posix.normalize(folder).replace(/\/+$/, "") === workspace,
+    );
+  }
   if (entry.kind === "GRADLE_PROJECT") {
     if (
       posix.basename(posix.dirname(entry.rootPath)) !==

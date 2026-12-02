@@ -1,4 +1,8 @@
-import { dirname } from "node:path";
+import { basename, dirname } from "node:path";
+import type {
+  AndroidBuildDataDirectoryKind,
+  BuildDataScanEntry,
+} from "@ai-development-environment/agent-contract/build-data";
 import type { PrismaClient } from "../../src/generated/prisma/client";
 
 import { ids } from "./ids";
@@ -7,20 +11,7 @@ import { daysAgo, fromNow, hoursAgo, minutesAgo, secondsAgo } from "./time";
 const GIB = 1024 * 1024 * 1024;
 const MIB = 1024 * 1024;
 
-type ScanEntry = {
-  path: string;
-  rootPath: string;
-  name: string;
-  kind:
-    | "PROJECT"
-    | "PENDING"
-    | "SHARED_CACHE"
-    | "DEVICE_SUPPORT"
-    | "GRADLE_PROJECT";
-  deviceSupportPlatform?: string;
-  workspacePath: string | null;
-  modifiedAt: string;
-  volumeId: string;
+type ScanEntry = BuildDataScanEntry & {
   sizeBytes: number;
 };
 
@@ -143,8 +134,79 @@ const CI_ENTRIES = scan("/Users/ci", "disk4s2", [
   },
 ]);
 
+const WEB_CHECKOUT = "/Users/acme/Repositories/web-app";
+const API_CHECKOUT = "/Users/acme/Repositories/api";
+const ANDROID_CHECKOUTS = [
+  {
+    folder: WEB_CHECKOUT,
+    gitDirectory: `${WEB_CHECKOUT}/.git`,
+    projectPaths: ["android"],
+  },
+  { folder: API_CHECKOUT, projectPaths: [] },
+];
+
+type AndroidScanEntry = readonly [
+  path: string,
+  directoryKind: AndroidBuildDataDirectoryKind,
+  sizeMiB: number,
+  canDelete?: boolean,
+];
+
+function androidEntries(
+  workspacePath: string | null,
+  entries: AndroidScanEntry[],
+): ScanEntry[] {
+  return entries.map(
+    ([directory, androidDirectoryKind, sizeMiB, canDelete = false]) => {
+      const path = workspacePath ? `${workspacePath}/${directory}` : directory;
+      return {
+        path,
+        rootPath: workspacePath ?? dirname(path),
+        name: basename(path),
+        kind: "ANDROID_DIRECTORY",
+        androidDirectoryKind,
+        canDelete,
+        ...(canDelete ? { checkoutIdentity: "123:678" } : {}),
+        workspacePath,
+        modifiedAt: hoursAgo(6).toISOString(),
+        volumeId: "disk3s5",
+        sizeBytes: sizeMiB * MIB,
+      };
+    },
+  );
+}
+
+const ANDROID_ENTRIES = [
+  ...androidEntries(WEB_CHECKOUT, [
+    ["android/app/build", "MODULE_BUILD_OUTPUT", 834, true],
+    ["android/feature-search/build", "MODULE_BUILD_OUTPUT", 163, true],
+    ["android/.gradle", "PROJECT_GRADLE_CACHE", 74, true],
+    ["android/app/.cxx", "NATIVE_BUILD_OUTPUT", 122, true],
+    ["android/.idea", "PROJECT_IDE_SETTINGS", 2],
+  ]),
+  ...androidEntries(API_CHECKOUT, [
+    ["android/sdk/build", "MODULE_BUILD_OUTPUT", 104],
+  ]),
+  ...androidEntries(null, [
+    ["/Users/acme/.gradle/caches", "GRADLE_USER_CACHE", 3941],
+    ["/Users/acme/.gradle/wrapper/dists", "GRADLE_WRAPPER_DISTRIBUTIONS", 911],
+    ["/Users/acme/.android/build-cache", "ANDROID_BUILD_CACHE", 235],
+    ["/Users/acme/.android/avd", "ANDROID_AVD_DATA", 6227],
+    [
+      "/Users/acme/Library/Caches/Google/AndroidStudio2026.1",
+      "ANDROID_STUDIO_CACHE",
+      615,
+    ],
+  ]),
+];
+
 const AGENT_SCANS = [
-  { agentId: ids.agents.studio, entries: STUDIO_ENTRIES, warnings: [] },
+  {
+    agentId: ids.agents.studio,
+    entries: [...STUDIO_ENTRIES, ...ANDROID_ENTRIES],
+    warnings: [],
+    androidCheckouts: ANDROID_CHECKOUTS,
+  },
   { agentId: ids.agents.build, entries: BUILD_ENTRIES, warnings: [] },
   {
     agentId: ids.agents.ci,
@@ -183,28 +245,31 @@ export async function seedBuildData(prisma: PrismaClient): Promise<void> {
   });
 
   await prisma.agentJob.createMany({
-    data: AGENT_SCANS.map(({ agentId, entries, warnings }) => ({
-      id: `job-build-data-scan-${agentId}`,
-      agentId,
-      kind: "buildData.scan",
-      payloadJson: JSON.stringify({
-        mode: "DEFAULT",
-        path: null,
-        worktrees: [],
+    data: AGENT_SCANS.map(
+      ({ agentId, entries, warnings, androidCheckouts }) => ({
+        id: `job-build-data-scan-${agentId}`,
+        agentId,
+        kind: "buildData.scan",
+        payloadJson: JSON.stringify({
+          mode: "DEFAULT",
+          path: null,
+          worktrees: [],
+          androidCheckouts,
+        }),
+        status: "SUCCEEDED",
+        idempotencyKey: `build-data:scan:${ids.buildDataCollections.captured}`,
+        buildDataCollectionId: ids.buildDataCollections.captured,
+        resultJson: JSON.stringify({
+          entries: entries.map(({ sizeBytes: _sizeBytes, ...entry }) => entry),
+          warnings,
+        }),
+        timeoutSeconds: 600,
+        visibility: "SYSTEM",
+        createdAt: minutesAgo(2),
+        startedAt: minutesAgo(2),
+        finishedAt: secondsAgo(115),
       }),
-      status: "SUCCEEDED",
-      idempotencyKey: `build-data:scan:${ids.buildDataCollections.captured}`,
-      buildDataCollectionId: ids.buildDataCollections.captured,
-      resultJson: JSON.stringify({
-        entries: entries.map(({ sizeBytes: _sizeBytes, ...entry }) => entry),
-        warnings,
-      }),
-      timeoutSeconds: 600,
-      visibility: "SYSTEM",
-      createdAt: minutesAgo(2),
-      startedAt: minutesAgo(2),
-      finishedAt: secondsAgo(115),
-    })),
+    ),
   });
 
   // Sizes are a second, opt-in pass behind the page's "Calculate sizes" button. Seeding one
@@ -215,7 +280,11 @@ export async function seedBuildData(prisma: PrismaClient): Promise<void> {
       agentId,
       kind: "buildData.size",
       payloadJson: JSON.stringify({
-        targets: entries.map(({ path, rootPath }) => ({ path, rootPath })),
+        targets: entries.map(({ path, rootPath, kind }) => ({
+          path,
+          rootPath,
+          ...(kind === "GRADLE_PROJECT" ? { cacheOnly: true } : {}),
+        })),
       }),
       status: "SUCCEEDED",
       idempotencyKey: `build-data:size:${ids.buildDataCollections.captured}`,
@@ -235,19 +304,34 @@ export async function seedBuildData(prisma: PrismaClient): Promise<void> {
     })),
   });
 
-  await prisma.buildDataDeletionHistory.create({
-    data: {
-      id: "build-data-deletion-gradle",
-      agentId: ids.agents.studio,
-      agentName: "Studio Mac",
-      folderName: "android",
-      worktreeId: ids.worktrees.webMain,
-      worktreePath: "web-app",
-      source: "AUTOMATIC",
-      entryKind: "GRADLE_PROJECT",
-      jobId: "job-build-data-delete-gradle",
-      targetKey: "build-data-gradle-android",
-      deletedAt: hoursAgo(22),
-    },
+  await prisma.buildDataDeletionHistory.createMany({
+    data: [
+      {
+        id: "build-data-deletion-gradle",
+        agentId: ids.agents.studio,
+        agentName: "Studio Mac",
+        folderName: "android",
+        worktreeId: ids.worktrees.webMain,
+        worktreePath: "web-app",
+        source: "AUTOMATIC",
+        entryKind: "GRADLE_PROJECT",
+        jobId: "job-build-data-delete-gradle",
+        targetKey: "build-data-gradle-android",
+        deletedAt: hoursAgo(22),
+      },
+      {
+        id: "build-data-deletion-android-directory",
+        agentId: ids.agents.studio,
+        agentName: "Studio Mac",
+        folderName: "android/core/build",
+        worktreeId: ids.worktrees.webMain,
+        worktreePath: "web-app",
+        source: "USER",
+        entryKind: "ANDROID_DIRECTORY",
+        jobId: "job-build-data-delete-android-directory",
+        targetKey: "build-data-android-directory-core",
+        deletedAt: hoursAgo(2),
+      },
+    ],
   });
 }

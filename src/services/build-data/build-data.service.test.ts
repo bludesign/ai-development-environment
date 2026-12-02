@@ -11,11 +11,13 @@ vi.mock("@/services/disk-space/executing-work", () => ({
 
 import type { AgentControlService } from "@/services/agent-control";
 import {
+  ANDROID_BUILD_DATA_CAPABILITY,
   GRADLE_CACHE_ONLY_CAPABILITY,
   GRADLE_WORKTREE_CLEANUP_CAPABILITY,
 } from "@ai-development-environment/agent-contract/build-data";
 
 import { BuildDataService } from "./build-data.service";
+import { createBuildDataResolvers } from "@/graphql/resolvers/build-data";
 
 function agent() {
   return {
@@ -282,6 +284,21 @@ describe("BuildDataService", () => {
         }),
       }),
     );
+    await service.history(3, "cursor", "agent-1", false);
+    const legacyScope = {
+      agentId: "agent-1",
+      entryKind: { not: "ANDROID_DIRECTORY" },
+    };
+    expect(findUnique).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        where: { id: "cursor", ...legacyScope },
+      }),
+    );
+    expect(findMany).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining(legacyScope),
+      }),
+    );
     expect(await service.clearHistory("agent-1")).toBe(1);
     expect(deleteMany).toHaveBeenLastCalledWith({
       where: { agentId: "agent-1" },
@@ -367,6 +384,105 @@ describe("BuildDataService", () => {
     );
   });
 
+  test("sends registered and pending Android checkouts only to capable agents", async () => {
+    const collection = collectionWithOperation();
+    const capableAgent = collection.agents[0]!.agent;
+    capableAgent.capabilitiesJson = JSON.stringify([
+      "buildData.scan",
+      ANDROID_BUILD_DATA_CAPABILITY,
+    ]);
+    const legacyAgent = { ...agent(), id: "legacy" };
+    const codebaseFindMany = vi.fn().mockResolvedValue([
+      {
+        folder: "/Repos/Android",
+        availability: "AVAILABLE",
+        worktrees: [
+          { folder: "/Repos/Android", gitDirectory: "/Repos/Android/.git" },
+          {
+            folder: "/Repos/Feature",
+            gitDirectory: "/Repos/Android/.git/worktrees/feature",
+          },
+        ],
+        repository: {
+          projects: [
+            {
+              androidConfigurations: [
+                { projectPath: "android" },
+                { projectPath: "android" },
+              ],
+            },
+          ],
+        },
+      },
+      {
+        folder: "/Repos/Pending",
+        availability: "AVAILABLE",
+        worktrees: [],
+        repository: { projects: [] },
+      },
+    ]);
+    getPrismaClient.mockResolvedValue({
+      ...unlockedEntries(),
+      buildDataDeletionHistory: { deleteMany: vi.fn() },
+      buildDataCollection: {
+        findUnique: vi
+          .fn()
+          .mockResolvedValueOnce({ agentId: null })
+          .mockResolvedValueOnce({
+            deadlineAt: collection.deadlineAt,
+            finishedAt: null,
+          })
+          .mockResolvedValue(collection),
+      },
+      buildDataCollectionAgent: {
+        findMany: vi.fn().mockResolvedValue([
+          { agentId: capableAgent.id, agent: capableAgent },
+          { agentId: legacyAgent.id, agent: legacyAgent },
+        ]),
+      },
+      agentJob: { findMany: vi.fn().mockResolvedValue([]) },
+      codebase: { findMany: codebaseFindMany },
+      worktree: { findMany: vi.fn().mockResolvedValue([]) },
+    });
+    const createJob = vi.fn().mockResolvedValue({ id: "scan" });
+    const service = new BuildDataService({
+      registerCompletionHandler: vi.fn(),
+      createJob,
+    } as unknown as AgentControlService);
+
+    await service.refresh(collection.id);
+    expect(codebaseFindMany).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ where: { agentId: capableAgent.id } }),
+    );
+    expect(createJob).toHaveBeenCalledTimes(2);
+    expect(createJob).toHaveBeenCalledWith(
+      expect.objectContaining({
+        agentId: capableAgent.id,
+        payload: expect.objectContaining({
+          androidCheckouts: [
+            {
+              folder: "/Repos/Android",
+              gitDirectory: "/Repos/Android/.git",
+              projectPaths: ["android"],
+            },
+            {
+              folder: "/Repos/Feature",
+              gitDirectory: "/Repos/Android/.git/worktrees/feature",
+              projectPaths: ["android"],
+            },
+            { folder: "/Repos/Pending", projectPaths: [] },
+          ],
+        }),
+      }),
+    );
+    expect(createJob).toHaveBeenCalledWith(
+      expect.objectContaining({
+        agentId: legacyAgent.id,
+        payload: { mode: "DEFAULT", path: null, worktrees: [] },
+      }),
+    );
+  });
+
   test("rejects operations when an agent went offline after its scan", async () => {
     const collection = collectionWithOperation();
     const prisma = {
@@ -449,6 +565,185 @@ describe("BuildDataService", () => {
         },
       }),
     );
+  });
+
+  test("sizes Android inventory and only queues cleanup for its verified checkout folders", async () => {
+    const collection = collectionWithOperation();
+    const persistedAgent = collection.agents[0]!.agent;
+    persistedAgent.capabilitiesJson = JSON.stringify([
+      ...JSON.parse(persistedAgent.capabilitiesJson),
+      ANDROID_BUILD_DATA_CAPABILITY,
+      GRADLE_CACHE_ONLY_CAPABILITY,
+    ]);
+    const worktree = {
+      id: "android",
+      folder: "/Repos/Android",
+      gitDirectory: "/Repos/Android/.git",
+      availability: "AVAILABLE",
+      codebase: { agentId: persistedAgent.id },
+    };
+    const output = {
+      name: "build",
+      path: "/Repos/Android/nested/app/build",
+      rootPath: "/Repos/Android/nested/app",
+      workspacePath: worktree.folder,
+      kind: "ANDROID_DIRECTORY",
+      androidDirectoryKind: "MODULE_BUILD_OUTPUT",
+      canDelete: true,
+      checkoutIdentity: "42:17",
+    };
+    const fallback = {
+      ...output,
+      path: "/Repos/Unregistered/app/build",
+      rootPath: "/Repos/Unregistered/app",
+      workspacePath: "/Repos/Unregistered",
+    };
+    const shared = {
+      path: "/Users/build/.gradle/caches",
+      rootPath: "/Users/build/.gradle",
+      workspacePath: null,
+      name: "caches",
+      kind: "ANDROID_DIRECTORY",
+      androidDirectoryKind: "GRADLE_USER_CACHE",
+      canDelete: false,
+    };
+    const managed = {
+      path: "/Builds/.android-gradle/android/cdb4ee2aea69cc6a",
+      rootPath: "/Builds/.android-gradle/android",
+      name: "nested",
+      workspacePath: worktree.folder,
+      kind: "GRADLE_PROJECT",
+    };
+    collection.jobs[0]!.payloadJson = JSON.stringify({
+      mode: "DEFAULT",
+      path: null,
+      worktrees: [{ id: worktree.id, folder: worktree.folder }],
+      androidCheckouts: [
+        {
+          folder: worktree.folder,
+          gitDirectory: worktree.gitDirectory,
+          projectPaths: ["nested"],
+        },
+        { folder: fallback.workspacePath, projectPaths: ["."] },
+      ],
+    });
+    collection.jobs[0]!.resultJson = JSON.stringify({
+      entries: [output, fallback, shared, managed],
+      warnings: [],
+    });
+    const worktreeFindMany = vi.fn().mockResolvedValue([worktree]);
+    const lease = { create: vi.fn(), updateMany: vi.fn() };
+    getPrismaClient.mockResolvedValue({
+      ...unlockedEntries(),
+      buildDataDeletionHistory: { deleteMany: vi.fn() },
+      buildDataCollection: {
+        findUnique: vi.fn().mockResolvedValue(collection),
+      },
+      worktree: { findMany: worktreeFindMany },
+      agent: { findUnique: vi.fn().mockResolvedValue(persistedAgent) },
+      derivedDataCleanupLease: lease,
+    });
+    const createJob = vi.fn().mockResolvedValue({ id: "operation-job" });
+    const service = new BuildDataService({
+      registerCompletionHandler: vi.fn(),
+      createJob,
+    } as unknown as AgentControlService);
+    const snapshot = (await service.getCollection(collection.id))!;
+    const byPath = new Map(
+      snapshot.entries.map((entry) => [entry.path, entry]),
+    );
+    const outputEntry = byPath.get(output.path)!;
+    const fallbackEntry = byPath.get(fallback.path)!;
+    const sharedEntry = byPath.get(shared.path)!;
+    const managedEntry = byPath.get(managed.path)!;
+    expect(outputEntry).toMatchObject({
+      directoryPath: "nested/app/build",
+      worktreeId: worktree.id,
+      canDelete: true,
+      deviceSupportPlatform: null,
+      status: "READY",
+    });
+    expect(fallbackEntry).toMatchObject({
+      directoryPath: "app/build",
+      worktreeId: null,
+      canDelete: false,
+    });
+    expect(sharedEntry).toMatchObject({
+      directoryPath: shared.path,
+      status: "SHARED_CACHE",
+      canDelete: false,
+    });
+    const resolveEntries =
+      createBuildDataResolvers(service).DerivedDataCollection.entries;
+    expect(resolveEntries(snapshot, {})).toEqual([managedEntry]);
+    expect(
+      resolveEntries(snapshot, { includeAndroidDirectories: true }),
+    ).toEqual(snapshot.entries);
+
+    await expect(
+      service.deleteEntries(
+        collection.id,
+        [outputEntry.id, sharedEntry.id],
+        "mixed",
+        true,
+      ),
+    ).rejects.toThrow("Read-only");
+    await expect(
+      service.setEntryLocked(collection.id, fallbackEntry.id, true),
+    ).rejects.toThrow("Read-only");
+    expect(createJob).not.toHaveBeenCalled();
+
+    await service.calculateSizes(
+      collection.id,
+      [sharedEntry.id, managedEntry.id],
+      "size",
+    );
+    expect(createJob).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        kind: "buildData.size",
+        payload: {
+          targets: [
+            {
+              path: shared.path,
+              rootPath: shared.rootPath,
+              androidDirectoryKind: shared.androidDirectoryKind,
+            },
+            { path: managed.path, rootPath: managed.rootPath, cacheOnly: true },
+          ],
+        },
+      }),
+    );
+    await service.deleteEntries(collection.id, [outputEntry.id], "delete");
+    expect(lease.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({ worktreeId: worktree.id }),
+    });
+    expect(createJob).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        kind: "buildData.delete",
+        payload: {
+          targets: [
+            {
+              path: output.path,
+              rootPath: output.rootPath,
+              workspacePath: worktree.folder,
+              gitDirectory: worktree.gitDirectory,
+              kind: output.kind,
+              name: "nested/app/build",
+              androidDirectoryKind: output.androidDirectoryKind,
+              checkoutIdentity: output.checkoutIdentity,
+              worktreeId: worktree.id,
+              worktreePath: "Android",
+            },
+          ],
+        },
+      }),
+    );
+    worktreeFindMany.mockResolvedValue([
+      { ...worktree, gitDirectory: "/Repos/Replacement/.git" },
+    ]);
+    await expect(
+      service.deleteEntries(collection.id, [outputEntry.id], "stale", true),
+    ).rejects.toThrow("Read-only");
   });
 
   test.each(["calculateSizes", "deleteEntries"] as const)(
@@ -653,88 +948,141 @@ describe("BuildDataService", () => {
     });
   });
 
-  test("records completed Gradle deletions before hiding entries from the collection", async () => {
-    const rootPath = "/Builds/.android-gradle/worktree-1";
-    const path = `${rootPath}/cdb4ee2aea69cc6a`;
-    const collection = collectionWithOperation({
-      id: "delete-1",
-      kind: "buildData.delete",
-      resultJson: JSON.stringify({
-        deleted: [{ path, deleted: true, error: null }],
-      }),
-    });
-    collection.jobs[0]!.resultJson = JSON.stringify({
-      entries: [
-        {
-          path,
-          rootPath,
-          name: "Android app",
-          kind: "GRADLE_PROJECT",
-          workspacePath: "/Repos/App",
-        },
-      ],
-      warnings: [],
-    });
-    collection.jobs[1]!.payloadJson = JSON.stringify({
-      targets: [{ path, rootPath, cacheOnly: true }],
-    });
-    let projected = false;
-    const history: Array<Record<string, unknown>> = [];
-    const createHistory = vi.fn(
-      async ({ data }: { data: Record<string, unknown> }) => history.push(data),
-    );
-    const prisma = {
-      ...unlockedEntries(),
-      agent: { findUnique: vi.fn().mockResolvedValue(agent()) },
-      buildDataCollection: {
-        findUnique: vi.fn().mockResolvedValue(collection),
+  test.each([
+    {
+      kind: "GRADLE_PROJECT",
+      rootPath: "/Builds/.android-gradle/worktree-1",
+      leaf: "cdb4ee2aea69cc6a",
+      name: "Android app",
+      details: {},
+      target: { cacheOnly: true },
+    },
+    {
+      kind: "ANDROID_DIRECTORY",
+      rootPath: "/Repos/App/app",
+      leaf: "build",
+      name: "app/build",
+      details: {
+        androidDirectoryKind: "MODULE_BUILD_OUTPUT",
+        canDelete: true,
+        checkoutIdentity: "42:55",
       },
-      buildDataDeleteProjection: {
-        findUnique: vi.fn(async () =>
-          projected ? { jobId: "delete-1" } : null,
-        ),
-        findMany: vi.fn(async () => (projected ? [{ jobId: "delete-1" }] : [])),
-        create: vi.fn(async () => {
-          projected = true;
+      target: {
+        androidDirectoryKind: "MODULE_BUILD_OUTPUT",
+        workspacePath: "/Repos/App",
+        gitDirectory: "/Repos/App/.git",
+        checkoutIdentity: "42:55",
+        worktreeId: "worktree-1",
+      },
+    },
+  ])(
+    "records completed $kind deletions before hiding the entry",
+    async ({ kind, rootPath, leaf, name, details, target }) => {
+      const path = `${rootPath}/${leaf}`;
+      const collection = collectionWithOperation({
+        id: "delete-1",
+        kind: "buildData.delete",
+        resultJson: JSON.stringify({
+          deleted: [{ path, deleted: true, error: null }],
         }),
-      },
-      buildDataDeletionHistory: {
-        create: createHistory,
-        deleteMany: vi.fn(async (query?: unknown) => ({
-          count: query ? 0 : history.splice(0).length,
-        })),
-        findMany: vi.fn(async () => [...history]),
-      },
-      worktree: { findMany: vi.fn().mockResolvedValue([]) },
-    };
-    getPrismaClient.mockResolvedValue({
-      ...prisma,
-      $transaction: async (callback: (transaction: typeof prisma) => unknown) =>
-        callback(prisma),
-    });
-    const service = new BuildDataService({
-      registerCompletionHandler: vi.fn(),
-    } as unknown as AgentControlService);
+      });
+      collection.jobs[0]!.resultJson = JSON.stringify({
+        entries: [
+          {
+            path,
+            rootPath,
+            name,
+            kind,
+            workspacePath: "/Repos/App",
+            ...details,
+          },
+        ],
+        warnings: [],
+      });
+      if (kind === "ANDROID_DIRECTORY") {
+        collection.jobs[0]!.payloadJson = JSON.stringify({
+          mode: "DEFAULT",
+          path: null,
+          worktrees: [],
+          androidCheckouts: [
+            {
+              folder: "/Repos/App",
+              projectPaths: ["."],
+              gitDirectory: "/Repos/App/.git",
+            },
+          ],
+        });
+      }
+      collection.jobs[1]!.payloadJson = JSON.stringify({
+        targets: [{ path, rootPath, kind, name, ...target }],
+      });
+      let projected = false;
+      const history: Array<Record<string, unknown>> = [];
+      const createHistory = vi.fn(
+        async ({ data }: { data: Record<string, unknown> }) =>
+          history.push(data),
+      );
+      const prisma = {
+        ...unlockedEntries(),
+        agent: { findUnique: vi.fn().mockResolvedValue(agent()) },
+        buildDataCollection: {
+          findUnique: vi.fn().mockResolvedValue(collection),
+        },
+        buildDataDeleteProjection: {
+          findUnique: vi.fn(async () =>
+            projected ? { jobId: "delete-1" } : null,
+          ),
+          findMany: vi.fn(async () =>
+            projected ? [{ jobId: "delete-1" }] : [],
+          ),
+          create: vi.fn(async () => {
+            projected = true;
+          }),
+        },
+        buildDataDeletionHistory: {
+          create: createHistory,
+          deleteMany: vi.fn(async (query?: unknown) => ({
+            count: query ? 0 : history.splice(0).length,
+          })),
+          findMany: vi.fn(async () => [...history]),
+        },
+        worktree: {
+          findMany: vi.fn().mockResolvedValue([]),
+          findUnique: vi.fn().mockResolvedValue({ id: "worktree-1" }),
+        },
+      };
+      getPrismaClient.mockResolvedValue({
+        ...prisma,
+        $transaction: async (
+          callback: (transaction: typeof prisma) => unknown,
+        ) => callback(prisma),
+      });
+      const service = new BuildDataService({
+        registerCompletionHandler: vi.fn(),
+      } as unknown as AgentControlService);
 
-    const snapshot = await service.getCollection(collection.id);
+      const snapshot = await service.getCollection(collection.id);
 
-    expect(snapshot?.entries).toEqual([]);
-    expect((await service.history()).items).toEqual([
-      expect.objectContaining({
-        entryKind: "GRADLE_PROJECT",
-        folderName: "Android app",
-        jobId: "delete-1",
-        source: "USER",
-      }),
-    ]);
+      expect(snapshot?.entries).toEqual([]);
+      expect((await service.history()).items).toEqual([
+        expect.objectContaining({
+          entryKind: kind,
+          folderName: name,
+          jobId: "delete-1",
+          source: "USER",
+        }),
+      ]);
 
-    await expect(service.clearHistory()).resolves.toBe(1);
-    prisma.buildDataDeleteProjection.findUnique.mockClear();
-    await service.getCollection(collection.id);
-    expect((await service.history()).items).toEqual([]);
-    expect(createHistory).toHaveBeenCalledTimes(1);
-    expect(prisma.buildDataDeleteProjection.findUnique).not.toHaveBeenCalled();
-  });
+      await expect(service.clearHistory()).resolves.toBe(1);
+      prisma.buildDataDeleteProjection.findUnique.mockClear();
+      await service.getCollection(collection.id);
+      expect((await service.history()).items).toEqual([]);
+      expect(createHistory).toHaveBeenCalledTimes(1);
+      expect(
+        prisma.buildDataDeleteProjection.findUnique,
+      ).not.toHaveBeenCalled();
+    },
+  );
 
   test("records malformed delete results as invalid projections without retrying", async () => {
     let completionHandler:

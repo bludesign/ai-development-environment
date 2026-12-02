@@ -102,6 +102,7 @@ import {
   parseBuildSourceParsePayload,
 } from "@ai-development-environment/agent-contract/builds";
 import {
+  ANDROID_BUILD_DATA_CAPABILITY,
   BUILD_DATA_DELETE_JOB_KIND,
   BUILD_DATA_JOB_KINDS,
   BUILD_DATA_SCAN_JOB_KIND,
@@ -1576,29 +1577,45 @@ export class AgentControlService {
       );
     if (
       queued.status === "QUEUED" &&
-      (queued.kind === BUILD_DATA_SIZE_JOB_KIND ||
+      (queued.kind === BUILD_DATA_SCAN_JOB_KIND ||
+        queued.kind === BUILD_DATA_SIZE_JOB_KIND ||
         queued.kind === BUILD_DATA_DELETE_JOB_KIND)
     ) {
       const payload: unknown = JSON.parse(queued.payloadJson);
-      const { targets } =
-        queued.kind === BUILD_DATA_DELETE_JOB_KIND
-          ? buildDataDeletePayload(payload)
-          : buildDataTargetsPayload(payload);
+      const targets =
+        queued.kind === BUILD_DATA_SCAN_JOB_KIND
+          ? []
+          : (queued.kind === BUILD_DATA_DELETE_JOB_KIND
+              ? buildDataDeletePayload(payload)
+              : buildDataTargetsPayload(payload)
+            ).targets;
+      const androidDirectories =
+        queued.kind === BUILD_DATA_SCAN_JOB_KIND
+          ? buildDataScanPayload(payload).androidCheckouts !== undefined
+          : targets.some(
+              ({ androidDirectoryKind }) => androidDirectoryKind !== undefined,
+            );
       const cacheOnly = targets.some(isCacheOnlyGradleTarget);
       const linkedGradle = targets.some(
         (target) =>
+          target.androidDirectoryKind === undefined &&
           !isCacheOnlyGradleTarget(target) &&
           (target.gitDirectory !== undefined ||
             ("kind" in target && target.kind === "GRADLE_PROJECT") ||
             posix.basename(posix.dirname(target.rootPath)) ===
               MANAGED_GRADLE_CACHE_DIRECTORY),
       );
-      if (cacheOnly || linkedGradle) {
+      if (androidDirectories || cacheOnly || linkedGradle) {
         const agent = await prisma.agent.findUnique({
           where: { id: agentId },
           select: { capabilitiesJson: true },
         });
         const capabilities = agentCapabilities(agent?.capabilitiesJson ?? "[]");
+        if (
+          androidDirectories &&
+          !capabilities.includes(ANDROID_BUILD_DATA_CAPABILITY)
+        )
+          throw new Error("Update the agent to manage Android directories");
         if (cacheOnly && !capabilities.includes(GRADLE_CACHE_ONLY_CAPABILITY))
           throw new Error(
             "Update the agent to size or delete unlinked Gradle caches",

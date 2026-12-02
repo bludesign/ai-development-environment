@@ -488,9 +488,12 @@ export const routes: RouteEntry[] = [
   {
     ...buildDataCapture,
     name: "android-build-data",
-    readyTexts: ["web-app Android Gradle cache"],
-    scrollTo:
-      'main [data-slot="card"]:has([data-slot="card-title"]:text-is("Gradle Build Data"))',
+    readyTexts: [
+      "android/feature-search/build",
+      "Gradle wrapper distributions",
+    ],
+    screenshotTarget:
+      'main [data-slot="card"]:has([data-slot="card-title"]:text-is("Android Build Data"))',
   },
   {
     ...buildDataCapture,

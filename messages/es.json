@@ -1780,7 +1780,7 @@
   },
   "buildData": {
     "title": "Datos de compilación",
-    "description": "Inspecciona y limpia los datos derivados de Xcode y las cachés administradas de Gradle en los agentes registrados.",
+    "description": "Inspecciona y limpia los datos de compilación de Xcode y Android en los agentes registrados.",
     "derivedDataTitle": "Datos derivados",
     "derivedDataDescription": "Productos de compilación, índices, registros y cachés de Xcode por proyecto.",
     "deviceSupportTitle": "Soporte de dispositivos",
@@ -1852,10 +1852,28 @@
       "INVALID": "respuesta no válida"
     },
     "gradleTitle": "Datos de compilación de Gradle",
-    "gradleDescription": "Cachés de proyecto de Gradle creadas por compilaciones de Android.",
-    "gradleEmptyTitle": "No hay datos de compilación de Gradle",
-    "gradleEmptyDescription": "Ejecuta una compilación de Android para crear una caché de proyecto administrada.",
-    "selectAllGradle": "Seleccionar todos los datos de compilación de Gradle"
+    "androidTitle": "Datos de compilación de Android",
+    "androidDescription": "Inspecciona las cachés de Gradle, las carpetas de trabajo y los directorios compartidos de Android.",
+    "androidProjectsTitle": "Directorios de proyectos y cachés administradas",
+    "androidProjectsEmpty": "No se encontraron directorios de trabajo de Android ni cachés administradas de Gradle.",
+    "androidSharedTitle": "Directorios compartidos",
+    "androidSharedEmpty": "No se encontraron directorios compartidos de Android.",
+    "selectAllAndroid": "Seleccionar todas las entradas de Android que se pueden eliminar",
+    "checkout": "Copia de trabajo",
+    "inventoryOnly": "Solo lectura",
+    "managedGradleCache": "Caché administrada de Gradle",
+    "unlockAndroidDirectory": "Quitar el bloqueo de limpieza",
+    "androidDirectoryKind": {
+      "MODULE_BUILD_OUTPUT": "Salida de compilación del módulo",
+      "PROJECT_GRADLE_CACHE": "Caché de proyecto de Gradle",
+      "NATIVE_BUILD_OUTPUT": "Salida de compilación nativa",
+      "PROJECT_IDE_SETTINGS": "Configuración del IDE del proyecto",
+      "GRADLE_USER_CACHE": "Caché de usuario de Gradle",
+      "GRADLE_WRAPPER_DISTRIBUTIONS": "Distribuciones del wrapper de Gradle",
+      "ANDROID_BUILD_CACHE": "Caché de compilación de Android",
+      "ANDROID_AVD_DATA": "Dispositivos virtuales de Android",
+      "ANDROID_STUDIO_CACHE": "Caché de Android Studio"
+    }
   },
   "cacheServerSettings": {
     "title": "Servidor de caché de Acciones",

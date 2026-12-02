@@ -13,6 +13,17 @@ function requireControlPlane(context: GraphQLContext): void {
 }
 
 export const createBuildDataResolvers = (service: BuildDataService) => ({
+  DerivedDataCollection: {
+    entries: (
+      snapshot: BuildDataCollectionSnapshot,
+      {
+        includeAndroidDirectories,
+      }: { includeAndroidDirectories?: boolean | null },
+    ) =>
+      includeAndroidDirectories
+        ? snapshot.entries
+        : snapshot.entries.filter(({ kind }) => kind !== "ANDROID_DIRECTORY"),
+  },
   DerivedDataDeletionHistory: {
     deletedAt: (value: { deletedAt: Date }) => value.deletedAt.toISOString(),
   },
@@ -31,11 +42,22 @@ export const createBuildDataResolvers = (service: BuildDataService) => ({
         first,
         after,
         agentId,
-      }: { first?: number; after?: string | null; agentId?: string | null },
+        includeAndroidDirectories,
+      }: {
+        first?: number;
+        after?: string | null;
+        agentId?: string | null;
+        includeAndroidDirectories?: boolean | null;
+      },
       context: GraphQLContext,
     ) => {
       requireControlPlane(context);
-      return service.history(first, after, agentId);
+      return service.history(
+        first,
+        after,
+        agentId,
+        includeAndroidDirectories === true,
+      );
     },
   },
   Mutation: {

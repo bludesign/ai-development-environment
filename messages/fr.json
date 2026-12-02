@@ -1780,7 +1780,7 @@
   },
   "buildData": {
     "title": "Données de build",
-    "description": "Inspectez et nettoyez les données dérivées Xcode et les caches Gradle gérés sur les agents inscrits.",
+    "description": "Inspectez et nettoyez les données de build Xcode et Android sur les agents inscrits.",
     "derivedDataTitle": "Données dérivées",
     "derivedDataDescription": "Produits de build, index, journaux et caches Xcode par projet.",
     "deviceSupportTitle": "Prise en charge des appareils",
@@ -1852,10 +1852,28 @@
       "INVALID": "réponse invalide"
     },
     "gradleTitle": "Données de build Gradle",
-    "gradleDescription": "Caches de projet Gradle créés par les builds Android.",
-    "gradleEmptyTitle": "Aucune donnée de build Gradle",
-    "gradleEmptyDescription": "Lancez un build Android pour créer un cache de projet géré.",
-    "selectAllGradle": "Sélectionner toutes les données de build Gradle"
+    "androidTitle": "Données de build Android",
+    "androidDescription": "Inspectez les caches Gradle, les dossiers de travail et les répertoires Android partagés.",
+    "androidProjectsTitle": "Répertoires des projets et caches gérés",
+    "androidProjectsEmpty": "Aucun répertoire de travail Android ni cache Gradle géré n’a été trouvé.",
+    "androidSharedTitle": "Répertoires partagés",
+    "androidSharedEmpty": "Aucun répertoire Android partagé n’a été trouvé.",
+    "selectAllAndroid": "Sélectionner toutes les entrées Android qui peuvent être supprimées",
+    "checkout": "Copie de travail",
+    "inventoryOnly": "Lecture seule",
+    "managedGradleCache": "Cache Gradle géré",
+    "unlockAndroidDirectory": "Retirer le verrou de nettoyage",
+    "androidDirectoryKind": {
+      "MODULE_BUILD_OUTPUT": "Sortie de build du module",
+      "PROJECT_GRADLE_CACHE": "Cache de projet Gradle",
+      "NATIVE_BUILD_OUTPUT": "Sortie de build natif",
+      "PROJECT_IDE_SETTINGS": "Réglages IDE du projet",
+      "GRADLE_USER_CACHE": "Cache utilisateur Gradle",
+      "GRADLE_WRAPPER_DISTRIBUTIONS": "Distributions du wrapper Gradle",
+      "ANDROID_BUILD_CACHE": "Cache de build Android",
+      "ANDROID_AVD_DATA": "Appareils virtuels Android",
+      "ANDROID_STUDIO_CACHE": "Cache Android Studio"
+    }
   },
   "cacheServerSettings": {
     "title": "Serveur de cache Actions",
