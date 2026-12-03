@@ -2662,17 +2662,30 @@ export function BaseBranchControl(
   const t = useTranslations("worktrees");
   const [editing, setEditing] = useState(false);
   const [saving, setSaving] = useState(false);
-  const inheritValue = "__inherit_remote_default__";
-  const branches = Array.from(
-    new Set(
-      [
-        worktree.baseBranchOverride,
-        group.codebase.defaultBranch,
-        ...group.codebase.remoteBranches,
-      ].filter((branch): branch is string => Boolean(branch)),
-    ),
-  );
-  const save = async (next: string) => {
+  // A colon keeps the inheritance option distinct from any Git branch name.
+  const inheritValue = ":inherit-remote-default";
+  const { defaultBranch, remoteBranches } = group.codebase;
+  const value =
+    worktree.baseBranchOverride ?? (defaultBranch ? inheritValue : "");
+  const options: SearchableSelectOption[] = [];
+  if (editing) {
+    if (defaultBranch) {
+      options.push({
+        value: inheritValue,
+        label: defaultBranch,
+        description: t("inheritBase"),
+      });
+    }
+    const branches = new Set([
+      worktree.baseBranchOverride,
+      defaultBranch,
+      ...remoteBranches,
+    ]);
+    for (const branch of branches) {
+      if (branch) options.push({ value: branch, label: branch });
+    }
+  }
+  const save = async (baseBranch: string | null) => {
     setSaving(true);
     try {
       const data = await controlPlaneRequest<{
@@ -2681,11 +2694,10 @@ export function BaseBranchControl(
         `mutation UpdateWorktreeBase($id: ID!, $baseBranch: String) {
           updateWorktreeBaseBranch(id: $id, baseBranch: $baseBranch) { ${WORKTREE_FIELDS} }
         }`,
-        { id: worktree.id, baseBranch: next || null },
+        { id: worktree.id, baseBranch },
       );
       onUpdate(data.updateWorktreeBaseBranch);
       onError(null);
-      setEditing(false);
     } catch (error) {
       onError(error instanceof Error ? error.message : String(error));
     } finally {
@@ -2704,38 +2716,21 @@ export function BaseBranchControl(
         )}
       >
         {editing ? (
-          <Select
-            disabled={saving}
+          <SearchableSelect
+            ariaLabel={t("baseBranch")}
+            className="h-7 min-w-40 max-w-xs font-mono text-xs"
+            defaultOpen
+            emptyMessage={t("noMatchingBranches")}
             onOpenChange={setEditing}
-            onValueChange={(next) =>
-              void save(next === inheritValue ? "" : next)
-            }
-            open={editing}
-            value={
-              worktree.baseBranchOverride ??
-              (group.codebase.defaultBranch ? inheritValue : undefined)
-            }
-          >
-            <SelectTrigger
-              aria-label={t("baseBranch")}
-              className="h-7 min-w-40 max-w-full font-mono text-xs"
-              size="sm"
-            >
-              <SelectValue placeholder={t("baseUnavailable")} />
-            </SelectTrigger>
-            <SelectContent align="start">
-              {group.codebase.defaultBranch && (
-                <SelectItem value={inheritValue}>
-                  {group.codebase.defaultBranch} · {t("inheritBase")}
-                </SelectItem>
-              )}
-              {branches.map((branch) => (
-                <SelectItem key={branch} value={branch}>
-                  {branch}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
+            onValueChange={(next) => {
+              if (next !== value)
+                void save(next === inheritValue ? null : next);
+            }}
+            options={options}
+            placeholder={t("baseUnavailable")}
+            searchPlaceholder={t("searchBranches")}
+            value={value}
+          />
         ) : (
           <>
             <span
@@ -2746,6 +2741,7 @@ export function BaseBranchControl(
             </span>
             <Button
               aria-label={t("editBase")}
+              disabled={saving}
               onClick={() => setEditing(true)}
               size="icon-xs"
               variant="ghost"

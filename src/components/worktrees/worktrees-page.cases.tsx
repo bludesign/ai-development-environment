@@ -3106,7 +3106,26 @@ export function registerWorktreesPageTests(
         );
       });
 
-      test("edits the base branch with an inline select", async () => {
+      test("searches and updates the base branch from the worktree card", async () => {
+        const fixture = (await request("query Fixture")) as unknown as {
+          worktreeOverview: WorktreeOverview;
+        };
+        const group = fixture.worktreeOverview.agents[0]!.codebases[0]!;
+        const worktree = group.worktrees[0]!;
+        group.codebase.remoteBranches.push("develop", "release/2.0");
+        request.mockImplementation(async (query, variables) => {
+          if (query.includes("mutation UpdateWorktreeBase")) {
+            const baseBranchOverride = variables?.baseBranch as string | null;
+            return {
+              updateWorktreeBaseBranch: {
+                ...worktree,
+                baseBranch: baseBranchOverride ?? group.codebase.defaultBranch,
+                baseBranchOverride,
+              },
+            } as never;
+          }
+          return fixture as never;
+        });
         render(<WorktreesPage />);
         await screen.findByText("feature/AIDE-24");
 
@@ -3114,13 +3133,36 @@ export function registerWorktreesPageTests(
           name: "Edit base branch",
         });
         const baseControl = editBase.parentElement!;
-        expect(baseControl.querySelector('[role="combobox"]')).toBeNull();
+        expect(within(baseControl).queryByRole("combobox")).toBeNull();
         fireEvent.click(editBase);
 
-        expect(
-          baseControl.querySelector('[data-slot="select-trigger"]'),
-        ).toBeTruthy();
-        expect(await screen.findAllByRole("option")).toHaveLength(2);
+        const search = await screen.findByRole("combobox", {
+          name: "Search branches",
+        });
+        expect(document.activeElement).toBe(search);
+        expect(screen.getByRole("option", { name: "develop" })).toBeDefined();
+
+        fireEvent.change(search, { target: { value: "release" } });
+        expect(screen.queryByRole("option", { name: "develop" })).toBeNull();
+        fireEvent.click(screen.getByRole("option", { name: "release/2.0" }));
+
+        expect(request).toHaveBeenCalledWith(
+          expect.stringContaining("mutation UpdateWorktreeBase"),
+          { id: "worktree-1", baseBranch: "release/2.0" },
+        );
+        await within(baseControl).findByText("release/2.0");
+        fireEvent.click(
+          within(baseControl).getByRole("button", { name: "Edit base branch" }),
+        );
+
+        fireEvent.click(
+          await screen.findByRole("option", { name: /Inherit remote default/ }),
+        );
+        expect(request).toHaveBeenCalledWith(
+          expect.stringContaining("mutation UpdateWorktreeBase"),
+          { id: "worktree-1", baseBranch: null },
+        );
+        await within(baseControl).findByText("main");
       });
 
       test("lists commits oldest first on the expanded worktree card", async () => {

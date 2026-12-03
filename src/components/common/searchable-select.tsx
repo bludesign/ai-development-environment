@@ -48,6 +48,7 @@ export function SearchableSelect({
   showSelectedDetails = false,
   allowCustomValue = false,
   clearLabel,
+  defaultOpen = false,
   onOpenChange,
   loading = false,
   header,
@@ -66,6 +67,7 @@ export function SearchableSelect({
   allowCustomValue?: boolean;
   /** When set, shows an option that clears the current non-empty value. */
   clearLabel?: string;
+  defaultOpen?: boolean;
   onOpenChange?: (open: boolean) => void;
   loading?: boolean;
   /** Optional filtering controls above the search field. */
@@ -73,7 +75,7 @@ export function SearchableSelect({
   /** Keeps the current label visible when an independent filter hides its option. */
   selectedOption?: SearchableSelectOption;
 }) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(defaultOpen);
   const [query, setQuery] = useState("");
 
   // Prevent react-remove-scroll (used by Sheet/Dialog overlays) from blocking
@@ -97,15 +99,14 @@ export function SearchableSelect({
         option.label.toLowerCase() === customValue.toLowerCase(),
     );
 
+  function handleOpenChange(nextOpen: boolean) {
+    setOpen(nextOpen);
+    if (!nextOpen) setQuery("");
+    onOpenChange?.(nextOpen);
+  }
+
   return (
-    <Popover
-      onOpenChange={(nextOpen) => {
-        setOpen(nextOpen);
-        onOpenChange?.(nextOpen);
-        if (!nextOpen) setQuery("");
-      }}
-      open={open}
-    >
+    <Popover onOpenChange={handleOpenChange} open={open}>
       <PopoverTrigger asChild>
         <Button
           aria-expanded={open}
@@ -178,8 +179,7 @@ export function SearchableSelect({
                   aria-label={clearLabel}
                   onSelect={() => {
                     onValueChange("");
-                    setQuery("");
-                    setOpen(false);
+                    handleOpenChange(false);
                   }}
                   value="__clear_selection__"
                 >
@@ -191,8 +191,7 @@ export function SearchableSelect({
                   aria-label={customValue}
                   onSelect={() => {
                     onValueChange(customValue);
-                    setQuery("");
-                    setOpen(false);
+                    handleOpenChange(false);
                   }}
                   value={customValue}
                 >
@@ -227,8 +226,7 @@ export function SearchableSelect({
                   ]}
                   onSelect={() => {
                     onValueChange(option.value);
-                    setQuery("");
-                    setOpen(false);
+                    handleOpenChange(false);
                   }}
                   value={option.value}
                   title={[
