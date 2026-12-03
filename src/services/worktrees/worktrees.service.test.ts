@@ -1541,12 +1541,15 @@ describe("WorktreesService", () => {
     );
   });
 
-  test("persists reviewer assignment changes even when the review decision stays required", async () => {
+  test.each([
+    { label: "reviewer assignment", changes: { requestedReviewerCount: 1 } },
+    { label: "request opener", changes: { authorLogin: "another-user" } },
+  ])("persists a changed $label during live refresh", async ({ changes }) => {
     const current = githubPullRequest({
       reviewDecision: "REVIEW_REQUIRED",
       requestedReviewerCount: 0,
     });
-    const updated = { ...current, requestedReviewerCount: 1 };
+    const updated = { ...current, ...changes };
     const updateMany = vi.fn().mockResolvedValue({ count: 1 });
     getPrismaClient.mockResolvedValue({
       worktreePullRequest: { updateMany },
@@ -1579,12 +1582,12 @@ describe("WorktreesService", () => {
       }
     ).synchronizePullRequests([target]);
 
-    expect(target.pullRequest).toMatchObject({ requestedReviewerCount: 1 });
+    expect(target.pullRequest).toMatchObject(changes);
     expect(updateMany).toHaveBeenCalledWith({
-      where: { worktreeId: "worktree-1" },
+      where: { worktreeId: "worktree-1", githubId: "pull-request-1" },
       data: expect.objectContaining({
         reviewDecision: "REVIEW_REQUIRED",
-        requestedReviewerCount: 1,
+        ...changes,
       }),
     });
   });

@@ -3,6 +3,7 @@
 import { useTranslations } from "next-intl";
 
 import { DateTime } from "@/components/common/date-time";
+import { SourceControlRequestBadgeLabel } from "@/components/common/source-control-request-badge-label";
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
 import {
@@ -92,8 +93,13 @@ export function GitLabMergeRequestTable({
                     highlight && worktreeHighlightInsetAccentClasses[highlight],
                   )}
                 >
-                  <Badge asChild variant="outline">
-                    <Link href={href}>!{mr.iid}</Link>
+                  <Badge asChild className="max-w-full" variant="outline">
+                    <Link href={href}>
+                      <SourceControlRequestBadgeLabel
+                        label={`!${mr.iid}`}
+                        otherAuthorUsername={mr.otherAuthorUsername}
+                      />
+                    </Link>
                   </Badge>
                 </TableCell>
                 <TableCell className="min-w-72 whitespace-normal">
@@ -104,8 +110,7 @@ export function GitLabMergeRequestTable({
                     <p className="text-xs text-muted-foreground">
                       {mr.projectPath ??
                         project?.pathWithNamespace ??
-                        mr.projectId}{" "}
-                      · @{mr.author.username}
+                        mr.projectId}
                     </p>
                     <p className="font-mono text-xs break-all text-muted-foreground">
                       {mr.sourceBranch} → {mr.targetBranch}

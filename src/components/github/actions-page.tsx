@@ -93,7 +93,7 @@ import type {
 const ALL_REPOSITORIES = "all";
 const ALL_PIPELINES = "all";
 const RUN_FIELDS =
-  "id workflowId repositoryGithubId codebaseRepositoryId repositoryNameWithOwner repositoryUrl name displayTitle runNumber runAttempt event status url headBranch headSha checkSuiteId canRetry retryUnavailableReason pullRequests { number url } jiraKey worktreeId worktreeHighlightColor startedAt createdAt updatedAt";
+  "id workflowId repositoryGithubId codebaseRepositoryId repositoryNameWithOwner repositoryUrl name displayTitle runNumber runAttempt event status url headBranch headSha checkSuiteId canRetry retryUnavailableReason pullRequests { number url otherAuthorUsername } jiraKey worktreeId worktreeHighlightColor startedAt createdAt updatedAt";
 const REPOSITORY_FIELDS = "id nameWithOwner url";
 const JOB_FIELDS =
   "id name status url canRetry retryUnavailableReason steps { number name status }";

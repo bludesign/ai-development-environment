@@ -103,7 +103,8 @@ const PROJECT =
   "id name pathWithNamespace webUrl defaultBranch visibility enabled webhookId webhookState webhookError webhookConfiguredAt webhookLastReceivedAt";
 const USER = "id username name avatarUrl webUrl";
 const PIPELINE =
-  "id projectId iid ref branch sha source status webUrl mergeRequests { projectId iid title webUrl sourceBranch } worktreeId worktreeHighlightColor startedAt createdAt updatedAt finishedAt duration queuedDuration";
+  "id projectId iid ref branch sha source status webUrl worktreeId worktreeHighlightColor startedAt createdAt updatedAt finishedAt duration queuedDuration";
+const PIPELINE_MERGE_REQUEST = "projectId iid title webUrl sourceBranch";
 const MR = GITLAB_MERGE_REQUEST_FIELDS;
 const DISCUSSION = `id individualNote notes {
   id body author { ${USER} } createdAt updatedAt system resolvable resolved resolvedBy { ${USER} }
@@ -472,7 +473,7 @@ export function GitLabMergeRequestsPage({
       }>(
         `query GitLabMergeRequests($scope: GitLabMergeRequestScope!, $projectId: ID, $projectScope: GitLabProjectScope!, $state: GitLabMergeRequestState!, $page: Int!) {
           gitlabMergeRequests(scope: $scope, projectId: $projectId, projectScope: $projectScope, state: $state, page: $page) {
-            total page perPage nextPage items { ${MR} }
+            total page perPage nextPage items { ${MR} otherAuthorUsername }
           }
         }`,
         {
@@ -732,7 +733,7 @@ export function GitLabMergeRequestDetailPage({
         gitlabMergeRequest: GitLabMergeRequestDetailView;
       }>(
         `query GitLabMergeRequest($projectId: ID!, $iid: Int!) {
-          gitlabMergeRequest(projectId: $projectId, iid: $iid) { ${MR} changesCount commitsCount discussions { ${DISCUSSION} } pipelines { ${PIPELINE} } }
+          gitlabMergeRequest(projectId: $projectId, iid: $iid) { ${MR} changesCount commitsCount discussions { ${DISCUSSION} } pipelines { ${PIPELINE} mergeRequests { ${PIPELINE_MERGE_REQUEST} } } }
         }`,
         { projectId, iid },
         { signal: controller.signal },
@@ -1308,7 +1309,7 @@ export function GitLabPipelinesPage() {
         gitlabAutoRetryRules: GitLabAutoRetryRuleView[];
       }>(
         `query GitLabPipelines($projectId: ID!, $page: Int!, $ref: String, $status: GitLabPipelineStatus, $source: String, $scope: GitLabPipelineScope!) {
-        gitlabPipelines(projectId: $projectId, page: $page, ref: $ref, status: $status, source: $source, scope: $scope) { total totalIsExact page perPage nextPage items { ${PIPELINE} } }
+        gitlabPipelines(projectId: $projectId, page: $page, ref: $ref, status: $status, source: $source, scope: $scope) { total totalIsExact page perPage nextPage items { ${PIPELINE} mergeRequests { ${PIPELINE_MERGE_REQUEST} otherAuthorUsername } } }
         gitlabAutoRetryRules(projectId: $projectId) { id projectId pipelineId enabled maxAttempts attempts lastError lastAttemptAt createdAt updatedAt executions { id pipelineId attempt status lastError createdAt updatedAt } }
       }`,
         {

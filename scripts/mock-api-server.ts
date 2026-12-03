@@ -38,7 +38,7 @@ const PORT = Number(
 
 const OWNER = "acme";
 const REPOS = ["web-app", "ios-app", "api"] as const;
-const VIEWER_LOGIN = "jane-doe";
+const VIEWER_LOGIN = ids.pullRequests.authorLogin;
 
 const now = NOW.getTime();
 const ago = (minutes: number) => new Date(now - minutes * 60_000).toISOString();
@@ -93,6 +93,8 @@ const connection = <T>(nodes: T[]) => ({
 type PullRequestSeed = {
   number: number;
   repository: (typeof REPOS)[number];
+  branch?: string;
+  headSha?: string;
   title: string;
   author: string;
   state: "OPEN" | "MERGED" | "CLOSED";
@@ -114,6 +116,8 @@ const PULL_REQUESTS: PullRequestSeed[] = [
   {
     number: ids.pullRequests.number,
     repository: ids.pullRequests.repository,
+    branch: "feature/quick-search",
+    headSha: ids.pullRequests.headSha,
     title: "Add quick search to the global navigation bar",
     author: VIEWER_LOGIN,
     state: "OPEN",
@@ -164,6 +168,22 @@ const PULL_REQUESTS: PullRequestSeed[] = [
     updatedMinutesAgo: 12,
     createdMinutesAgo: 60 * 35,
     body: "Implements RFC 8628 device authorization. Still a draft: the polling rate limiter needs load testing before review.",
+  },
+  {
+    ...ids.pullRequests.oauthDeviceFlow,
+    author: ids.pullRequests.oauthDeviceFlow.authorLogin,
+    state: "OPEN",
+    isDraft: false,
+    reviewDecision: "APPROVED",
+    rollup: "SUCCESS",
+    labels: ["backend"],
+    additions: 183,
+    deletions: 28,
+    changedFiles: 9,
+    commits: 7,
+    updatedMinutesAgo: 30,
+    createdMinutesAgo: 60 * 48,
+    body: "Implements device authorization and covers the polling and cancellation paths.",
   },
   {
     number: 118,
@@ -445,18 +465,12 @@ const reviewThreadComment = (
   updatedAt: ago(minutesAgo),
 });
 
-const isQuickSearchPullRequest = (seed: PullRequestSeed) =>
-  seed.repository === ids.pullRequests.repository &&
-  seed.number === ids.pullRequests.number;
-
 /**
  * Every review thread carries the pull request it belongs to — the Comments page groups by it,
  * and the detail page reads `headRepository` off it to match the thread to a local worktree.
  */
 const pullRequestBranch = (seed: PullRequestSeed) =>
-  isQuickSearchPullRequest(seed)
-    ? "feature/quick-search"
-    : `feature/pr-${seed.number}`;
+  seed.branch ?? `feature/pr-${seed.number}`;
 
 const threadPullRequest = (seed: PullRequestSeed) => ({
   id: `PR_${seed.repository}_${seed.number}`,
@@ -608,9 +622,8 @@ const pullRequestNode = (seed: PullRequestSeed) => ({
   state: seed.state,
   mergedAt: seed.state === "MERGED" ? ago(seed.updatedMinutesAgo) : null,
   headRefName: pullRequestBranch(seed),
-  headRefOid: isQuickSearchPullRequest(seed)
-    ? ids.pullRequests.headSha
-    : `${seed.number}`.padStart(4, "0").repeat(10).slice(0, 40),
+  headRefOid:
+    seed.headSha ?? `${seed.number}`.padStart(4, "0").repeat(10).slice(0, 40),
   headRepository: { nameWithOwner: `${OWNER}/${seed.repository}` },
   repository: repositoryNode(seed.repository),
   labels: connection(seed.labels.map((name) => ({ name }))),
@@ -630,6 +643,7 @@ const pullRequestNode = (seed: PullRequestSeed) => ({
     reviewThreads(seed).map((thread) => ({ isResolved: thread.isResolved })),
   ),
   author: actor(seed.author),
+  viewerDidAuthor: seed.author === VIEWER_LOGIN,
   assignees: connection([actor(seed.author)]),
   body: seed.body,
   bodyHTML: seed.body
@@ -671,8 +685,31 @@ function pullRequestsForSearch(query: string): PullRequestSeed[] {
 
 function graphqlData(query: string, variables: Record<string, unknown>) {
   const data: Record<string, unknown> = {};
+  const isPullRequestAuthorsQuery =
+    /query GitHubActionsPullRequestAuthors\b/.test(query);
 
-  if (/\bviewer\s*{/.test(query)) data.viewer = { login: VIEWER_LOGIN };
+  if (/\bviewer\s*{/.test(query)) {
+    data.viewer = { ...actor(VIEWER_LOGIN), name: "Jane Doe" };
+  }
+
+  if (isPullRequestAuthorsQuery) {
+    for (const [, index] of query.matchAll(/\brequest(\d+):\s*repository\b/g)) {
+      const seed = PULL_REQUESTS.find(
+        (item) =>
+          variables[`owner${index}`] === OWNER &&
+          variables[`name${index}`] === item.repository &&
+          variables[`number${index}`] === item.number,
+      );
+      data[`request${index}`] = {
+        pullRequest: seed
+          ? {
+              author: actor(seed.author),
+              viewerDidAuthor: seed.author === VIEWER_LOGIN,
+            }
+          : null,
+      };
+    }
+  }
 
   // Batched searches arrive as search0/search1/… aliases; a single search keeps the bare name.
   const searchAliases = [...query.matchAll(/(search\d*)\s*:?\s*search?\s*\(/g)]
@@ -694,7 +731,10 @@ function graphqlData(query: string, variables: Record<string, unknown>) {
   // Every `repository(owner:…)` selection gets the same superset object. Matching on operation
   // name instead would silently return an empty repository for any query not listed, which
   // surfaces as an unrelated "cannot read property of undefined" much further downstream.
-  if (/\brepository\s*\(\s*owner\s*:/.test(query)) {
+  if (
+    !isPullRequestAuthorsQuery &&
+    /\brepository\s*\(\s*owner\s*:/.test(query)
+  ) {
     const name = String(variables.name ?? REPOS[0]);
     const number = Number(variables.number);
     const seed =
@@ -859,6 +899,11 @@ const WORKFLOW_RUNS = REPOS.flatMap((repository, repositoryIndex) =>
     },
   ].map((workflow, index) => {
     const id = Number(`${98765430 + repositoryIndex * 10 + index}`);
+    const requestNumbers = [
+      ids.pullRequests.number,
+      118,
+      ids.pullRequests.oauthDeviceFlow.number,
+    ];
     return {
       id,
       name: workflow.name,
@@ -902,7 +947,15 @@ const WORKFLOW_RUNS = REPOS.flatMap((repository, repositoryIndex) =>
       pull_requests:
         index % 2 === 0
           ? []
-          : [{ number: 42, id: 1, url: "", head: {}, base: {} }],
+          : [
+              {
+                number: requestNumbers[repositoryIndex],
+                id: 1,
+                url: "",
+                head: {},
+                base: {},
+              },
+            ],
       repository: {
         id: 10 + repositoryIndex,
         node_id: repositoryNode(repository).id,

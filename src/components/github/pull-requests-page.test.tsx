@@ -108,6 +108,7 @@ const pullRequest = {
   number: 17,
   title: "APP-42 Add the API",
   url: "https://github.com/acme/widgets/pull/17",
+  otherAuthorUsername: null,
   repositoryGithubId: "repository-1",
   repositoryNameWithOwner: "acme/widgets",
   repositoryUrl: "https://github.com/acme/widgets",
@@ -191,7 +192,14 @@ function configureRequests() {
                 },
               ]
             : variables?.scope === "REVIEW_REQUESTED"
-              ? [{ ...item, id: "review-1", title: "Review this" }]
+              ? [
+                  {
+                    ...item,
+                    id: "review-1",
+                    title: "Review this",
+                    otherAuthorUsername: "mona",
+                  },
+                ]
               : [item],
           truncated: false,
           hasNextPage: !after,
@@ -400,6 +408,9 @@ describe("PullRequestsPage", () => {
     );
     activateTab(screen.getByRole("tab", { name: "Review requests" }));
     await screen.findByText("Review this");
+    expect(
+      screen.getByRole("link", { name: "#17 · @mona" }).getAttribute("href"),
+    ).toBe("/github/pull-requests/acme/widgets/17");
     expect(filter.textContent).toBe("acme/widgets");
     expect(requestMock).toHaveBeenCalledWith(
       expect.stringContaining("query GitHubPullRequests"),

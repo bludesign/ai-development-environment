@@ -27,6 +27,7 @@ export type WorktreeSourceControlRequest = {
   number: number;
   title: string;
   url: string;
+  otherAuthorUsername?: string | null;
   isDraft: boolean;
   headRefName: string;
   headRefOid: string;

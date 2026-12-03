@@ -204,6 +204,7 @@ type RawPullRequest = {
   id: string;
   number: number;
   title: string;
+  author?: { login: string } | null;
   url: string;
   createdAt: string;
   updatedAt: string;
@@ -236,6 +237,7 @@ type RawPullRequest = {
 type RawPullRequestLiveStatus = Pick<
   RawPullRequest,
   | "id"
+  | "author"
   | "state"
   | "mergedAt"
   | "statusCheckRollup"
@@ -528,6 +530,8 @@ const PIPELINE_CONTEXT_FIELDS = `
   }
 `;
 
+const GITHUB_VIEWER_QUERY = `query GitHubViewer { viewer { login name avatarUrl url } }`;
+
 const PULL_REQUEST_BASE_FIELDS = `
     id
     number
@@ -565,6 +569,7 @@ const PULL_REQUEST_BASE_FIELDS = `
 const PULL_REQUEST_FRAGMENT = `
   fragment PullRequestTableFields on PullRequest {
     ${PULL_REQUEST_BASE_FIELDS}
+    author { login }
     reviewThreads(first: 100) {
       nodes { isResolved }
       pageInfo { hasNextPage endCursor }
@@ -575,6 +580,7 @@ const PULL_REQUEST_FRAGMENT = `
 const PULL_REQUEST_LIVE_FRAGMENT = `
   fragment PullRequestLiveFields on PullRequest {
     id
+    author { login }
     updatedAt
     state
     mergedAt
@@ -1366,6 +1372,7 @@ export class GitHubService {
       requestSource: GitHubRequestSource;
       force?: boolean;
       allowStaleOnError?: boolean;
+      allowPartialData?: boolean;
     },
   ): Promise<T> {
     const prepared = prepareGitHubGraphql(query);
@@ -1378,7 +1385,12 @@ export class GitHubService {
       normalizedQuery: prepared.normalizedQuery,
       variables,
       fetcher: () =>
-        this.livePatGraphql<T>(prepared.liveQuery, variables, token),
+        this.livePatGraphql<T>(
+          prepared.liveQuery,
+          variables,
+          token,
+          options.allowPartialData,
+        ),
     };
     if (prepared.kind === "mutation") {
       this.invalidateRestRequests();
@@ -1399,6 +1411,7 @@ export class GitHubService {
     query: string,
     variables: Record<string, unknown>,
     token: string,
+    allowPartialData = false,
   ): Promise<{
     data: T;
     statusCode: number;
@@ -1444,7 +1457,7 @@ export class GitHubService {
     }
 
     const errors = body.errors ?? [];
-    if (!response.ok || errors.length || !body.data) {
+    if (!response.ok || !body.data || (errors.length && !allowPartialData)) {
       const message =
         errors
           .map((error) => error.message)
@@ -2859,7 +2872,7 @@ export class GitHubService {
     requestSource: GitHubRequestSource = "GITHUB_SETTINGS",
   ): Promise<GitHubViewer> {
     const data = await this.request<{ viewer: GitHubViewer }>(
-      `query GitHubViewer { viewer { login name avatarUrl url } }`,
+      GITHUB_VIEWER_QUERY,
       {},
       token,
       {
@@ -2871,15 +2884,33 @@ export class GitHubService {
     return data.viewer;
   }
 
-  async actionCenterIdentity(): Promise<string | null> {
+  async connectedViewerLogin(
+    requestSource: GitHubRequestSource = "GITHUB_SETTINGS",
+  ): Promise<string | null> {
     if (!(await this.getSettings()).tokenConfigured) return null;
-    return (
-      await this.viewer(
-        await this.requireToken(),
-        false,
-        "ACTION_CENTER_REQUESTS",
-      )
-    ).login;
+    return (await this.viewer(await this.requireToken(), false, requestSource))
+      .login;
+  }
+
+  async cachedViewerLogin(): Promise<string | null> {
+    if (
+      !(await this.credentials.isConfigured(
+        CREDENTIALS.githubPersonalAccessToken,
+      ))
+    )
+      return null;
+    const { normalizedQuery } = prepareGitHubGraphql(GITHUB_VIEWER_QUERY);
+    const cached = await this.cache.cachedData<{ viewer: GitHubViewer }>({
+      authentication: "PAT",
+      endpoint: GITHUB_GRAPHQL_URL,
+      normalizedQuery,
+      variables: {},
+    });
+    return cached?.viewer?.login ?? null;
+  }
+
+  async actionCenterIdentity(): Promise<string | null> {
+    return this.connectedViewerLogin("ACTION_CENTER_REQUESTS");
   }
 
   async actionCenterRequestStates(
@@ -3201,6 +3232,70 @@ export class GitHubService {
     );
   }
 
+  private async actionsPullRequestAuthors(
+    requests: { target: ActionsRepositoryTarget; number: number }[],
+    token: string,
+    requestSource: GitHubRequestSource,
+  ): Promise<Map<string, string>> {
+    const unique = [
+      ...new Map(
+        requests.map(({ target, number }) => [
+          `${target.nameWithOwner.toLowerCase()}#${number}`,
+          { target, number },
+        ]),
+      ),
+    ].sort(([left], [right]) => left.localeCompare(right));
+    const authors = new Map<string, string>();
+    for (
+      let offset = 0;
+      offset < unique.length;
+      offset += PULL_REQUEST_PAGE_SIZE
+    ) {
+      const chunk = unique.slice(offset, offset + PULL_REQUEST_PAGE_SIZE);
+      const definitions: string[] = [];
+      const selections: string[] = [];
+      const variables: Record<string, string | number> = {};
+      for (const [index, [, { target, number }]] of chunk.entries()) {
+        definitions.push(
+          `$owner${index}: String!, $name${index}: String!, $number${index}: Int!`,
+        );
+        selections.push(`
+          request${index}: repository(owner: $owner${index}, name: $name${index}) {
+            pullRequest(number: $number${index}) { author { login } viewerDidAuthor }
+          }
+        `);
+        variables[`owner${index}`] = target.owner;
+        variables[`name${index}`] = target.name;
+        variables[`number${index}`] = number;
+      }
+      const data = await this.request<
+        Record<
+          string,
+          {
+            pullRequest: {
+              author: { login: string } | null;
+              viewerDidAuthor: boolean;
+            } | null;
+          } | null
+        >
+      >(
+        `query GitHubActionsPullRequestAuthors(${definitions.join(", ")}) {
+          ${selections.join("\n")}
+        }`,
+        variables,
+        token,
+        { requestSource, allowPartialData: true },
+      ).catch(() => null);
+      for (const [index, [key]] of chunk.entries()) {
+        const request = data?.[`request${index}`]?.pullRequest;
+        const login = request?.author?.login?.trim();
+        if (request?.viewerDidAuthor === false && login)
+          authors.set(key, login);
+      }
+    }
+    return authors;
+  }
+
   async actionsWorkflowRuns(
     codebaseRepositoryId?: string | null,
     first = ACTIONS_PAGE_SIZE,
@@ -3210,6 +3305,7 @@ export class GitHubService {
     requestSource: GitHubRequestSource = "ACTIONS_PAGE",
     latestOnly = false,
     forceRefresh = false,
+    includePullRequestAuthors = false,
   ): Promise<GitHubActionsWorkflowRunPage> {
     if (!Number.isInteger(first) || first < 1 || first > ACTIONS_PAGE_SIZE) {
       throw new Error(
@@ -3475,6 +3571,18 @@ export class GitHubService {
         return request;
       },
     );
+    const authors = includePullRequestAuthors
+      ? await this.actionsPullRequestAuthors(
+          selectedRuns.flatMap(({ target }, index) =>
+            (pullRequestNumbersByRun[index] ?? []).map((number) => ({
+              target,
+              number,
+            })),
+          ),
+          token,
+          requestSource,
+        )
+      : null;
     const items: GitHubActionsWorkflowRunView[] = selectedRuns.map(
       ({ run, target }, index) => {
         const completed = run.status.toLowerCase() === "completed";
@@ -3518,6 +3626,12 @@ export class GitHubService {
           pullRequests: pullRequestNumbers.map((number) => ({
             number,
             url: `${target.url}/pull/${number}`,
+            ...(authors && {
+              otherAuthorUsername:
+                authors.get(
+                  `${target.nameWithOwner.toLowerCase()}#${number}`,
+                ) ?? null,
+            }),
           })),
           jiraKey:
             parseJiraKey(run.display_title, titleRegex) ??
@@ -5025,6 +5139,9 @@ export class GitHubService {
     });
     return {
       id: pullRequest.id,
+      ...(pullRequest.author !== undefined && {
+        authorLogin: pullRequest.author?.login ?? null,
+      }),
       pipelineStatus: canonical.snapshot.pipelineStatus,
       pipelines: canonical.snapshot.pipelines,
       pipelineRevision: canonical.snapshot.revision,

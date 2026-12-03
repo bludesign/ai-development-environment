@@ -377,6 +377,7 @@ export type GitHubActionsRepositoryErrorView = {
 export type GitHubActionsPullRequestView = {
   number: number;
   url: string;
+  otherAuthorUsername?: string | null;
 };
 
 export type GitHubActionsWorkflowRunView = {
@@ -488,6 +489,9 @@ export type GitHubPullRequestView = {
   id: string;
   number: number;
   title: string;
+  authorLogin?: string | null;
+  authorViewerCacheOnly?: boolean;
+  otherAuthorUsername?: string | null;
   url: string;
   repositoryGithubId: string;
   repositoryNameWithOwner: string;
@@ -517,6 +521,7 @@ export type GitHubPullRequestView = {
 export type GitHubPullRequestLiveStatus = Pick<
   GitHubPullRequestView,
   | "id"
+  | "authorLogin"
   | "pipelineStatus"
   | "pipelines"
   | "pipelineRevision"

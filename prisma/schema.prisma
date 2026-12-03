@@ -709,6 +709,7 @@ model WorktreePullRequest {
   githubId                    String
   number                      Int
   title                       String
+  authorLogin                 String?
   url                         String
   repositoryGithubId          String
   repositoryNameWithOwner     String

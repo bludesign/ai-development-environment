@@ -2521,6 +2521,7 @@ export function PullRequestBadges({
             projectId: gitLabMergeRequest.projectId,
             title: gitLabMergeRequest.title,
             webUrl: gitLabMergeRequest.url,
+            otherAuthorUsername: gitLabMergeRequest.otherAuthorUsername,
             state: gitLabMergeRequest.state,
             worktreeId: gitLabMergeRequest.worktreeId,
           }}

@@ -16,6 +16,75 @@ const context = (agentId: string | null): GraphQLContext =>
   ({ agentId, ipAddress: "127.0.0.1" }) as GraphQLContext;
 
 describe("GitLab resolvers", () => {
+  test("shows request openers only for other accounts, sharing the provider identity lookup", async () => {
+    const connectedViewerLogin = vi.fn().mockResolvedValue("my-github");
+    const cachedViewerLogin = vi.fn().mockResolvedValue(null);
+    const getSettings = vi.fn().mockResolvedValue({
+      configured: true,
+      viewer: { id: "1", username: "my-gitlab" },
+    });
+    const resolvers = createGitLabResolvers(
+      { getSettings } as unknown as GitLabService,
+      { connectedViewerLogin, cachedViewerLogin } as unknown as GitHubService,
+    );
+    const operation = context(null);
+    const githubAuthor = resolvers.GitHubPullRequest.otherAuthorUsername;
+    const gitlabAuthor = resolvers.GitLabMergeRequest.otherAuthorUsername;
+    const pipelineAuthor =
+      resolvers.GitLabPipelineMergeRequest.otherAuthorUsername;
+    const otherGitLabAuthor = {
+      author: { id: "2", username: "another-gitlab" },
+    };
+    const ownGitLabAuthor = {
+      author: { id: "1", username: "former-username" },
+    };
+
+    await expect(
+      githubAuthor(
+        { authorLogin: "another-github", authorViewerCacheOnly: true },
+        {},
+        operation,
+      ),
+    ).resolves.toBeNull();
+    expect(cachedViewerLogin).toHaveBeenCalledOnce();
+    expect(connectedViewerLogin).not.toHaveBeenCalled();
+
+    await expect(
+      Promise.all([
+        githubAuthor({ authorLogin: "My-GitHub" }, {}, operation),
+        githubAuthor({ authorLogin: "another-github" }, {}, operation),
+        githubAuthor({ authorLogin: null }, {}, operation),
+        gitlabAuthor(otherGitLabAuthor, {}, operation),
+        gitlabAuthor(ownGitLabAuthor, {}, operation),
+        pipelineAuthor(otherGitLabAuthor, {}, operation),
+        pipelineAuthor({}, {}, operation),
+      ]),
+    ).resolves.toEqual([
+      null,
+      "another-github",
+      null,
+      "another-gitlab",
+      null,
+      "another-gitlab",
+      null,
+    ]);
+    expect(connectedViewerLogin).toHaveBeenCalledOnce();
+    expect(getSettings).toHaveBeenCalledOnce();
+
+    connectedViewerLogin.mockRejectedValueOnce(new Error("GitHub unavailable"));
+    getSettings.mockResolvedValueOnce({
+      configured: false,
+      viewer: { id: "1" },
+    });
+    const nextOperation = context(null);
+    await expect(
+      githubAuthor({ authorLogin: "another-github" }, {}, nextOperation),
+    ).resolves.toBeNull();
+    await expect(
+      gitlabAuthor(otherGitLabAuthor, {}, nextOperation),
+    ).resolves.toBeNull();
+  });
+
   test.each([
     { name: "GitHub only", github: true, gitlab: false },
     { name: "GitLab only", github: false, gitlab: true },

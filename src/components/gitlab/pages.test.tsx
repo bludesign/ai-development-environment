@@ -70,6 +70,7 @@ const mergeRequest = {
   state: "OPENED",
   draft: false,
   webUrl: "https://gitlab.com/acme/widgets/-/merge_requests/17",
+  otherAuthorUsername: null,
   sourceBranch: "feature/api",
   targetBranch: "main",
   sha: "abc123",
@@ -223,6 +224,8 @@ describe("GitLabMergeRequestsPage", () => {
     render(<GitLabMergeRequestsPage />);
 
     expect(await screen.findByText("Add the API")).toBeDefined();
+    expect(screen.getByRole("link", { name: "!17" })).toBeDefined();
+    expect(screen.queryByText(/@octocat/)).toBeNull();
     expect(
       screen.getByRole("tab", { name: "Mine" }).getAttribute("aria-selected"),
     ).toBe("true");
@@ -651,13 +654,17 @@ describe("GitLabMergeRequestsPage", () => {
   });
 
   test("restores a same-route navigation from updated server search parameters", async () => {
-    requestMock.mockImplementation(async (query) => {
+    requestMock.mockImplementation(async (query, variables) => {
       if (query.includes("GitLabPageConfiguration"))
         return configuration as never;
       if (query.includes("query GitLabMergeRequests"))
         return {
           gitlabMergeRequests: {
-            items: [mergeRequest],
+            items: [
+              variables?.scope === "REVIEW_REQUESTED"
+                ? { ...mergeRequest, otherAuthorUsername: "octocat" }
+                : mergeRequest,
+            ],
             total: 1,
             page: 1,
             perPage: 25,
@@ -689,6 +696,11 @@ describe("GitLabMergeRequestsPage", () => {
         .getByRole("tab", { name: "Review requests" })
         .getAttribute("aria-selected"),
     ).toBe("true");
+    expect(
+      (
+        await screen.findByRole("link", { name: "!17 · @octocat" })
+      ).getAttribute("href"),
+    ).toBe("/gitlab/merge-requests/project-1/17");
   });
 
   test("retries a friendly timeout without showing an empty result", async () => {
@@ -736,6 +748,7 @@ describe("GitLabPipelinesPage", () => {
         title: "Improve pipeline retry diagnostics",
         webUrl: "https://gitlab.com/acme/widgets/-/merge_requests/17",
         sourceBranch: "feature/retry-diagnostics",
+        otherAuthorUsername: "tanuki",
       },
     ],
     worktreeId: "worktree-1",
@@ -811,6 +824,9 @@ describe("GitLabPipelinesPage", () => {
     ).toBe("/dashboard/worktrees/worktree-1");
     expect(
       screen.getByText("Improve pipeline retry diagnostics"),
+    ).toBeDefined();
+    expect(
+      screen.getByRole("button", { name: "MR !17 · @tanuki" }),
     ).toBeDefined();
     expect(screen.getByText("Failed").closest("tr")?.className).toContain(
       "violet-500",

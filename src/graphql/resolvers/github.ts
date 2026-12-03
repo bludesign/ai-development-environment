@@ -81,14 +81,18 @@ function selectionIncludesField(
   return false;
 }
 
-function requestsPipelineJobs(info?: GraphQLResolveInfo): boolean {
+function requestsField(fieldName: string, info?: GraphQLResolveInfo): boolean {
   return Boolean(
     info?.fieldNodes.some((fieldNode) =>
       fieldNode.selectionSet
-        ? selectionIncludesField(fieldNode.selectionSet, "jobs", info)
+        ? selectionIncludesField(fieldNode.selectionSet, fieldName, info)
         : false,
     ),
   );
+}
+
+function requestsPipelineJobs(info?: GraphQLResolveInfo): boolean {
+  return requestsField("jobs", info);
 }
 
 export const createGitHubResolvers = (
@@ -257,6 +261,7 @@ export const createGitHubResolvers = (
             after?: string | null;
           },
           context: GraphQLContext,
+          info?: GraphQLResolveInfo,
         ) => {
           requireControlPlane(context);
           return gitHubService.actionsWorkflowRuns(
@@ -268,6 +273,7 @@ export const createGitHubResolvers = (
             source,
             latestOnly ?? false,
             forceRefresh ?? false,
+            requestsField("otherAuthorUsername", info),
           );
         },
         githubActionsWorkflowJobs: (

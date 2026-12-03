@@ -216,6 +216,18 @@ export class GitHubCache {
     return override?.ttlSeconds ?? defaultTtlSeconds;
   }
 
+  async cachedData<T>(input: Parameters<GitHubCache["cacheKey"]>[0]) {
+    const generation = this.cacheGeneration;
+    const prisma = await getPrismaClient();
+    const existing = await prisma.gitHubGraphqlCacheEntry.findUnique({
+      where: { cacheKey: this.cacheKey(input) },
+      select: { responseJson: true },
+    });
+    return existing && generation === this.cacheGeneration
+      ? (parseJson(existing.responseJson) as T)
+      : null;
+  }
+
   async query<T>(input: QueryInput<T>): Promise<CachedResult<T>> {
     const generation = this.cacheGeneration;
     const prisma = await getPrismaClient();

@@ -15,6 +15,8 @@ export type RouteEntry = {
   readyGraphqlOperation?: string;
   /** One of these terminal-state texts must render after the ready operation finishes. */
   readyTexts?: string[];
+  /** Request badge text that must render before capture. */
+  readyRequestBadge?: string;
   /** Accessible name of a control enabled once the page has finished loading. */
   readyEnabledButton?: string;
   /**
@@ -153,6 +155,7 @@ export const routes: RouteEntry[] = [
     name: "app-worktrees",
     path: `/dashboard/apps/${ids.apps.customerPortal}?view=worktrees`,
     readyGraphqlOperation: "WorktreeOverview",
+    readyRequestBadge: `PR #${ids.pullRequests.oauthDeviceFlow.number} · @${ids.pullRequests.oauthDeviceFlow.authorLogin}`,
   },
   {
     name: "app-export",
@@ -298,7 +301,11 @@ export const routes: RouteEntry[] = [
     path: `/dashboard/codebases/repositories/${ids.repositories.web}`,
     clickTab: "Preparations",
   },
-  { name: "worktrees", path: "/dashboard/worktrees" },
+  {
+    name: "worktrees",
+    path: "/dashboard/worktrees",
+    readyRequestBadge: `PR #${ids.pullRequests.oauthDeviceFlow.number} · @${ids.pullRequests.oauthDeviceFlow.authorLogin}`,
+  },
   {
     name: "worktree-failing-pipeline",
     path: "/dashboard/worktrees",
@@ -600,7 +607,11 @@ export const routes: RouteEntry[] = [
     name: "pull-request-detail",
     path: `/github/pull-requests/${ids.pullRequests.owner}/${ids.pullRequests.repository}/${ids.pullRequests.number}`,
   },
-  { name: "actions", path: "/github/actions" },
+  {
+    name: "actions",
+    path: "/github/actions",
+    readyRequestBadge: `#${ids.pullRequests.oauthDeviceFlow.number} · @${ids.pullRequests.oauthDeviceFlow.authorLogin}`,
+  },
   { name: "actions-cache", path: "/github/actions-cache" },
   {
     name: "comments",
@@ -640,6 +651,7 @@ export const routes: RouteEntry[] = [
     path: "/gitlab/pipelines",
     readyGraphqlOperation: "GitLabPipelines",
     readyTexts: ["#118 · feature/retry-diagnostics", "No pipelines"],
+    readyRequestBadge: `MR !${ids.gitlab.mergeRequestIid} · @alex-reviewer`,
   },
   {
     name: "gitlab-comments",
@@ -657,6 +669,7 @@ export const routes: RouteEntry[] = [
     name: "gitlab-worktree-detail",
     path: `/dashboard/worktrees/${ids.worktrees.gitlabRetry}`,
     stubWorktree: true,
+    readyRequestBadge: `MR !${ids.gitlab.mergeRequestIid} · @alex-reviewer`,
   },
   {
     // Settings → Integrations → GitLab, the credential-only card the setup page describes.
