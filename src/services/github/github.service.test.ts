@@ -1929,6 +1929,78 @@ describe("GitHub service", () => {
     ]);
   });
 
+  test("returns Actions runs and completed author batches when a later lookup stalls", async () => {
+    vi.useFakeTimers();
+    const batches = Array.from({ length: 2 }, () => ({
+      started: Promise.withResolvers<void>(),
+      response: Promise.withResolvers<Response>(),
+    }));
+    const fetchAuthors = vi.fn((signal: AbortSignal | null | undefined) => {
+      expect(signal).toBeInstanceOf(AbortSignal);
+      const batch = batches[fetchAuthors.mock.calls.length - 1]!;
+      batch.started.resolve();
+      return batch.response.promise;
+    });
+    const runs = Array.from({ length: 17 }, (_, index) =>
+      rawActionsWorkflowRun(index + 1, "acme/widgets", "2026-07-17T12:00:00Z", {
+        pullRequests: [index * 3 + 1, index * 3 + 2, index * 3 + 3],
+      }),
+    );
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (url.includes("/actions/runs")) {
+          return response({ total_count: runs.length, workflow_runs: runs });
+        }
+        return fetchAuthors(init?.signal);
+      }),
+    );
+    const pending = new GitHubService().actionsWorkflowRuns(
+      null,
+      25,
+      null,
+      null,
+      null,
+      "ACTIONS_PAGE",
+      false,
+      false,
+      true,
+    );
+
+    await batches[0]!.started.promise;
+    await vi.advanceTimersByTimeAsync(2_000);
+    batches[0]!.response.resolve(
+      response({
+        data: {
+          request0: {
+            pullRequest: {
+              author: { login: "another-user" },
+              viewerDidAuthor: false,
+            },
+          },
+        },
+      }),
+    );
+    await batches[1]!.started.promise;
+    await vi.advanceTimersByTimeAsync(1_000);
+    const page = await pending;
+    batches[1]!.response.resolve(response({ data: {} }));
+
+    expect(page.items).toHaveLength(runs.length);
+    expect(fetchAuthors).toHaveBeenCalledTimes(2);
+    expect(
+      page.items
+        .flatMap((run) => run.pullRequests)
+        .filter((pr) => pr.otherAuthorUsername),
+    ).toEqual([
+      {
+        number: 1,
+        url: "https://github.com/acme/widgets/pull/1",
+        otherAuthorUsername: "another-user",
+      },
+    ]);
+  });
+
   test("isolates inaccessible workflow repositories and validates filter cursors", async () => {
     state.codebaseRepositories = [
       ...state.codebaseRepositories,

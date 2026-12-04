@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, test, vi } from "vitest";
+import { PrismaBetterSqlite3 } from "@prisma/adapter-better-sqlite3";
 
 const getPrismaClient = vi.hoisted(() => vi.fn());
 
@@ -12,12 +13,14 @@ vi.mock("@/services/disk-space/executing-work", () => ({
 import type { AgentControlService } from "@/services/agent-control";
 import {
   ANDROID_BUILD_DATA_CAPABILITY,
+  ANDROID_BUILD_DATA_MODULE_PATHS_CAPABILITY,
   GRADLE_CACHE_ONLY_CAPABILITY,
   GRADLE_WORKTREE_CLEANUP_CAPABILITY,
 } from "@ai-development-environment/agent-contract/build-data";
 
 import { BuildDataService } from "./build-data.service";
 import { createBuildDataResolvers } from "@/graphql/resolvers/build-data";
+import { PrismaClient } from "@/generated/prisma/client";
 
 function agent() {
   return {
@@ -390,7 +393,16 @@ describe("BuildDataService", () => {
     capableAgent.capabilitiesJson = JSON.stringify([
       "buildData.scan",
       ANDROID_BUILD_DATA_CAPABILITY,
+      ANDROID_BUILD_DATA_MODULE_PATHS_CAPABILITY,
     ]);
+    const directoriesAgent = {
+      ...agent(),
+      id: "android-directories",
+      capabilitiesJson: JSON.stringify([
+        "buildData.scan",
+        ANDROID_BUILD_DATA_CAPABILITY,
+      ]),
+    };
     const legacyAgent = { ...agent(), id: "legacy" };
     const codebaseFindMany = vi.fn().mockResolvedValue([
       {
@@ -407,8 +419,10 @@ describe("BuildDataService", () => {
           projects: [
             {
               androidConfigurations: [
-                { projectPath: "android" },
-                { projectPath: "android" },
+                { projectPath: "android", module: ":app" },
+                { projectPath: "android", module: ":app" },
+                { projectPath: "android", module: ":wear:app" },
+                { projectPath: "android", module: ":" },
               ],
             },
           ],
@@ -437,6 +451,7 @@ describe("BuildDataService", () => {
       buildDataCollectionAgent: {
         findMany: vi.fn().mockResolvedValue([
           { agentId: capableAgent.id, agent: capableAgent },
+          { agentId: directoriesAgent.id, agent: directoriesAgent },
           { agentId: legacyAgent.id, agent: legacyAgent },
         ]),
       },
@@ -451,30 +466,43 @@ describe("BuildDataService", () => {
     } as unknown as AgentControlService);
 
     await service.refresh(collection.id);
-    expect(codebaseFindMany).toHaveBeenCalledExactlyOnceWith(
+    expect(codebaseFindMany).toHaveBeenCalledTimes(2);
+    expect(codebaseFindMany).toHaveBeenCalledWith(
       expect.objectContaining({ where: { agentId: capableAgent.id } }),
     );
-    expect(createJob).toHaveBeenCalledTimes(2);
-    expect(createJob).toHaveBeenCalledWith(
-      expect.objectContaining({
-        agentId: capableAgent.id,
-        payload: expect.objectContaining({
-          androidCheckouts: [
-            {
-              folder: "/Repos/Android",
-              gitDirectory: "/Repos/Android/.git",
-              projectPaths: ["android"],
-            },
-            {
-              folder: "/Repos/Feature",
-              gitDirectory: "/Repos/Android/.git/worktrees/feature",
-              projectPaths: ["android"],
-            },
-            { folder: "/Repos/Pending", projectPaths: [] },
-          ],
-        }),
-      }),
+    expect(codebaseFindMany).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { agentId: directoriesAgent.id } }),
     );
+    expect(createJob).toHaveBeenCalledTimes(3);
+    for (const [targetAgent, modulePaths] of [
+      [capableAgent, ["android/app", "android/wear/app", "android"]],
+      [directoriesAgent, undefined],
+    ] as const) {
+      const paths = {
+        projectPaths: ["android"],
+        ...(modulePaths ? { modulePaths } : {}),
+      };
+      expect(createJob).toHaveBeenCalledWith(
+        expect.objectContaining({
+          agentId: targetAgent.id,
+          payload: expect.objectContaining({
+            androidCheckouts: [
+              {
+                folder: "/Repos/Android",
+                gitDirectory: "/Repos/Android/.git",
+                ...paths,
+              },
+              {
+                folder: "/Repos/Feature",
+                gitDirectory: "/Repos/Android/.git/worktrees/feature",
+                ...paths,
+              },
+              { folder: "/Repos/Pending", projectPaths: [] },
+            ],
+          }),
+        }),
+      );
+    }
     expect(createJob).toHaveBeenCalledWith(
       expect.objectContaining({
         agentId: legacyAgent.id,
@@ -744,6 +772,67 @@ describe("BuildDataService", () => {
     await expect(
       service.deleteEntries(collection.id, [outputEntry.id], "stale", true),
     ).rejects.toThrow("Read-only");
+  });
+
+  test("loads cleanup locks across a large Android inventory", async () => {
+    const collection = collectionWithOperation();
+    const agentId = collection.agents[0]!.agentId;
+    const workspacePath = "/Repos/Android";
+    const entries = Array.from({ length: 550 }, (_, index) => {
+      const rootPath = `${workspacePath}/module-${index}`;
+      return {
+        path: `${rootPath}/build`,
+        rootPath,
+        workspacePath,
+        name: `module-${index}/build`,
+        kind: "ANDROID_DIRECTORY",
+        androidDirectoryKind: "MODULE_BUILD_OUTPUT",
+      };
+    });
+    collection.jobs[0]!.payloadJson = JSON.stringify({
+      mode: "DEFAULT",
+      path: null,
+      worktrees: [],
+      androidCheckouts: [{ folder: workspacePath, projectPaths: ["."] }],
+    });
+    collection.jobs[0]!.resultJson = JSON.stringify({ entries, warnings: [] });
+
+    const sqlite = new PrismaClient({
+      adapter: new PrismaBetterSqlite3({ url: ":memory:" }),
+    });
+    try {
+      await sqlite.$executeRaw`CREATE TABLE DerivedDataLock (id TEXT PRIMARY KEY, agentId TEXT NOT NULL, path TEXT NOT NULL, createdAt DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP)`;
+      const lockedPaths = [entries[0]!.path, entries[549]!.path];
+      await sqlite.derivedDataLock.createMany({
+        data: lockedPaths.map((path, index) => ({
+          id: `lock-${index}`,
+          agentId,
+          path,
+        })),
+      });
+      getPrismaClient.mockResolvedValue({
+        derivedDataLock: sqlite.derivedDataLock,
+        buildDataDeletionHistory: { deleteMany: vi.fn() },
+        buildDataCollection: {
+          findUnique: vi.fn().mockResolvedValue(collection),
+        },
+        worktree: { findMany: vi.fn().mockResolvedValue([]) },
+      });
+      const service = new BuildDataService({
+        registerCompletionHandler: vi.fn(),
+      } as unknown as AgentControlService);
+
+      const snapshot = await service.getCollection(collection.id);
+
+      expect(snapshot?.entries).toHaveLength(entries.length);
+      expect(
+        snapshot?.entries
+          .filter(({ locked }) => locked)
+          .map(({ path }) => path),
+      ).toEqual(lockedPaths);
+    } finally {
+      await sqlite.$disconnect();
+    }
   });
 
   test.each(["calculateSizes", "deleteEntries"] as const)(

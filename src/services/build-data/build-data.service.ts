@@ -4,6 +4,7 @@ import { OPERATION_RESOURCES_CAPABILITY } from "@ai-development-environment/agen
 
 import {
   ANDROID_BUILD_DATA_CAPABILITY,
+  ANDROID_BUILD_DATA_MODULE_PATHS_CAPABILITY,
   BUILD_DATA_DELETE_JOB_KIND,
   BUILD_DATA_SCAN_JOB_KIND,
   BUILD_DATA_SIZE_JOB_KIND,
@@ -47,6 +48,7 @@ const SCAN_TIMEOUT_SECONDS = 45;
 const OPERATION_TIMEOUT_SECONDS = 7 * 24 * 60 * 60;
 const HISTORY_RETENTION_MS = 90 * 24 * 60 * 60 * 1_000;
 const CLEANUP_LEASE_MS = OPERATION_TIMEOUT_SECONDS * 1_000;
+const LOCK_LOOKUP_BATCH_SIZE = 250;
 const TERMINAL_STATUSES = new Set([
   "SUCCEEDED",
   "FAILED",
@@ -165,9 +167,33 @@ function androidScanCheckouts(payloadJson: string) {
   }
 }
 
+async function buildDataLockKeys(
+  prisma: Awaited<ReturnType<typeof getPrismaClient>>,
+  entries: BuildDataEntryView[],
+): Promise<Set<string>> {
+  const keys = new Set<string>();
+  // Each entry contributes two parameters to SQLite's filter.
+  for (
+    let offset = 0;
+    offset < entries.length;
+    offset += LOCK_LOOKUP_BATCH_SIZE
+  ) {
+    const batch = entries.slice(offset, offset + LOCK_LOOKUP_BATCH_SIZE);
+    const locks = await prisma.derivedDataLock.findMany({
+      where: {
+        OR: batch.map(({ agent, path }) => ({ agentId: agent.id, path })),
+      },
+      select: { agentId: true, path: true },
+    });
+    for (const { agentId, path } of locks) keys.add(`${agentId}\0${path}`);
+  }
+  return keys;
+}
+
 async function registeredAndroidCheckouts(
   prisma: Awaited<ReturnType<typeof getPrismaClient>>,
   agentId: string,
+  includeModulePaths: boolean,
 ): Promise<BuildDataAndroidCheckout[]> {
   const codebases = await prisma.codebase.findMany({
     where: { agentId },
@@ -183,7 +209,9 @@ async function registeredAndroidCheckouts(
           projects: {
             where: { type: "ANDROID_APP" },
             select: {
-              androidConfigurations: { select: { projectPath: true } },
+              androidConfigurations: {
+                select: { projectPath: true, module: true },
+              },
             },
           },
         },
@@ -192,21 +220,33 @@ async function registeredAndroidCheckouts(
   });
   const checkouts = new Map<string, BuildDataAndroidCheckout>();
   for (const codebase of codebases) {
+    const configurations = codebase.repository.projects.flatMap(
+      ({ androidConfigurations }) => androidConfigurations,
+    );
     const projectPaths = [
-      ...new Set(
-        codebase.repository.projects.flatMap(({ androidConfigurations }) =>
-          androidConfigurations.map(({ projectPath }) => projectPath),
-        ),
-      ),
+      ...new Set(configurations.map(({ projectPath }) => projectPath)),
     ];
+    const modulePaths = includeModulePaths
+      ? [
+          ...new Set(
+            configurations.map(({ projectPath, module }) =>
+              posix.join(projectPath, module.slice(1).replaceAll(":", "/")),
+            ),
+          ),
+        ]
+      : [];
+    const paths = {
+      projectPaths,
+      ...(modulePaths.length ? { modulePaths } : {}),
+    };
     if (
       codebase.availability === "AVAILABLE" &&
       !checkouts.has(codebase.folder)
     ) {
-      checkouts.set(codebase.folder, { folder: codebase.folder, projectPaths });
+      checkouts.set(codebase.folder, { folder: codebase.folder, ...paths });
     }
     for (const { folder, gitDirectory } of codebase.worktrees) {
-      checkouts.set(folder, { folder, gitDirectory, projectPaths });
+      checkouts.set(folder, { folder, gitDirectory, ...paths });
     }
   }
   return [...checkouts.values()];
@@ -508,7 +548,11 @@ export class BuildDataService {
         const androidCheckouts = supported.includes(
           ANDROID_BUILD_DATA_CAPABILITY,
         )
-          ? await registeredAndroidCheckouts(prisma, member.agentId)
+          ? await registeredAndroidCheckouts(
+              prisma,
+              member.agentId,
+              supported.includes(ANDROID_BUILD_DATA_MODULE_PATHS_CAPABILITY),
+            )
           : undefined;
         await this.agentControlService.createJob({
           agentId: member.agentId,
@@ -1070,21 +1114,10 @@ export class BuildDataService {
     const worktreeIds = visible
       .map((entry) => entry.worktreeId)
       .filter((id): id is string => Boolean(id));
-    const [locks, activeResources] = await Promise.all([
-      prisma.derivedDataLock.findMany({
-        where: {
-          OR: visible.map((entry) => ({
-            agentId: entry.agent.id,
-            path: entry.path,
-          })),
-        },
-        select: { agentId: true, path: true },
-      }),
+    const [lockedKeys, activeResources] = await Promise.all([
+      buildDataLockKeys(prisma, visible),
       executingResourcesByWorktree(worktreeIds),
     ]);
-    const lockedKeys = new Set(
-      locks.map((lock) => `${lock.agentId}\0${lock.path}`),
-    );
     for (const entry of visible) {
       entry.locked = lockedKeys.has(`${entry.agent.id}\0${entry.path}`);
       entry.activeResources = entry.worktreeId

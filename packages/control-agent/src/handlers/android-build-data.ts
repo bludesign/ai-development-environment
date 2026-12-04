@@ -1,5 +1,6 @@
 import { constants, type Dirent } from "node:fs";
 import { lstat, open, opendir, readdir, realpath } from "node:fs/promises";
+import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import {
   basename,
@@ -46,20 +47,41 @@ type CheckoutDirectory = {
   path: string;
   kind: AndroidBuildDataDirectoryKind;
   hasGradleMarker: boolean;
+  knownModule: boolean;
 };
 
 type GradleProject = {
   android: boolean;
+  hasSettings: boolean;
   directories: CheckoutDirectory[];
 };
+
+// Workspace path, then module path, then the Git identities from its cache records.
+export type RecordedGradleModules = Map<string, Map<string, Set<string>>>;
 
 function isWithin(root: string, path: string): boolean {
   const part = relative(root, path);
   return part !== ".." && !part.startsWith(`..${sep}`) && !isAbsolute(part);
 }
 
+function isCheckoutRelativePath(path: string): boolean {
+  return (
+    !isAbsolute(path) &&
+    (path === "." ||
+      path
+        .split(sep)
+        .every(
+          (part) => part && part !== ".." && part !== "." && part !== ".git",
+        ))
+  );
+}
+
 function containsFile(entries: Dirent[], names: string[]): boolean {
   return entries.some((entry) => entry.isFile() && names.includes(entry.name));
+}
+
+function containsGitMetadata(entries: Dirent[]): boolean {
+  return entries.some((entry) => entry.name.toLowerCase() === ".git");
 }
 
 function hostRoots() {
@@ -89,6 +111,30 @@ async function canonicalDirectory(path: string) {
   const info = await lstat(path);
   if (!info.isDirectory() || (await realpath(path)) !== path) return null;
   return info;
+}
+
+async function hasGradleApkOutput(path: string): Promise<boolean> {
+  return Boolean(
+    await canonicalDirectory(join(path, "outputs", "apk")).catch(() => null),
+  );
+}
+
+async function hasGradleSettingsAncestor(
+  modulePath: string,
+  workspacePath: string,
+  signal: AbortSignal,
+): Promise<boolean> {
+  let parent = dirname(modulePath);
+  for (let depth = 0; depth < maxCheckoutDepth; depth++) {
+    signal.throwIfAborted();
+    if (!isWithin(workspacePath, parent)) return false;
+    const entries = await readdir(parent, { withFileTypes: true });
+    if (parent !== workspacePath && containsGitMetadata(entries)) return false;
+    if (containsFile(entries, projectMarkers)) return true;
+    if (parent === workspacePath) return false;
+    parent = dirname(parent);
+  }
+  return false;
 }
 
 async function hasAndroidEvidence(
@@ -139,6 +185,14 @@ export async function gradleCheckoutIdentity(
 ): Promise<string> {
   const { dev, ino } = await lstat(gitDirectory, { bigint: true });
   return `${dev}:${ino}`;
+}
+
+function gradleModuleOutputIdentity(identity: string, path: string): string {
+  // Carry the scan's exact module output through deletion even if its cache is gone.
+  const digest = createHash("sha256")
+    .update(JSON.stringify([identity, path]))
+    .digest("hex");
+  return `gradle-module-v1:${digest}`;
 }
 
 function git(cwd: string, args: string[], signal: AbortSignal) {
@@ -223,6 +277,7 @@ function overlapsHostRoot(path: string, roots: string[]): boolean {
 
 export async function scanAndroidBuildData(
   checkouts: BuildDataAndroidCheckout[],
+  recordedModules: RecordedGradleModules,
   signal: AbortSignal,
 ): Promise<BuildDataScanResult> {
   const entries = new Map<string, BuildDataScanEntry>();
@@ -307,7 +362,7 @@ export async function scanAndroidBuildData(
       .map(({ folder }) => resolve(folder)),
   );
   const seenCheckouts = new Set<string>();
-  for (const { folder, gitDirectory, projectPaths } of checkouts) {
+  for (const { folder, gitDirectory, projectPaths, modulePaths } of checkouts) {
     signal.throwIfAborted();
     if (!isAbsolute(folder)) continue;
     const workspacePath = resolve(folder);
@@ -325,19 +380,28 @@ export async function scanAndroidBuildData(
     );
     const configuredProjects = new Set(
       projectPaths
-        .filter(
-          (path) =>
-            !isAbsolute(path) &&
-            (path === "." ||
-              path
-                .split(sep)
-                .every(
-                  (part) =>
-                    part && part !== ".." && part !== "." && part !== ".git",
-                )),
-        )
+        .filter(isCheckoutRelativePath)
         .map((path) => join(workspacePath, path)),
     );
+    const configuredModules = new Set(
+      modulePaths
+        ?.filter(isCheckoutRelativePath)
+        .map((path) => join(workspacePath, path)),
+    );
+    const cachedModules = recordedModules.get(workspacePath);
+    let identity: string | undefined;
+    if (cachedModules && gitDirectory) {
+      try {
+        identity = await checkoutIdentity(
+          workspacePath,
+          workspacePath,
+          gitDirectory,
+          signal,
+        );
+      } catch (error) {
+        warn(workspacePath, error);
+      }
+    }
     const projects: GradleProject[] = [];
     const queue: Array<{
       path: string;
@@ -348,7 +412,10 @@ export async function scanAndroidBuildData(
       depth: 0,
     }));
     const queued = new Set(queue.map(({ path }) => path));
-    const deletable: BuildDataScanEntry[] = [];
+    const deletable: Array<{
+      entry: BuildDataScanEntry;
+      knownModule: boolean;
+    }> = [];
     let truncated = false;
     for (
       let index = 0;
@@ -365,11 +432,7 @@ export async function scanAndroidBuildData(
       try {
         if (!(await canonicalDirectory(path))) continue;
         const children = await readdir(path, { withFileTypes: true });
-        if (
-          path !== workspacePath &&
-          children.some((child) => child.name.toLowerCase() === ".git")
-        )
-          continue;
+        if (path !== workspacePath && containsGitMetadata(children)) continue;
         const hasBuildScript = containsFile(children, moduleMarkers);
         const hasSettings = containsFile(children, projectMarkers);
         const isProject =
@@ -377,12 +440,29 @@ export async function scanAndroidBuildData(
           hasSettings ||
           (hasBuildScript && containsFile(children, ["gradlew"]));
         const project: GradleProject | undefined = isProject
-          ? { android: configuredProjects.has(path), directories: [] }
+          ? {
+              android: configuredProjects.has(path),
+              hasSettings,
+              directories: [],
+            }
           : parentProject;
         if (isProject && project) projects.push(project);
-        if (project && (isProject || hasBuildScript)) {
+        // Gradle subprojects can use custom scripts or be configured by the root.
+        const knownModule =
+          !isProject &&
+          !hasBuildScript &&
+          project?.hasSettings === true &&
+          (configuredModules.has(path) ||
+            (identity !== undefined &&
+              cachedModules?.get(path)?.has(identity) === true)) &&
+          children.some(
+            (child) => child.isDirectory() && child.name === "build",
+          ) &&
+          (await hasGradleApkOutput(join(path, "build")));
+        if (project && (isProject || hasBuildScript || knownModule)) {
           if (!project.android)
-            project.android = await hasAndroidEvidence(path, children);
+            project.android =
+              knownModule || (await hasAndroidEvidence(path, children));
           for (const child of children) {
             if (
               !child.isDirectory() ||
@@ -391,6 +471,7 @@ export async function scanAndroidBuildData(
               continue;
             const kind =
               directoryKinds[child.name as keyof typeof directoryKinds];
+            if (knownModule && kind !== "MODULE_BUILD_OUTPUT") continue;
             if (
               !isProject &&
               (kind === "PROJECT_GRADLE_CACHE" ||
@@ -407,6 +488,7 @@ export async function scanAndroidBuildData(
               path: output,
               kind,
               hasGradleMarker: hasBuildScript || hasSettings,
+              knownModule,
             });
           }
         }
@@ -451,7 +533,12 @@ export async function scanAndroidBuildData(
       await addDirectory(idea, ".idea", "PROJECT_IDE_SETTINGS", workspacePath);
     }
     for (const project of androidProjects) {
-      for (const { path, kind, hasGradleMarker } of project.directories) {
+      for (const {
+        path,
+        kind,
+        hasGradleMarker,
+        knownModule,
+      } of project.directories) {
         const entry = await addDirectory(
           path,
           relative(workspacePath, path),
@@ -460,29 +547,37 @@ export async function scanAndroidBuildData(
         );
         if (
           entry &&
-          hasGradleMarker &&
+          (hasGradleMarker || knownModule) &&
           isDeletableAndroidBuildDataDirectoryKind(kind)
         )
-          deletable.push(entry);
+          deletable.push({ entry, knownModule });
       }
     }
     if (!gitDirectory || deletable.length === 0) continue;
     try {
-      const identity = await checkoutIdentity(
-        workspacePath,
-        workspacePath,
-        gitDirectory,
-        signal,
-      );
-      if (!identity) continue;
+      const verifiedIdentity =
+        identity ??
+        (await checkoutIdentity(
+          workspacePath,
+          workspacePath,
+          gitDirectory,
+          signal,
+        ));
+      if (!verifiedIdentity) continue;
       for (let index = 0; index < deletable.length; index += 8) {
         await Promise.all(
-          deletable.slice(index, index + 8).map(async (entry) => {
-            if (!(await ignoredAndUntracked(workspacePath, entry.path, signal)))
-              return;
-            entry.canDelete = true;
-            entry.checkoutIdentity = identity;
-          }),
+          deletable
+            .slice(index, index + 8)
+            .map(async ({ entry, knownModule }) => {
+              if (
+                !(await ignoredAndUntracked(workspacePath, entry.path, signal))
+              )
+                return;
+              entry.canDelete = true;
+              entry.checkoutIdentity = knownModule
+                ? gradleModuleOutputIdentity(verifiedIdentity, entry.path)
+                : verifiedIdentity;
+            }),
         );
       }
     } catch (error) {
@@ -552,11 +647,25 @@ export async function validateAndroidBuildDataDelete(
       "Android Build Data directory no longer matches its worktree",
     );
   const children = await readdir(rootPath, { withFileTypes: true });
+  const hasGradleMarker =
+    containsFile(children, projectMarkers) ||
+    containsFile(children, moduleMarkers);
+  const identity = await checkoutIdentity(
+    rootPath,
+    workspacePath,
+    gitDirectory,
+    signal,
+  );
+  const matchesGradleOutput =
+    identity &&
+    ((hasGradleMarker && identity === expectedIdentity) ||
+      (androidDirectoryKind === "MODULE_BUILD_OUTPUT" &&
+        gradleModuleOutputIdentity(identity, path) === expectedIdentity &&
+        !containsGitMetadata(children) &&
+        (await hasGradleApkOutput(path)) &&
+        (await hasGradleSettingsAncestor(rootPath, workspacePath, signal))));
   if (
-    (!containsFile(children, projectMarkers) &&
-      !containsFile(children, moduleMarkers)) ||
-    (await checkoutIdentity(rootPath, workspacePath, gitDirectory, signal)) !==
-      expectedIdentity ||
+    !matchesGradleOutput ||
     !(await ignoredAndUntracked(workspacePath, path, signal))
   )
     throw new Error(

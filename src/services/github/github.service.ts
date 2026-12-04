@@ -125,6 +125,7 @@ const GITHUB_APP_SETTINGS_ID = "default";
 const SEARCH_RESULT_LIMIT = 1000;
 const ACTIONS_PAGE_SIZE = 25;
 const ACTIONS_UPSTREAM_PAGE_SIZE = 100;
+const ACTIONS_PR_AUTHOR_TIMEOUT_MS = 3_000;
 const REST_DISCOVERY_CACHE_TTL_MS = 5 * 60_000;
 const REST_CACHE_MAX_ENTRIES = 500;
 const PULL_REQUEST_PAGE_SIZE = 25;
@@ -1373,6 +1374,7 @@ export class GitHubService {
       force?: boolean;
       allowStaleOnError?: boolean;
       allowPartialData?: boolean;
+      fetchTimeoutMs?: number;
     },
   ): Promise<T> {
     const prepared = prepareGitHubGraphql(query);
@@ -1390,6 +1392,7 @@ export class GitHubService {
           variables,
           token,
           options.allowPartialData,
+          options.fetchTimeoutMs,
         ),
     };
     if (prepared.kind === "mutation") {
@@ -1412,6 +1415,7 @@ export class GitHubService {
     variables: Record<string, unknown>,
     token: string,
     allowPartialData = false,
+    fetchTimeoutMs?: number,
   ): Promise<{
     data: T;
     statusCode: number;
@@ -1431,6 +1435,10 @@ export class GitHubService {
         },
         body: JSON.stringify({ query, variables }),
         cache: "no-store",
+        signal:
+          fetchTimeoutMs === undefined
+            ? undefined
+            : AbortSignal.timeout(fetchTimeoutMs),
       });
     } catch (error) {
       throw new GitHubRequestError(
@@ -3246,52 +3254,70 @@ export class GitHubService {
       ),
     ].sort(([left], [right]) => left.localeCompare(right));
     const authors = new Map<string, string>();
-    for (
-      let offset = 0;
-      offset < unique.length;
-      offset += PULL_REQUEST_PAGE_SIZE
-    ) {
-      const chunk = unique.slice(offset, offset + PULL_REQUEST_PAGE_SIZE);
-      const definitions: string[] = [];
-      const selections: string[] = [];
-      const variables: Record<string, string | number> = {};
-      for (const [index, [, { target, number }]] of chunk.entries()) {
-        definitions.push(
-          `$owner${index}: String!, $name${index}: String!, $number${index}: Int!`,
-        );
-        selections.push(`
-          request${index}: repository(owner: $owner${index}, name: $name${index}) {
-            pullRequest(number: $number${index}) { author { login } viewerDidAuthor }
-          }
-        `);
-        variables[`owner${index}`] = target.owner;
-        variables[`name${index}`] = target.name;
-        variables[`number${index}`] = number;
-      }
-      const data = await this.request<
-        Record<
-          string,
+    if (!unique.length) return authors;
+    // The page's budget covers every batch, including time spent waiting for
+    // cache I/O or a shared request. Each upstream fetch has its own timeout.
+    const deadline = Promise.withResolvers<"timeout">();
+    const timer = setTimeout(
+      () => deadline.resolve("timeout"),
+      ACTIONS_PR_AUTHOR_TIMEOUT_MS,
+    );
+    try {
+      for (
+        let offset = 0;
+        offset < unique.length;
+        offset += PULL_REQUEST_PAGE_SIZE
+      ) {
+        const chunk = unique.slice(offset, offset + PULL_REQUEST_PAGE_SIZE);
+        const definitions: string[] = [];
+        const selections: string[] = [];
+        const variables: Record<string, string | number> = {};
+        for (const [index, [, { target, number }]] of chunk.entries()) {
+          definitions.push(
+            `$owner${index}: String!, $name${index}: String!, $number${index}: Int!`,
+          );
+          selections.push(`
+            request${index}: repository(owner: $owner${index}, name: $name${index}) {
+              pullRequest(number: $number${index}) { author { login } viewerDidAuthor }
+            }
+          `);
+          variables[`owner${index}`] = target.owner;
+          variables[`name${index}`] = target.name;
+          variables[`number${index}`] = number;
+        }
+        const request = this.request<
+          Record<
+            string,
+            {
+              pullRequest: {
+                author: { login: string } | null;
+                viewerDidAuthor: boolean;
+              } | null;
+            } | null
+          >
+        >(
+          `query GitHubActionsPullRequestAuthors(${definitions.join(", ")}) {
+            ${selections.join("\n")}
+          }`,
+          variables,
+          token,
           {
-            pullRequest: {
-              author: { login: string } | null;
-              viewerDidAuthor: boolean;
-            } | null;
-          } | null
-        >
-      >(
-        `query GitHubActionsPullRequestAuthors(${definitions.join(", ")}) {
-          ${selections.join("\n")}
-        }`,
-        variables,
-        token,
-        { requestSource, allowPartialData: true },
-      ).catch(() => null);
-      for (const [index, [key]] of chunk.entries()) {
-        const request = data?.[`request${index}`]?.pullRequest;
-        const login = request?.author?.login?.trim();
-        if (request?.viewerDidAuthor === false && login)
-          authors.set(key, login);
+            requestSource,
+            allowPartialData: true,
+            fetchTimeoutMs: ACTIONS_PR_AUTHOR_TIMEOUT_MS,
+          },
+        ).catch(() => null);
+        const data = await Promise.race([request, deadline.promise]);
+        if (data === "timeout") break;
+        for (const [index, [key]] of chunk.entries()) {
+          const pullRequest = data?.[`request${index}`]?.pullRequest;
+          const login = pullRequest?.author?.login?.trim();
+          if (pullRequest?.viewerDidAuthor === false && login)
+            authors.set(key, login);
+        }
       }
+    } finally {
+      clearTimeout(timer);
     }
     return authors;
   }

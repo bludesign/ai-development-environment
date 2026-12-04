@@ -5,6 +5,8 @@ export const GRADLE_CACHE_ONLY_CAPABILITY = "buildData.gradle-cache-only.v1";
 export const GRADLE_WORKTREE_CLEANUP_CAPABILITY =
   "buildData.gradle-worktree-cleanup.v1";
 export const ANDROID_BUILD_DATA_CAPABILITY = "buildData.android-directories.v1";
+export const ANDROID_BUILD_DATA_MODULE_PATHS_CAPABILITY =
+  "buildData.android-module-paths.v1";
 
 export const BUILD_DATA_JOB_KINDS = [
   BUILD_DATA_SCAN_JOB_KIND,
@@ -80,6 +82,7 @@ export type BuildDataAndroidCheckout = {
   folder: string;
   gitDirectory?: string;
   projectPaths: string[];
+  modulePaths?: string[];
 };
 
 export type BuildDataTarget = {
@@ -208,9 +211,18 @@ function androidCheckout(
 ): BuildDataAndroidCheckout {
   const label = `build data Android checkouts[${index}]`;
   const checkout = objectValue(value, label);
-  exactKeys(checkout, ["folder", "gitDirectory", "projectPaths"], label);
+  exactKeys(
+    checkout,
+    ["folder", "gitDirectory", "projectPaths", "modulePaths"],
+    label,
+  );
   if (!Array.isArray(checkout.projectPaths))
     throw new Error(`${label}.projectPaths must be an array`);
+  if (
+    checkout.modulePaths !== undefined &&
+    !Array.isArray(checkout.modulePaths)
+  )
+    throw new Error(`${label}.modulePaths must be an array`);
   return {
     folder: stringValue(checkout.folder, `${label}.folder`),
     ...(checkout.gitDirectory === undefined
@@ -224,6 +236,13 @@ function androidCheckout(
     projectPaths: checkout.projectPaths.map((path, pathIndex) =>
       stringValue(path, `${label}.projectPaths[${pathIndex}]`),
     ),
+    ...(checkout.modulePaths === undefined
+      ? {}
+      : {
+          modulePaths: checkout.modulePaths.map((path, pathIndex) =>
+            stringValue(path, `${label}.modulePaths[${pathIndex}]`),
+          ),
+        }),
   };
 }
 

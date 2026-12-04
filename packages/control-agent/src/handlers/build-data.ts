@@ -44,6 +44,7 @@ import {
   scanAndroidBuildData,
   validateAndroidBuildDataDelete,
   verifyGradleDirectoryContents,
+  type RecordedGradleModules,
 } from "./android-build-data.js";
 import type { AgentJobHandler } from "./index.js";
 
@@ -264,19 +265,22 @@ async function scanDeviceSupport(
 async function scanGradleProjects(
   root: string | null | undefined,
   signal: AbortSignal,
+  includeRecordedModules = false,
 ): Promise<{
   rootPath: string | null;
   entries: BuildDataScanEntry[];
   warnings: string[];
+  modules: RecordedGradleModules;
 }> {
   const entries: BuildDataScanEntry[] = [];
   const warnings: string[] = [];
+  const modules: RecordedGradleModules = new Map();
   if (
     !root ||
     !isAbsolute(root) ||
     basename(root) !== MANAGED_GRADLE_CACHE_DIRECTORY
   )
-    return { rootPath: null, entries, warnings };
+    return { rootPath: null, entries, warnings, modules };
   let scannedRoot: string | null = null;
   try {
     const canonicalRoot = await realpath(root);
@@ -315,6 +319,26 @@ async function scanGradleProjects(
               modifiedAt: information.mtime.toISOString(),
               volumeId: String(information.dev),
             });
+            if (
+              includeRecordedModules &&
+              typeof record.checkoutIdentity === "string"
+            ) {
+              const workspaceModules =
+                modules.get(record.worktreePath) ??
+                new Map<string, Set<string>>();
+              for (const modulePath of record.modulePaths) {
+                const moduleDirectory = join(
+                  record.worktreePath,
+                  record.projectPath,
+                  modulePath,
+                );
+                const identities =
+                  workspaceModules.get(moduleDirectory) ?? new Set<string>();
+                identities.add(record.checkoutIdentity);
+                workspaceModules.set(moduleDirectory, identities);
+              }
+              modules.set(record.worktreePath, workspaceModules);
+            }
           } catch (error) {
             if ((error as NodeJS.ErrnoException).code !== "ENOENT")
               warnings.push(`${marker}: ${errorMessage(error)}`);
@@ -331,7 +355,7 @@ async function scanGradleProjects(
     if ((error as NodeJS.ErrnoException).code !== "ENOENT")
       warnings.push(`${root}: ${errorMessage(error)}`);
   }
-  return { rootPath: scannedRoot, entries, warnings };
+  return { rootPath: scannedRoot, entries, warnings, modules };
 }
 
 function gradleRootBesideDerivedData(
@@ -530,12 +554,14 @@ export const scanBuildData: AgentJobHandler = async (
   const gradle = await scanGradleProjects(
     gradleRootBesideDerivedData(payload.managedRoot),
     signal,
+    payload.androidCheckouts !== undefined,
   );
   entries.push(...gradle.entries);
   warnings.push(...gradle.warnings);
   if (payload.androidCheckouts) {
     const android = await scanAndroidBuildData(
       payload.androidCheckouts,
+      gradle.modules,
       signal,
     );
     const byPath = new Map(entries.map((entry) => [entry.path, entry]));

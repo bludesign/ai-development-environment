@@ -51,6 +51,7 @@ describe("agent inventory", () => {
     const capabilities = capabilitiesForPlatform("linux");
     expect(capabilities).not.toContain("buildData.scan");
     expect(capabilities).not.toContain("buildData.android-directories.v1");
+    expect(capabilities).not.toContain("buildData.android-module-paths.v1");
     expect(capabilities).not.toContain("ios.build.run");
     expect(capabilities).not.toContain("ios.signing.assets.scan");
     expect(capabilities).not.toContain("ios.crash.symbolicate");
@@ -60,8 +61,11 @@ describe("agent inventory", () => {
   });
 
   test("advertises Android Build Data inventory on macOS", () => {
-    expect(capabilitiesForPlatform("darwin")).toContain(
-      "buildData.android-directories.v1",
+    expect(capabilitiesForPlatform("darwin")).toEqual(
+      expect.arrayContaining([
+        "buildData.android-directories.v1",
+        "buildData.android-module-paths.v1",
+      ]),
     );
   });
 

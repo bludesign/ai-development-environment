@@ -10,6 +10,7 @@ import {
 } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { createHash } from "node:crypto";
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
@@ -21,7 +22,12 @@ import {
 } from "@ai-development-environment/agent-contract/build-data";
 
 import { captureCommand } from "../capture-command.js";
-import { deleteBuildData, scanBuildData, sizeBuildData } from "./build-data.js";
+import {
+  deleteBuildData,
+  gradleCheckoutIdentity,
+  scanBuildData,
+  sizeBuildData,
+} from "./build-data.js";
 
 vi.mock("node:os", async (importOriginal) => ({
   ...(await importOriginal<typeof import("node:os")>()),
@@ -64,7 +70,10 @@ async function git(cwd: string, ...args: string[]) {
   expect(result.exitCode, result.stderr).toBe(0);
 }
 
-async function scan(androidCheckouts?: BuildDataAndroidCheckout[]) {
+async function scan(
+  androidCheckouts?: BuildDataAndroidCheckout[],
+  managedRoot?: string,
+) {
   return parseBuildDataScanResult(
     await scanBuildData(
       {
@@ -72,6 +81,7 @@ async function scan(androidCheckouts?: BuildDataAndroidCheckout[]) {
         path: null,
         worktrees: [],
         ...(androidCheckouts ? { androidCheckouts } : {}),
+        ...(managedRoot ? { managedRoot } : {}),
       },
       timeoutMs,
       signal(),
@@ -294,6 +304,121 @@ describe("Android Build Data inventory", () => {
     await expect(lstat(eligible)).rejects.toMatchObject({ code: "ENOENT" });
     for (const path of [tracked, unignored, settings, shared])
       expect((await lstat(path)).isDirectory()).toBe(true);
+  });
+
+  test("discovers and rechecks APK output from a custom Gradle build script", async () => {
+    const workspace = join(fixture, "workspace");
+    const app = join(workspace, "app");
+    const output = join(app, "build");
+    const apk = join(output, "outputs", "apk", "debug");
+    const archive = join(workspace, "archive", "build");
+    const gitDirectory = join(workspace, ".git");
+    const settings = join(workspace, "settings.gradle");
+    const builds = join(fixture, "builds");
+    const managedRoot = join(builds, ".worktree-derived-data");
+    const cache = join(
+      builds,
+      ".android-gradle",
+      "checkout",
+      createHash("sha256").update(".").digest("hex").slice(0, 16),
+    );
+    await Promise.all(
+      [apk, join(archive, "outputs", "apk"), cache].map((path) =>
+        mkdir(path, { recursive: true }),
+      ),
+    );
+    await git(workspace, "init", "--quiet", "--template=");
+    await Promise.all([
+      writeFile(
+        join(workspace, ".gitignore"),
+        "/app/build/\n/archive/build/\n",
+      ),
+      writeFile(
+        settings,
+        "include ':app'\nproject(':app').buildFileName = 'app.gradle'\n",
+      ),
+      writeFile(
+        join(app, "app.gradle"),
+        "plugins { id 'com.android.application' }",
+      ),
+      writeFile(join(apk, "app-debug.apk"), "APK fixture"),
+    ]);
+
+    const checkout = { folder: workspace, gitDirectory, projectPaths: ["."] };
+    const writeRecord = (checkoutIdentity: string) =>
+      writeFile(
+        join(cache, ".aide-android-gradle.json"),
+        JSON.stringify({
+          worktreeId: "checkout",
+          worktreePath: workspace,
+          checkoutIdentity,
+          projectPath: ".",
+          module: ":app",
+        }),
+      );
+    await writeRecord("different-checkout");
+    const stale = await scan([checkout], managedRoot);
+    expect(
+      stale.entries.filter(({ kind }) => kind === "ANDROID_DIRECTORY"),
+    ).toEqual([]);
+
+    await writeRecord(await gradleCheckoutIdentity(gitDirectory));
+    const { entries } = await scan([checkout], managedRoot);
+    const entry = entries.find(({ path }) => path === output);
+    expect(entries.some(({ path }) => path === archive)).toBe(false);
+    expect(entry).toMatchObject({
+      androidDirectoryKind: "MODULE_BUILD_OUTPUT",
+      canDelete: true,
+      checkoutIdentity: expect.stringMatching(/^gradle-module-v1:/),
+    });
+    const target = {
+      path: output,
+      rootPath: app,
+      kind: "ANDROID_DIRECTORY",
+      androidDirectoryKind: entry?.androidDirectoryKind,
+      workspacePath: workspace,
+      gitDirectory,
+      checkoutIdentity: entry?.checkoutIdentity,
+      worktreeId: "checkout",
+    };
+    const remove = async (candidate = target) =>
+      parseBuildDataDeleteResult(
+        await deleteBuildData(
+          { targets: [candidate] },
+          timeoutMs,
+          signal(),
+          log,
+        ),
+      );
+
+    await rm(cache, { recursive: true });
+    const registered = await scan(
+      [{ ...checkout, modulePaths: ["app"] }],
+      managedRoot,
+    );
+    expect(registered.entries).toMatchObject([entry]);
+    expect(
+      (await remove({ ...target, path: archive, rootPath: dirname(archive) }))
+        .deleted,
+    ).toMatchObject([{ path: archive, deleted: false }]);
+
+    const movedApks = join(output, "previous-apks");
+    await rename(dirname(apk), movedApks);
+    expect((await remove()).deleted).toMatchObject([
+      { path: output, deleted: false },
+    ]);
+    await rename(movedApks, dirname(apk));
+
+    await rename(settings, `${settings}.bak`);
+    expect((await remove()).deleted).toMatchObject([
+      { path: output, deleted: false },
+    ]);
+    await rename(`${settings}.bak`, settings);
+
+    expect((await remove()).deleted).toEqual([
+      { path: output, deleted: true, error: null },
+    ]);
+    await expect(lstat(output)).rejects.toMatchObject({ code: "ENOENT" });
   });
 
   test("rechecks the Git directory and refuses to follow a replacement symlink after scan", async () => {

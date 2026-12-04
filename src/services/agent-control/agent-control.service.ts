@@ -103,6 +103,7 @@ import {
 } from "@ai-development-environment/agent-contract/builds";
 import {
   ANDROID_BUILD_DATA_CAPABILITY,
+  ANDROID_BUILD_DATA_MODULE_PATHS_CAPABILITY,
   BUILD_DATA_DELETE_JOB_KIND,
   BUILD_DATA_JOB_KINDS,
   BUILD_DATA_SCAN_JOB_KIND,
@@ -1582,19 +1583,24 @@ export class AgentControlService {
         queued.kind === BUILD_DATA_DELETE_JOB_KIND)
     ) {
       const payload: unknown = JSON.parse(queued.payloadJson);
-      const targets =
+      const scan =
         queued.kind === BUILD_DATA_SCAN_JOB_KIND
-          ? []
-          : (queued.kind === BUILD_DATA_DELETE_JOB_KIND
-              ? buildDataDeletePayload(payload)
-              : buildDataTargetsPayload(payload)
-            ).targets;
+          ? buildDataScanPayload(payload)
+          : null;
+      const targets = scan
+        ? []
+        : (queued.kind === BUILD_DATA_DELETE_JOB_KIND
+            ? buildDataDeletePayload(payload)
+            : buildDataTargetsPayload(payload)
+          ).targets;
       const androidDirectories =
-        queued.kind === BUILD_DATA_SCAN_JOB_KIND
-          ? buildDataScanPayload(payload).androidCheckouts !== undefined
-          : targets.some(
-              ({ androidDirectoryKind }) => androidDirectoryKind !== undefined,
-            );
+        scan?.androidCheckouts !== undefined ||
+        targets.some(
+          ({ androidDirectoryKind }) => androidDirectoryKind !== undefined,
+        );
+      const androidModulePaths = scan?.androidCheckouts?.some(
+        ({ modulePaths }) => modulePaths !== undefined,
+      );
       const cacheOnly = targets.some(isCacheOnlyGradleTarget);
       const linkedGradle = targets.some(
         (target) =>
@@ -1616,6 +1622,11 @@ export class AgentControlService {
           !capabilities.includes(ANDROID_BUILD_DATA_CAPABILITY)
         )
           throw new Error("Update the agent to manage Android directories");
+        if (
+          androidModulePaths &&
+          !capabilities.includes(ANDROID_BUILD_DATA_MODULE_PATHS_CAPABILITY)
+        )
+          throw new Error("Update the agent to scan registered Gradle modules");
         if (cacheOnly && !capabilities.includes(GRADLE_CACHE_ONLY_CAPABILITY))
           throw new Error(
             "Update the agent to size or delete unlinked Gradle caches",

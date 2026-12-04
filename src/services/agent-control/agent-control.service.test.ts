@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
+import { ANDROID_BUILD_DATA_CAPABILITY } from "@ai-development-environment/agent-contract/build-data";
 import {
   ANDROID_BUILD_JOB_KIND,
   IOS_ARTIFACT_DOWNLOAD_JOB_KIND,
@@ -871,6 +872,43 @@ describe("Android Build Data claims", () => {
     await expect(
       new AgentControlService().claimJob("agent-1", "android-job"),
     ).rejects.toThrow("Update the agent to manage Android directories");
+  });
+
+  test("blocks older Android agents from claiming scans with registered modules", async () => {
+    const kind = "buildData.scan";
+    getPrismaClient.mockResolvedValue({
+      derivedDataCleanupLease: { deleteMany: vi.fn() },
+      agent: {
+        findUnique: vi.fn().mockResolvedValue({
+          capabilitiesJson: JSON.stringify([
+            kind,
+            ANDROID_BUILD_DATA_CAPABILITY,
+          ]),
+        }),
+      },
+      agentJob: {
+        findUnique: vi.fn().mockResolvedValue({
+          agentId: "agent-1",
+          status: "QUEUED",
+          kind,
+          payloadJson: JSON.stringify({
+            mode: "DEFAULT",
+            path: null,
+            worktrees: [],
+            androidCheckouts: [
+              {
+                folder: "/Repos/Android",
+                projectPaths: ["."],
+                modulePaths: ["app"],
+              },
+            ],
+          }),
+        }),
+      },
+    });
+    await expect(
+      new AgentControlService().claimJob("agent-1", "android-job"),
+    ).rejects.toThrow("Update the agent to scan registered Gradle modules");
   });
 });
 
