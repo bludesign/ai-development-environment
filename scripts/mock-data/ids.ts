@@ -142,6 +142,15 @@ export const ids = {
     number: 42,
     repositoryGithubId: "R_kgACMEweb",
     headSha: "5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f7081",
+    authorLogin: "jane-doe",
+    oauthDeviceFlow: {
+      number: 58,
+      repository: "api",
+      branch: "feature/oauth-device-flow",
+      headSha: "708192a3b4c5d6e7f8091a2b3c4d5e6f70819293",
+      authorLogin: "dana-alvarez",
+      title: "Implement OAuth 2.0 device authorization flow",
+    },
   },
   gitlab: {
     projectId: "1001",

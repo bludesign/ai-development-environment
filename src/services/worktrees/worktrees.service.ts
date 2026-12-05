@@ -525,6 +525,7 @@ function storedPullRequestView(
     id: value.githubId,
     number: value.number,
     title: value.title,
+    authorLogin: value.authorLogin,
     url: value.url,
     repositoryGithubId: value.repositoryGithubId,
     repositoryNameWithOwner: value.repositoryNameWithOwner,
@@ -558,6 +559,7 @@ function pullRequestData(value: GitHubPullRequestView) {
     githubId: value.id,
     number: value.number,
     title: value.title,
+    authorLogin: value.authorLogin ?? null,
     url: value.url,
     repositoryGithubId: value.repositoryGithubId,
     repositoryNameWithOwner: value.repositoryNameWithOwner,
@@ -582,6 +584,7 @@ function pullRequestData(value: GitHubPullRequestView) {
 
 function pullRequestLiveData(value: GitHubPullRequestLiveStatus) {
   return {
+    authorLogin: value.authorLogin,
     reviewDecision: value.reviewDecision,
     requestedReviewerCount: value.requestedReviewerCount ?? 0,
     unresolvedReviewThreadCount: value.unresolvedReviewThreadCount,
@@ -1307,14 +1310,15 @@ export class WorktreesService {
             forceDiscovery.add(worktree.id);
             continue;
           }
-          const data = pullRequestLiveData(status);
+          const next = { ...current, ...status };
+          const data = pullRequestLiveData(next);
           const currentData = pullRequestLiveData(current);
           if (JSON.stringify(data) !== JSON.stringify(currentData)) {
             await prisma.worktreePullRequest.updateMany({
-              where: { worktreeId: worktree.id },
+              where: { worktreeId: worktree.id, githubId: current.id },
               data,
             });
-            worktree.pullRequest = { ...current, ...status };
+            worktree.pullRequest = next;
           }
         }
       } catch {
@@ -2063,6 +2067,10 @@ export class WorktreesService {
 
     if (savedOnly) {
       await this.hydrateStoredMetadata(views);
+      // Keep the first worktree response independent of provider requests.
+      for (const view of views) {
+        if (view.pullRequest) view.pullRequest.authorViewerCacheOnly = true;
+      }
     } else {
       await this.synchronizePullRequests(views);
       await this.synchronizeGitLabMergeRequests(views);

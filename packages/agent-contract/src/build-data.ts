@@ -4,6 +4,9 @@ export const BUILD_DATA_DELETE_JOB_KIND = "buildData.delete";
 export const GRADLE_CACHE_ONLY_CAPABILITY = "buildData.gradle-cache-only.v1";
 export const GRADLE_WORKTREE_CLEANUP_CAPABILITY =
   "buildData.gradle-worktree-cleanup.v1";
+export const ANDROID_BUILD_DATA_CAPABILITY = "buildData.android-directories.v1";
+export const ANDROID_BUILD_DATA_MODULE_PATHS_CAPABILITY =
+  "buildData.android-module-paths.v1";
 
 export const BUILD_DATA_JOB_KINDS = [
   BUILD_DATA_SCAN_JOB_KIND,
@@ -26,9 +29,41 @@ export const BUILD_DATA_ENTRY_KINDS = [
   "SHARED_CACHE",
   "DEVICE_SUPPORT",
   "GRADLE_PROJECT",
+  "ANDROID_DIRECTORY",
 ] as const;
 
 export type BuildDataScanEntryKind = (typeof BUILD_DATA_ENTRY_KINDS)[number];
+
+export const ANDROID_BUILD_DATA_DIRECTORY_KINDS = [
+  "MODULE_BUILD_OUTPUT",
+  "PROJECT_GRADLE_CACHE",
+  "NATIVE_BUILD_OUTPUT",
+  "PROJECT_IDE_SETTINGS",
+  "GRADLE_USER_CACHE",
+  "GRADLE_WRAPPER_DISTRIBUTIONS",
+  "ANDROID_BUILD_CACHE",
+  "ANDROID_AVD_DATA",
+  "ANDROID_STUDIO_CACHE",
+] as const;
+
+export type AndroidBuildDataDirectoryKind =
+  (typeof ANDROID_BUILD_DATA_DIRECTORY_KINDS)[number];
+
+export function isAndroidBuildDataDirectoryKind(
+  value: unknown,
+): value is AndroidBuildDataDirectoryKind {
+  return ANDROID_BUILD_DATA_DIRECTORY_KINDS.some((kind) => kind === value);
+}
+
+export function isDeletableAndroidBuildDataDirectoryKind(
+  kind: AndroidBuildDataDirectoryKind | null | undefined,
+): boolean {
+  return (
+    kind === "MODULE_BUILD_OUTPUT" ||
+    kind === "PROJECT_GRADLE_CACHE" ||
+    kind === "NATIVE_BUILD_OUTPUT"
+  );
+}
 
 export const MANAGED_GRADLE_CACHE_DIRECTORY = ".android-gradle";
 
@@ -43,6 +78,13 @@ export type BuildDataWorktreeRoot = {
   folder: string;
 };
 
+export type BuildDataAndroidCheckout = {
+  folder: string;
+  gitDirectory?: string;
+  projectPaths: string[];
+  modulePaths?: string[];
+};
+
 export type BuildDataTarget = {
   path: string;
   rootPath: string;
@@ -55,6 +97,9 @@ export type BuildDataScanEntry = BuildDataTarget & {
   workspacePath: string | null;
   modifiedAt: string | null;
   volumeId: string | null;
+  androidDirectoryKind?: AndroidBuildDataDirectoryKind;
+  canDelete?: boolean;
+  checkoutIdentity?: string;
 };
 
 export type BuildDataDeleteSource = "USER" | "AUTOMATIC";
@@ -62,6 +107,9 @@ export type BuildDataDeleteSource = "USER" | "AUTOMATIC";
 export type BuildDataSizeTarget = BuildDataTarget & {
   cacheOnly?: true;
   gitDirectory?: string;
+  androidDirectoryKind?: AndroidBuildDataDirectoryKind;
+  workspacePath?: string;
+  checkoutIdentity?: string;
 };
 
 export type BuildDataDeleteTarget = BuildDataSizeTarget & {
@@ -157,11 +205,65 @@ function worktreeRoot(value: unknown, index: number): BuildDataWorktreeRoot {
   };
 }
 
-function gradleScope(
+function androidCheckout(
+  value: unknown,
+  index: number,
+): BuildDataAndroidCheckout {
+  const label = `build data Android checkouts[${index}]`;
+  const checkout = objectValue(value, label);
+  exactKeys(
+    checkout,
+    ["folder", "gitDirectory", "projectPaths", "modulePaths"],
+    label,
+  );
+  if (!Array.isArray(checkout.projectPaths))
+    throw new Error(`${label}.projectPaths must be an array`);
+  if (
+    checkout.modulePaths !== undefined &&
+    !Array.isArray(checkout.modulePaths)
+  )
+    throw new Error(`${label}.modulePaths must be an array`);
+  return {
+    folder: stringValue(checkout.folder, `${label}.folder`),
+    ...(checkout.gitDirectory === undefined
+      ? {}
+      : {
+          gitDirectory: stringValue(
+            checkout.gitDirectory,
+            `${label}.gitDirectory`,
+          ),
+        }),
+    projectPaths: checkout.projectPaths.map((path, pathIndex) =>
+      stringValue(path, `${label}.projectPaths[${pathIndex}]`),
+    ),
+    ...(checkout.modulePaths === undefined
+      ? {}
+      : {
+          modulePaths: checkout.modulePaths.map((path, pathIndex) =>
+            stringValue(path, `${label}.modulePaths[${pathIndex}]`),
+          ),
+        }),
+  };
+}
+
+function androidDirectoryKind(value: unknown): AndroidBuildDataDirectoryKind {
+  if (!isAndroidBuildDataDirectoryKind(value))
+    throw new Error("Build Data Android directory kind is invalid");
+  return value;
+}
+
+function targetScope(
   item: JsonObject,
-): Pick<BuildDataSizeTarget, "cacheOnly" | "gitDirectory"> {
+): Omit<BuildDataSizeTarget, keyof BuildDataTarget> {
   if (item.cacheOnly !== undefined && item.cacheOnly !== true)
     throw new Error("build data target.cacheOnly must be true");
+  if (
+    item.androidDirectoryKind === undefined &&
+    (item.workspacePath !== undefined || item.checkoutIdentity !== undefined)
+  )
+    throw new Error(
+      "Build Data checkout metadata requires an Android directory kind",
+    );
   return {
     ...(item.cacheOnly === true ? { cacheOnly: true } : {}),
     ...(item.gitDirectory === undefined
@@ -172,18 +274,45 @@ function gradleScope(
             "build data target.gitDirectory",
           ),
         }),
+    ...(item.androidDirectoryKind === undefined
+      ? {}
+      : {
+          androidDirectoryKind: androidDirectoryKind(item.androidDirectoryKind),
+        }),
+    ...(item.workspacePath === undefined
+      ? {}
+      : {
+          workspacePath: stringValue(
+            item.workspacePath,
+            "build data target.workspacePath",
+          ),
+        }),
+    ...(item.checkoutIdentity === undefined
+      ? {}
+      : {
+          checkoutIdentity: stringValue(
+            item.checkoutIdentity,
+            "build data target.checkoutIdentity",
+          ),
+        }),
   };
 }
 
+const targetKeys = [
+  "path",
+  "rootPath",
+  "cacheOnly",
+  "gitDirectory",
+  "androidDirectoryKind",
+  "workspacePath",
+  "checkoutIdentity",
+];
+
 function target(value: unknown, index: number): BuildDataSizeTarget {
   const item = objectValue(value, `build data targets[${index}]`);
-  exactKeys(
-    item,
-    ["path", "rootPath", "cacheOnly", "gitDirectory"],
-    "build data target",
-  );
+  exactKeys(item, targetKeys, "build data target");
   return {
-    ...gradleScope(item),
+    ...targetScope(item),
     path: stringValue(item.path, `build data targets[${index}].path`),
     rootPath: stringValue(
       item.rootPath,
@@ -196,24 +325,17 @@ function deleteTarget(value: unknown, index: number): BuildDataDeleteTarget {
   const item = objectValue(value, `build data delete targets[${index}]`);
   exactKeys(
     item,
-    [
-      "path",
-      "rootPath",
-      "name",
-      "kind",
-      "worktreeId",
-      "worktreePath",
-      "cacheOnly",
-      "gitDirectory",
-    ],
+    [...targetKeys, "name", "kind", "worktreeId", "worktreePath"],
     "build data delete target",
   );
   const kind = item.kind;
   if (kind !== undefined && !isBuildDataEntryKind(kind)) {
     throw new Error(`build data delete targets[${index}].kind is invalid`);
   }
+  if (kind === "ANDROID_DIRECTORY" && item.androidDirectoryKind === undefined)
+    throw new Error("Deleting Android Build Data requires a directory kind");
   return {
-    ...gradleScope(item),
+    ...targetScope(item),
     path: stringValue(item.path, `build data delete targets[${index}].path`),
     rootPath: stringValue(
       item.rootPath,
@@ -252,16 +374,24 @@ export function buildDataScanPayload(value: unknown): {
   path: string | null;
   managedRoot?: string | null;
   worktrees: BuildDataWorktreeRoot[];
+  androidCheckouts?: BuildDataAndroidCheckout[];
 } {
   const payload = objectValue(value, "build data scan payload");
   exactKeys(
     payload,
-    ["mode", "path", "managedRoot", "worktrees"],
+    ["mode", "path", "managedRoot", "worktrees", "androidCheckouts"],
     "build data scan payload",
   );
   if (!Array.isArray(payload.worktrees)) {
     throw new Error("build data scan payload.worktrees must be an array");
   }
+  if (
+    payload.androidCheckouts !== undefined &&
+    !Array.isArray(payload.androidCheckouts)
+  )
+    throw new Error(
+      "build data scan payload.androidCheckouts must be an array",
+    );
   const mode = parseDerivedDataLocationMode(payload.mode);
   const path = nullableString(payload.path, "build data scan payload.path");
   if (mode !== "DEFAULT" && !path) {
@@ -282,6 +412,9 @@ export function buildDataScanPayload(value: unknown): {
           ),
         }),
     worktrees: payload.worktrees.map(worktreeRoot),
+    ...(payload.androidCheckouts === undefined
+      ? {}
+      : { androidCheckouts: payload.androidCheckouts.map(androidCheckout) }),
   };
 }
 
@@ -331,6 +464,11 @@ export function parseBuildDataScanResult(value: unknown): BuildDataScanResult {
       if (!isBuildDataEntryKind(kind)) {
         throw new Error(`build data entries[${index}].kind is invalid`);
       }
+      const canDelete = entry.canDelete;
+      if (canDelete !== undefined && typeof canDelete !== "boolean")
+        throw new Error(
+          `build data entries[${index}].canDelete must be a boolean`,
+        );
       return {
         path: stringValue(entry.path, `build data entries[${index}].path`),
         rootPath: stringValue(
@@ -355,6 +493,22 @@ export function parseBuildDataScanResult(value: unknown): BuildDataScanResult {
           entry.volumeId,
           `build data entries[${index}].volumeId`,
         ),
+        ...(kind === "ANDROID_DIRECTORY"
+          ? {
+              androidDirectoryKind: androidDirectoryKind(
+                entry.androidDirectoryKind,
+              ),
+            }
+          : {}),
+        ...(canDelete === undefined ? {} : { canDelete }),
+        ...(entry.checkoutIdentity === undefined
+          ? {}
+          : {
+              checkoutIdentity: stringValue(
+                entry.checkoutIdentity,
+                `build data entries[${index}].checkoutIdentity`,
+              ),
+            }),
       };
     }),
     warnings: result.warnings.map((warning, index) =>

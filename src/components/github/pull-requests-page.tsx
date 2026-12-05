@@ -35,6 +35,7 @@ import {
 } from "react";
 
 import { ConfirmationDialog } from "@/components/confirmation-dialog";
+import { SourceControlRequestBadgeLabel } from "@/components/common/source-control-request-badge-label";
 import { MergeOperationLabel } from "@/components/github/post-merge-switch-client";
 import { MergePullRequestButton } from "@/components/github/merge-pull-request-button";
 import {
@@ -124,7 +125,7 @@ import type {
 const REPOSITORY_FIELDS =
   "id githubId owner name nameWithOwner url jiraKeyRegex";
 const PULL_REQUEST_FIELDS =
-  "id number title url repositoryGithubId repositoryNameWithOwner repositoryUrl labels jiraKey pipelineStatus pipelineRevision pipelines { id name status url checkSuiteId canRetry retryUnavailableReason } reviewDecision unresolvedReviewThreadCount state headRefOid headRefName worktreeId worktreeHighlightColor createdAt";
+  "id number title url otherAuthorUsername repositoryGithubId repositoryNameWithOwner repositoryUrl labels jiraKey pipelineStatus pipelineRevision pipelines { id name status url checkSuiteId canRetry retryUnavailableReason } reviewDecision unresolvedReviewThreadCount state headRefOid headRefName worktreeId worktreeHighlightColor createdAt";
 
 type TabKey = "mine" | "review" | "repositories";
 
@@ -807,14 +808,19 @@ function PullRequestTable({
                     >
                       <Badge
                         asChild
-                        className="cursor-pointer hover:bg-muted/80"
+                        className="max-w-full cursor-pointer hover:bg-muted/80"
                         variant="outline"
                       >
                         <Link
                           href={pullRequestDetailHref(pullRequest)}
                           onClick={stopRowClick}
                         >
-                          #{pullRequest.number}
+                          <SourceControlRequestBadgeLabel
+                            label={`#${pullRequest.number}`}
+                            otherAuthorUsername={
+                              pullRequest.otherAuthorUsername
+                            }
+                          />
                         </Link>
                       </Badge>
                     </TableCell>

@@ -2691,6 +2691,7 @@ export class GitLabService {
         title: enrichedMr.title,
         webUrl: enrichedMr.webUrl,
         sourceBranch: enrichedMr.sourceBranch,
+        author: enrichedMr.author,
       },
     ];
     const withRequestContext = (
@@ -3177,6 +3178,12 @@ export class GitLabService {
         title: mergeRequest.title,
         webUrl: mergeRequest.web_url,
         sourceBranch: mergeRequest.source_branch,
+        author: mergeRequest.author
+          ? {
+              id: String(mergeRequest.author.id),
+              username: mergeRequest.author.username,
+            }
+          : null,
         targetBranch: mergeRequest.target_branch,
         sourceProjectId:
           mergeRequest.source_project_id == null

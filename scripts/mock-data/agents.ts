@@ -1,4 +1,5 @@
 import type { PrismaClient } from "../../src/generated/prisma/client";
+import { ANDROID_BUILD_DATA_CAPABILITY } from "@ai-development-environment/agent-contract/build-data";
 import { SIMULATOR_JOB_KINDS } from "@ai-development-environment/agent-contract/simulators";
 import {
   ANDROID_BUILD_JOB_KINDS,
@@ -217,6 +218,7 @@ export async function seedAgents(prisma: PrismaClient): Promise<void> {
       capabilitiesJson: JSON.stringify([
         ...AGENT_CAPABILITIES,
         ...ANDROID_BUILD_JOB_KINDS,
+        ANDROID_BUILD_DATA_CAPABILITY,
         AUTO_BUILD_READINESS_CAPABILITY,
         CLEAN_WORKTREE_BUILD_CAPABILITY,
         "android.simulators",

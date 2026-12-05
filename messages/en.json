@@ -1780,7 +1780,7 @@
   },
   "buildData": {
     "title": "Build Data",
-    "description": "Inspect and clean up Xcode Derived Data and managed Gradle caches across enrolled agents.",
+    "description": "Inspect and clean up Xcode and Android build data across enrolled agents.",
     "derivedDataTitle": "Derived Data",
     "derivedDataDescription": "Per-project build products, indexes, logs, and shared Xcode caches.",
     "deviceSupportTitle": "Device Support",
@@ -1852,10 +1852,28 @@
       "INVALID": "invalid response"
     },
     "gradleTitle": "Gradle Build Data",
-    "gradleDescription": "Gradle project caches created by Android builds.",
-    "gradleEmptyTitle": "No Gradle Build Data found",
-    "gradleEmptyDescription": "Run an Android build to create a managed project cache.",
-    "selectAllGradle": "Select all Gradle Build Data entries"
+    "androidTitle": "Android Build Data",
+    "androidDescription": "Inspect Gradle caches, checkout folders, and shared Android directories.",
+    "androidProjectsTitle": "Project directories and managed caches",
+    "androidProjectsEmpty": "No Android checkout directories or managed Gradle caches were found.",
+    "androidSharedTitle": "Shared directories",
+    "androidSharedEmpty": "No shared Android directories were found.",
+    "selectAllAndroid": "Select all eligible Android entries",
+    "checkout": "Checkout",
+    "inventoryOnly": "Read-only",
+    "managedGradleCache": "Managed Gradle cache",
+    "unlockAndroidDirectory": "Remove cleanup lock",
+    "androidDirectoryKind": {
+      "MODULE_BUILD_OUTPUT": "Module build output",
+      "PROJECT_GRADLE_CACHE": "Project Gradle cache",
+      "NATIVE_BUILD_OUTPUT": "Native build output",
+      "PROJECT_IDE_SETTINGS": "Project IDE settings",
+      "GRADLE_USER_CACHE": "Gradle user cache",
+      "GRADLE_WRAPPER_DISTRIBUTIONS": "Gradle wrapper distributions",
+      "ANDROID_BUILD_CACHE": "Android build cache",
+      "ANDROID_AVD_DATA": "Android virtual devices",
+      "ANDROID_STUDIO_CACHE": "Android Studio cache"
+    }
   },
   "cacheServerSettings": {
     "title": "Actions Cache Server",

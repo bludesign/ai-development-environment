@@ -230,6 +230,11 @@ describe("SidebarStatusFooter", () => {
     const pressureMode = await screen.findByRole("button", {
       name: "Pressure mode",
     });
+    expect(
+      request.mock.calls.find(([query]) =>
+        query.includes("query SidebarDiskDetails"),
+      )?.[0],
+    ).toContain("includeAndroidDirectories: true");
     expect(pressureMode.getAttribute("aria-pressed")).toBe("true");
     expect(pressureMode.className).toContain("bg-amber-500/10");
     expect(pressureMode.nextElementSibling?.textContent).toBe("Pressure");

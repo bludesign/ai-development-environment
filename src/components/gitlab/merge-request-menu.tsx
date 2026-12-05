@@ -4,6 +4,7 @@ import { ExternalLink, GitMerge, MoreHorizontal } from "lucide-react";
 import { useTranslations } from "next-intl";
 import { useState } from "react";
 
+import { SourceControlRequestBadgeLabel } from "@/components/common/source-control-request-badge-label";
 import { MergeOperationError } from "@/components/github/merge-operation-error";
 import {
   MergeOperationLabel,
@@ -31,6 +32,7 @@ type MergeRequestMenuTarget = {
   projectId?: string | null;
   title: string;
   webUrl: string;
+  otherAuthorUsername?: string | null;
   state?: string;
   worktreeId?: string | null;
   mergeOperation?: { postMergeSwitch?: unknown } | null;
@@ -85,12 +87,18 @@ export function MergeRequestMenu({
               </MergeOperationIcon>
             </Button>
           ) : (
-            <Badge asChild className="cursor-pointer hover:bg-primary/80">
+            <Badge
+              asChild
+              className="max-w-full cursor-pointer hover:bg-primary/80"
+            >
               <button aria-busy={pending} type="button">
                 <MergeOperationIcon operationKey={operationKey}>
                   {null}
                 </MergeOperationIcon>
-                {label}
+                <SourceControlRequestBadgeLabel
+                  label={label}
+                  otherAuthorUsername={mergeRequest.otherAuthorUsername}
+                />
               </button>
             </Badge>
           )}

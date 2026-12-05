@@ -89,6 +89,14 @@ const detail = {
         additions: 10,
         deletions: 2,
       },
+      {
+        sha: "bbbbbbb2222",
+        subject: "Add search index",
+        authorName: "Dana",
+        authoredAt: "2026-07-20T09:00:00.000Z",
+        additions: 12,
+        deletions: 0,
+      },
     ],
     changes: [
       {
@@ -383,10 +391,13 @@ export function registerDiffsPageTests(section: DiffsPageTestSection): void {
         expect(list.queryByText("app.ts")).toBeNull();
       });
 
-      test("offers a commit picker in the commit scope", async () => {
+      test("lists commits oldest first in the commit picker", async () => {
         render(<DiffsPage initial={{ scope: "COMMIT" }} />);
-        expect(await screen.findByText("Add search")).toBeTruthy();
-        expect(screen.getByText("aaaaaaa")).toBeTruthy();
+        const newest = await screen.findByText("Add search");
+        const oldest = screen.getByText("Add search index");
+        expect(oldest.compareDocumentPosition(newest)).toBe(
+          Node.DOCUMENT_POSITION_FOLLOWING,
+        );
       });
     }
 

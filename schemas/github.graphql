@@ -556,6 +556,8 @@ type GitHubPullRequest implements SourceControlRequest {
   number: Int!
   "Human-readable title for this GitHub pull request."
   title: String!
+  "Login of the request opener if they differ from the connected GitHub account."
+  otherAuthorUsername: String
   "URL for this GitHub pull request."
   url: String!
   "Identifier of the related repository GitHub."
@@ -770,6 +772,8 @@ type GitHubActionsPullRequest {
   number: Int!
   "URL for this GitHub actions pull request."
   url: String!
+  "Login of the request opener if they differ from the connected GitHub account."
+  otherAuthorUsername: String
 }
 
 "Represents a GitHub actions workflow run in the GraphQL API."

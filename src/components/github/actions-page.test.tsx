@@ -62,7 +62,16 @@ const run = {
   canRetry: true,
   retryUnavailableReason: null,
   pullRequests: [
-    { number: 17, url: "https://github.com/acme/widgets/pull/17" },
+    {
+      number: 17,
+      url: "https://github.com/acme/widgets/pull/17",
+      otherAuthorUsername: "mona",
+    },
+    {
+      number: 18,
+      url: "https://github.com/acme/widgets/pull/18",
+      otherAuthorUsername: null,
+    },
   ],
   jiraKey: "APP-42",
   worktreeId: "worktree-1",
@@ -464,10 +473,11 @@ describe("ActionsPage", () => {
     const row = await screen.findByRole("row", {
       name: /APP-42 Ship widgets/,
     });
-    fireEvent.pointerDown(within(row).getByRole("button", { name: "#17" }), {
-      button: 0,
-      ctrlKey: false,
-    });
+    expect(within(row).getByRole("button", { name: "#18" })).toBeDefined();
+    fireEvent.pointerDown(
+      within(row).getByRole("button", { name: "#17 · @mona" }),
+      { button: 0, ctrlKey: false },
+    );
     expect(
       screen
         .getByRole("menuitem", { name: "Open in GitHub" })
@@ -644,7 +654,7 @@ describe("ActionsPage", () => {
       name: "Show steps for test",
     });
     const pullRequestButton = within(runRow).getByRole("button", {
-      name: "#17",
+      name: "#17 · @mona",
     });
     fireEvent.click(pullRequestButton);
     expect(expandRun.getAttribute("aria-expanded")).toBe("true");

@@ -16,6 +16,8 @@ interface SourceControlRequest {
   number: Int!
   "Title for SourceControlRequest."
   title: String!
+  "Username of the request opener if they differ from the connected provider account."
+  otherAuthorUsername: String
   "Url for SourceControlRequest."
   url: String!
   "Is draft for SourceControlRequest."
@@ -248,6 +250,8 @@ type GitLabProjectCandidatePage {
 
 "GitLabMergeRequest values exposed by the GitLab integration."
 type GitLabMergeRequest implements SourceControlRequest {
+  "Username of the request opener if they differ from the connected GitLab account."
+  otherAuthorUsername: String
   "Commit created when GitLab merged this request, when available."
   mergeCommitSha: String
   "Commit created by squashing the source branch, when available."
@@ -506,6 +510,8 @@ type GitLabPipelineMergeRequest {
   iid: Int!
   "Merge request title."
   title: String!
+  "Username of the request opener if they differ from the connected GitLab account."
+  otherAuthorUsername: String
   "GitLab URL for the merge request."
   webUrl: String!
   "Source branch for the merge request."

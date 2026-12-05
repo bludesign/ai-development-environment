@@ -4,6 +4,7 @@ import { ExternalLink, GitMerge, GitPullRequest } from "lucide-react";
 import { useTranslations } from "next-intl";
 import { useState } from "react";
 
+import { SourceControlRequestBadgeLabel } from "@/components/common/source-control-request-badge-label";
 import { MergeOperationLabel } from "@/components/github/post-merge-switch-client";
 import { MergePullRequestButton } from "@/components/github/merge-pull-request-button";
 import {
@@ -27,6 +28,7 @@ type PullRequestMenuTarget = {
   number: number;
   repositoryNameWithOwner: string;
   url: string;
+  otherAuthorUsername?: string | null;
 };
 
 export function PullRequestMenu({
@@ -49,10 +51,16 @@ export function PullRequestMenu({
     <>
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
-          <Badge asChild className="cursor-pointer hover:bg-primary/80">
+          <Badge
+            asChild
+            className="max-w-full cursor-pointer hover:bg-primary/80"
+          >
             <button aria-busy={merging} type="button">
               {merging && <Spinner aria-hidden="true" />}
-              {label}
+              <SourceControlRequestBadgeLabel
+                label={label}
+                otherAuthorUsername={pullRequest.otherAuthorUsername}
+              />
             </button>
           </Badge>
         </DropdownMenuTrigger>

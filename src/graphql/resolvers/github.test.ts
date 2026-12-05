@@ -451,6 +451,7 @@ describe("GitHub resolvers", () => {
       "ACTIONS_PAGE",
       true,
       false,
+      false,
     );
     await resolvers.Query.githubActionsWorkflowRuns(
       {},
@@ -464,6 +465,7 @@ describe("GitHub resolvers", () => {
       undefined,
       undefined,
       "ACTIONS_PAGE",
+      false,
       false,
       false,
     );
@@ -518,6 +520,35 @@ describe("GitHub resolvers", () => {
       true,
     );
     expect(safeSettings).not.toHaveProperty("apiToken");
+  });
+
+  test("only hydrates Actions request authors when the query selects them", async () => {
+    const actionsWorkflowRuns = vi.fn();
+    const service = { actionsWorkflowRuns } as unknown as GitHubService;
+    const resolvers = createGitHubResolvers(
+      service,
+      worktreesService(),
+      service as unknown as WorktreeAutomationService,
+    );
+    const info = resolveInfo(`
+      query Actions {
+        githubActionsWorkflowRuns(source: ACTIONS_PAGE) {
+          items { pullRequests { ...RequestBadge } }
+        }
+      }
+      fragment RequestBadge on GitHubActionsPullRequest {
+        number
+        otherAuthorUsername
+      }
+    `);
+    await resolvers.Query.githubActionsWorkflowRuns(
+      {},
+      { source: "ACTIONS_PAGE" },
+      context(null),
+      info,
+    );
+
+    expect(actionsWorkflowRuns.mock.calls[0]?.at(-1)).toBe(true);
   });
 
   test("hydrates pipeline jobs when the list query selects them", async () => {

@@ -1780,7 +1780,7 @@
   },
   "buildData": {
     "title": "Build-Daten",
-    "description": "Prüfe und bereinige Xcode Derived Data und verwaltete Gradle-Caches auf registrierten Agenten.",
+    "description": "Prüfe und bereinige Xcode- und Android-Build-Daten auf registrierten Agenten.",
     "derivedDataTitle": "Derived Data",
     "derivedDataDescription": "Projektbezogene Build-Produkte, Indizes, Protokolle und Xcode-Caches.",
     "deviceSupportTitle": "Geräteunterstützung",
@@ -1852,10 +1852,28 @@
       "INVALID": "ungültige Antwort"
     },
     "gradleTitle": "Gradle-Build-Daten",
-    "gradleDescription": "Gradle-Projektcaches aus Android-Builds.",
-    "gradleEmptyTitle": "Keine Gradle-Build-Daten gefunden",
-    "gradleEmptyDescription": "Führe einen Android-Build aus, um einen verwalteten Projektcache zu erstellen.",
-    "selectAllGradle": "Alle Gradle-Build-Daten auswählen"
+    "androidTitle": "Android-Build-Daten",
+    "androidDescription": "Zeigt Gradle-Caches, Checkout-Ordner und gemeinsam genutzte Android-Verzeichnisse.",
+    "androidProjectsTitle": "Projektverzeichnisse und verwaltete Caches",
+    "androidProjectsEmpty": "Keine Android-Checkout-Verzeichnisse oder verwalteten Gradle-Caches gefunden.",
+    "androidSharedTitle": "Gemeinsam genutzte Verzeichnisse",
+    "androidSharedEmpty": "Keine gemeinsam genutzten Android-Verzeichnisse gefunden.",
+    "selectAllAndroid": "Alle löschbaren Android-Einträge auswählen",
+    "checkout": "Arbeitskopie",
+    "inventoryOnly": "Schreibgeschützt",
+    "managedGradleCache": "Verwalteter Gradle-Cache",
+    "unlockAndroidDirectory": "Bereinigungssperre aufheben",
+    "androidDirectoryKind": {
+      "MODULE_BUILD_OUTPUT": "Modul-Build-Ausgabe",
+      "PROJECT_GRADLE_CACHE": "Gradle-Projektcache",
+      "NATIVE_BUILD_OUTPUT": "Native Build-Ausgabe",
+      "PROJECT_IDE_SETTINGS": "IDE-Projekteinstellungen",
+      "GRADLE_USER_CACHE": "Gradle-Benutzercache",
+      "GRADLE_WRAPPER_DISTRIBUTIONS": "Gradle-Wrapper-Distributionen",
+      "ANDROID_BUILD_CACHE": "Android-Build-Cache",
+      "ANDROID_AVD_DATA": "Virtuelle Android-Geräte",
+      "ANDROID_STUDIO_CACHE": "Android-Studio-Cache"
+    }
   },
   "cacheServerSettings": {
     "title": "Actions-Cache-Server",

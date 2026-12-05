@@ -209,7 +209,9 @@ export function SidebarStatusFooter({
         }>(
           `query SidebarDiskDetails {
           diskSpaceOverview { ${DISK_SPACE_FIELDS} }
-          derivedDataDeletionHistory(first: 5) { items { id agentName folderName source deletedAt } }
+          derivedDataDeletionHistory(first: 5, includeAndroidDirectories: true) {
+            items { id agentName folderName source deletedAt }
+          }
         }`,
           undefined,
           { signal },

@@ -1,7 +1,9 @@
 import { beforeEach, describe, expect, test, vi } from "vitest";
 
 import {
+  ANDROID_BUILD_DATA_CAPABILITY,
   BUILD_DATA_DELETE_JOB_KIND,
+  GRADLE_CACHE_ONLY_CAPABILITY,
   GRADLE_WORKTREE_CLEANUP_CAPABILITY,
 } from "@ai-development-environment/agent-contract/build-data";
 
@@ -426,9 +428,13 @@ describe("DiskSpaceService monitor notifications", () => {
 describe("DiskSpaceService cleanup selection", () => {
   beforeEach(() => vi.clearAllMocks());
 
-  test.each([false, true])(
-    "reclaims the oldest eligible Gradle project when Xcode data is present: %s",
-    async (includeXcode) => {
+  test.each([
+    { includeXcode: false, independentAndroidDirectories: false },
+    { includeXcode: true, independentAndroidDirectories: false },
+    { includeXcode: true, independentAndroidDirectories: true },
+  ])(
+    "reclaims the oldest eligible Gradle project (Xcode $includeXcode, independent Android folders $independentAndroidDirectories)",
+    async ({ includeXcode, independentAndroidDirectories }) => {
       const gib = 1024 ** 3;
       const gradle = (id: string, time: number) => ({
         path: `/Builds/.android-gradle/${id}/cdb4ee2aea69cc6a`,
@@ -487,6 +493,9 @@ describe("DiskSpaceService cleanup selection", () => {
         capabilitiesJson: JSON.stringify([
           BUILD_DATA_DELETE_JOB_KIND,
           GRADLE_WORKTREE_CLEANUP_CAPABILITY,
+          ...(independentAndroidDirectories
+            ? [ANDROID_BUILD_DATA_CAPABILITY, GRADLE_CACHE_ONLY_CAPABILITY]
+            : []),
         ]),
       };
       const create = vi.fn().mockResolvedValue({});
@@ -565,7 +574,9 @@ describe("DiskSpaceService cleanup selection", () => {
                   path: ready.path,
                   kind: "GRADLE_PROJECT",
                   worktreeId: ready.name,
-                  gitDirectory: "/Repos/.git/worktrees/ready",
+                  ...(independentAndroidDirectories
+                    ? { cacheOnly: true }
+                    : { gitDirectory: "/Repos/.git/worktrees/ready" }),
                 }),
               ],
             },

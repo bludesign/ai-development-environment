@@ -639,6 +639,7 @@ function rawPullRequest(
   id: string,
   title: string,
   options: {
+    author?: string;
     hasMoreThreads?: boolean;
     mergedAt?: string | null;
     pipeline?: string | null;
@@ -652,6 +653,7 @@ function rawPullRequest(
     workflow_id: 99,
     number: id === "pull-request-1" ? 17 : 18,
     title,
+    ...(options.author && { author: { login: options.author } }),
     url: `https://github.com/acme/widgets/pull/${id}`,
     createdAt: "2026-07-01T00:00:00.000Z",
     updatedAt:
@@ -1832,6 +1834,171 @@ describe("GitHub service", () => {
     );
     expect(secondPage.items.map((item) => item.id)).toEqual(["3"]);
     expect(secondPage.hasNextPage).toBe(false);
+  });
+
+  test("batches each visible Actions PR once and omits the viewer's own login", async () => {
+    const requestAuthors = vi.fn(async (variables: Record<string, unknown>) => {
+      expect(variables).toEqual({
+        owner0: "acme",
+        name0: "widgets",
+        number0: 17,
+        owner1: "acme",
+        name1: "widgets",
+        number1: 18,
+        owner2: "acme",
+        name2: "widgets",
+        number2: 19,
+      });
+      return response({
+        data: {
+          request0: {
+            pullRequest: {
+              author: { login: "another-user" },
+              viewerDidAuthor: false,
+            },
+          },
+          request1: {
+            pullRequest: { author: { login: "me" }, viewerDidAuthor: true },
+          },
+          request2: { pullRequest: null },
+        },
+        errors: [{ type: "NOT_FOUND", message: "Pull request 19 not found" }],
+      });
+    });
+    const runs = [
+      rawActionsWorkflowRun(2, "acme/widgets", "2026-07-17T12:00:00Z", {
+        pullRequests: [17, 18, 19],
+      }),
+      rawActionsWorkflowRun(1, "acme/widgets", "2026-07-16T12:00:00Z", {
+        pullRequests: [17],
+      }),
+    ];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (url.includes("/actions/runs")) {
+          return response({ total_count: runs.length, workflow_runs: runs });
+        }
+        const body = JSON.parse(String(init?.body)) as {
+          query: string;
+          variables: Record<string, unknown>;
+        };
+        expect(body.query).toContain("query GitHubActionsPullRequestAuthors");
+        return requestAuthors(body.variables);
+      }),
+    );
+    const service = new GitHubService();
+    const page = await service.actionsWorkflowRuns(
+      null,
+      2,
+      null,
+      null,
+      null,
+      "ACTIONS_PAGE",
+      false,
+      false,
+      true,
+    );
+
+    expect(requestAuthors).toHaveBeenCalledOnce();
+    expect(page.items.map((run) => run.pullRequests)).toEqual([
+      [
+        {
+          number: 17,
+          url: "https://github.com/acme/widgets/pull/17",
+          otherAuthorUsername: "another-user",
+        },
+        {
+          number: 18,
+          url: "https://github.com/acme/widgets/pull/18",
+          otherAuthorUsername: null,
+        },
+        {
+          number: 19,
+          url: "https://github.com/acme/widgets/pull/19",
+          otherAuthorUsername: null,
+        },
+      ],
+      [
+        {
+          number: 17,
+          url: "https://github.com/acme/widgets/pull/17",
+          otherAuthorUsername: "another-user",
+        },
+      ],
+    ]);
+  });
+
+  test("returns Actions runs and completed author batches when a later lookup stalls", async () => {
+    vi.useFakeTimers();
+    const batches = Array.from({ length: 2 }, () => ({
+      started: Promise.withResolvers<void>(),
+      response: Promise.withResolvers<Response>(),
+    }));
+    const fetchAuthors = vi.fn((signal: AbortSignal | null | undefined) => {
+      expect(signal).toBeInstanceOf(AbortSignal);
+      const batch = batches[fetchAuthors.mock.calls.length - 1]!;
+      batch.started.resolve();
+      return batch.response.promise;
+    });
+    const runs = Array.from({ length: 17 }, (_, index) =>
+      rawActionsWorkflowRun(index + 1, "acme/widgets", "2026-07-17T12:00:00Z", {
+        pullRequests: [index * 3 + 1, index * 3 + 2, index * 3 + 3],
+      }),
+    );
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (url.includes("/actions/runs")) {
+          return response({ total_count: runs.length, workflow_runs: runs });
+        }
+        return fetchAuthors(init?.signal);
+      }),
+    );
+    const pending = new GitHubService().actionsWorkflowRuns(
+      null,
+      25,
+      null,
+      null,
+      null,
+      "ACTIONS_PAGE",
+      false,
+      false,
+      true,
+    );
+
+    await batches[0]!.started.promise;
+    await vi.advanceTimersByTimeAsync(2_000);
+    batches[0]!.response.resolve(
+      response({
+        data: {
+          request0: {
+            pullRequest: {
+              author: { login: "another-user" },
+              viewerDidAuthor: false,
+            },
+          },
+        },
+      }),
+    );
+    await batches[1]!.started.promise;
+    await vi.advanceTimersByTimeAsync(1_000);
+    const page = await pending;
+    batches[1]!.response.resolve(response({ data: {} }));
+
+    expect(page.items).toHaveLength(runs.length);
+    expect(fetchAuthors).toHaveBeenCalledTimes(2);
+    expect(
+      page.items
+        .flatMap((run) => run.pullRequests)
+        .filter((pr) => pr.otherAuthorUsername),
+    ).toEqual([
+      {
+        number: 1,
+        url: "https://github.com/acme/widgets/pull/1",
+        otherAuthorUsername: "another-user",
+      },
+    ]);
   });
 
   test("isolates inaccessible workflow repositories and validates filter cursors", async () => {
@@ -3053,7 +3220,7 @@ describe("GitHub service", () => {
     });
   });
 
-  test("loads only live operational fields for stored pull request node ids", async () => {
+  test("loads the opener and live operational fields for stored pull request node ids", async () => {
     const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body)) as {
         query: string;
@@ -3064,12 +3231,14 @@ describe("GitHub service", () => {
         /reviewRequests\(first:\s*1\)\s*{\s*totalCount\s*}/,
       );
       expect(body.query).toContain("nodes(ids: $ids)");
+      expect(body.query).toMatch(/author\s*{\s*login\s*}/);
       expect(body.query).not.toContain("title");
       expect(body.variables).toEqual({ ids: ["pull-request-1"] });
       return response({
         data: {
           nodes: [
             rawPullRequest("pull-request-1", "ignored", {
+              author: "another-user",
               pipeline: "SUCCESS",
               reviewDecision: "APPROVED",
               requestedReviewerCount: 1,
@@ -3088,6 +3257,7 @@ describe("GitHub service", () => {
     expect(fetchMock).toHaveBeenCalledOnce();
     expect(result.get("pull-request-1")).toMatchObject({
       id: "pull-request-1",
+      authorLogin: "another-user",
       pipelineStatus: "SUCCESS",
       reviewDecision: "APPROVED",
       requestedReviewerCount: 1,

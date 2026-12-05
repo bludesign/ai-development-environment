@@ -164,6 +164,7 @@ describe("RunWorktreeCards", () => {
           id: "PR_42",
           number: 42,
           url,
+          otherAuthorUsername: "mona",
           reviewDecision: "APPROVED",
           pipelineStatus: "NONE",
           pipelines: [],
@@ -181,6 +182,7 @@ describe("RunWorktreeCards", () => {
           number: 42,
           title: "Change",
           url,
+          otherAuthorUsername: "tanuki",
           approvalState: "REVIEW_REQUIRED",
           state: "OPENED",
           isDraft: false,
@@ -222,6 +224,10 @@ describe("RunWorktreeCards", () => {
       });
       render(<RunWorktreeCards worktreeId="worktree-1" />);
       const label = provider === "GITHUB" ? "PR #42" : "MR !42";
+      const username = provider === "GITHUB" ? "mona" : "tanuki";
+      expect(
+        await screen.findByRole("button", { name: `${label} · @${username}` }),
+      ).toBeDefined();
       fireEvent.click(
         await screen.findByRole("button", {
           name: `Review details for ${label}`,

@@ -1,18 +1,25 @@
 import { createHash, randomUUID } from "node:crypto";
+import { posix } from "node:path";
 import { OPERATION_RESOURCES_CAPABILITY } from "@ai-development-environment/agent-contract/operation-resources";
 
 import {
+  ANDROID_BUILD_DATA_CAPABILITY,
+  ANDROID_BUILD_DATA_MODULE_PATHS_CAPABILITY,
   BUILD_DATA_DELETE_JOB_KIND,
   BUILD_DATA_SCAN_JOB_KIND,
   BUILD_DATA_SIZE_JOB_KIND,
   GRADLE_CACHE_ONLY_CAPABILITY,
   GRADLE_WORKTREE_CLEANUP_CAPABILITY,
   buildDataDeletePayload,
+  buildDataScanPayload,
   buildDataTargetsPayload,
+  isDeletableAndroidBuildDataDirectoryKind,
   isCacheOnlyGradleTarget,
   parseBuildDataDeleteResult,
   parseBuildDataScanResult,
   parseBuildDataSizeResult,
+  type AndroidBuildDataDirectoryKind,
+  type BuildDataAndroidCheckout,
   type BuildDataScanEntry,
 } from "@ai-development-environment/agent-contract/build-data";
 
@@ -41,6 +48,7 @@ const SCAN_TIMEOUT_SECONDS = 45;
 const OPERATION_TIMEOUT_SECONDS = 7 * 24 * 60 * 60;
 const HISTORY_RETENTION_MS = 90 * 24 * 60 * 60 * 1_000;
 const CLEANUP_LEASE_MS = OPERATION_TIMEOUT_SECONDS * 1_000;
+const LOCK_LOOKUP_BATCH_SIZE = 250;
 const TERMINAL_STATUSES = new Set([
   "SUCCEEDED",
   "FAILED",
@@ -76,6 +84,11 @@ export type BuildDataEntryView = {
   id: string;
   name: string;
   kind: BuildDataScanEntry["kind"];
+  androidDirectoryKind: AndroidBuildDataDirectoryKind | null;
+  directoryPath: string | null;
+  canDelete: boolean;
+  cacheOnly?: true;
+  checkoutIdentity: string | null;
   deviceSupportPlatform: string | null;
   status: "READY" | "UNLINKED" | "PENDING" | "SHARED_CACHE";
   workspacePath: string | null;
@@ -144,6 +157,99 @@ function initialStatus(agent: PersistedAgent): BuildDataAgentStatus {
 
 function parseResult(value: string | null): unknown {
   return value === null ? null : JSON.parse(value);
+}
+
+function androidScanCheckouts(payloadJson: string) {
+  try {
+    return buildDataScanPayload(parseResult(payloadJson)).androidCheckouts;
+  } catch {
+    return undefined;
+  }
+}
+
+async function buildDataLockKeys(
+  prisma: Awaited<ReturnType<typeof getPrismaClient>>,
+  entries: BuildDataEntryView[],
+): Promise<Set<string>> {
+  const keys = new Set<string>();
+  // Each entry contributes two parameters to SQLite's filter.
+  for (
+    let offset = 0;
+    offset < entries.length;
+    offset += LOCK_LOOKUP_BATCH_SIZE
+  ) {
+    const batch = entries.slice(offset, offset + LOCK_LOOKUP_BATCH_SIZE);
+    const locks = await prisma.derivedDataLock.findMany({
+      where: {
+        OR: batch.map(({ agent, path }) => ({ agentId: agent.id, path })),
+      },
+      select: { agentId: true, path: true },
+    });
+    for (const { agentId, path } of locks) keys.add(`${agentId}\0${path}`);
+  }
+  return keys;
+}
+
+async function registeredAndroidCheckouts(
+  prisma: Awaited<ReturnType<typeof getPrismaClient>>,
+  agentId: string,
+  includeModulePaths: boolean,
+): Promise<BuildDataAndroidCheckout[]> {
+  const codebases = await prisma.codebase.findMany({
+    where: { agentId },
+    select: {
+      folder: true,
+      availability: true,
+      worktrees: {
+        where: { missingAt: null, availability: "AVAILABLE" },
+        select: { folder: true, gitDirectory: true },
+      },
+      repository: {
+        select: {
+          projects: {
+            where: { type: "ANDROID_APP" },
+            select: {
+              androidConfigurations: {
+                select: { projectPath: true, module: true },
+              },
+            },
+          },
+        },
+      },
+    },
+  });
+  const checkouts = new Map<string, BuildDataAndroidCheckout>();
+  for (const codebase of codebases) {
+    const configurations = codebase.repository.projects.flatMap(
+      ({ androidConfigurations }) => androidConfigurations,
+    );
+    const projectPaths = [
+      ...new Set(configurations.map(({ projectPath }) => projectPath)),
+    ];
+    const modulePaths = includeModulePaths
+      ? [
+          ...new Set(
+            configurations.map(({ projectPath, module }) =>
+              posix.join(projectPath, module.slice(1).replaceAll(":", "/")),
+            ),
+          ),
+        ]
+      : [];
+    const paths = {
+      projectPaths,
+      ...(modulePaths.length ? { modulePaths } : {}),
+    };
+    if (
+      codebase.availability === "AVAILABLE" &&
+      !checkouts.has(codebase.folder)
+    ) {
+      checkouts.set(codebase.folder, { folder: codebase.folder, ...paths });
+    }
+    for (const { folder, gitDirectory } of codebase.worktrees) {
+      checkouts.set(folder, { folder, gitDirectory, ...paths });
+    }
+  }
+  return [...checkouts.values()];
 }
 
 function errorMessage(error: unknown): string {
@@ -300,12 +406,18 @@ export class BuildDataService {
     first = 100,
     after?: string | null,
     agentId: string | null = null,
+    includeAndroidDirectories = true,
   ) {
     await this.initialize();
     await this.pruneHistory();
     const take = Math.max(1, Math.min(first, 200));
     const prisma = await getPrismaClient();
-    const scope = agentId === null ? {} : { agentId };
+    const scope = {
+      ...(agentId === null ? {} : { agentId }),
+      ...(includeAndroidDirectories
+        ? {}
+        : { entryKind: { not: "ANDROID_DIRECTORY" } }),
+    };
     const cursor = after
       ? await prisma.buildDataDeletionHistory.findUnique({
           where: { id: after, ...scope },
@@ -432,15 +544,23 @@ export class BuildDataService {
           },
           select: { id: true, folder: true },
         });
+        const supported = capabilities(member.agent);
+        const androidCheckouts = supported.includes(
+          ANDROID_BUILD_DATA_CAPABILITY,
+        )
+          ? await registeredAndroidCheckouts(
+              prisma,
+              member.agentId,
+              supported.includes(ANDROID_BUILD_DATA_MODULE_PATHS_CAPABILITY),
+            )
+          : undefined;
         await this.agentControlService.createJob({
           agentId: member.agentId,
           kind: BUILD_DATA_SCAN_JOB_KIND,
           payload: {
             mode: member.agent.derivedDataLocationMode,
             path: member.agent.derivedDataPath,
-            ...(capabilities(member.agent).includes(
-              OPERATION_RESOURCES_CAPABILITY,
-            )
+            ...(supported.includes(OPERATION_RESOURCES_CAPABILITY)
               ? {
                   managedRoot: effectiveBuildsDirectory(member.agent)
                     ? managedDerivedDataRoot(
@@ -450,6 +570,7 @@ export class BuildDataService {
                 }
               : {}),
             worktrees,
+            ...(androidCheckouts === undefined ? {} : { androidCheckouts }),
           },
           idempotencyKey: `build-data:scan:${collectionId}`,
           timeoutSeconds: SCAN_TIMEOUT_SECONDS,
@@ -488,6 +609,12 @@ export class BuildDataService {
         throw new Error("A selected Build Data entry is no longer available");
       return entry;
     });
+    if (
+      kind === BUILD_DATA_DELETE_JOB_KIND &&
+      selected.some(({ canDelete }) => !canDelete)
+    ) {
+      throw new Error("Read-only Build Data entries cannot be deleted");
+    }
     if (kind === BUILD_DATA_DELETE_JOB_KIND && !overrideProtection) {
       const protectedEntries = selected.filter(
         (entry) => entry.locked || entry.activeResources.length > 0,
@@ -528,6 +655,14 @@ export class BuildDataService {
         );
       }
       if (
+        group.some(({ kind }) => kind === "ANDROID_DIRECTORY") &&
+        !supported.includes(ANDROID_BUILD_DATA_CAPABILITY)
+      ) {
+        throw new Error(
+          `Update ${selectedAgent.name} to manage Android directories`,
+        );
+      }
+      if (
         group.some(isCacheOnlyGradleTarget) &&
         !supported.includes(GRADLE_CACHE_ONLY_CAPABILITY)
       ) {
@@ -538,7 +673,7 @@ export class BuildDataService {
       if (
         group.some(
           (entry) =>
-            entry.kind === "GRADLE_PROJECT" && entry.worktreeId !== null,
+            entry.kind === "GRADLE_PROJECT" && !isCacheOnlyGradleTarget(entry),
         ) &&
         !supported.includes(GRADLE_WORKTREE_CLEANUP_CAPABILITY)
       ) {
@@ -578,6 +713,21 @@ export class BuildDataService {
           });
           acquiredWorktreeIds.push(entry.worktreeId);
         }
+        if (
+          !overrideProtection &&
+          group.some(({ kind }) => kind === "ANDROID_DIRECTORY") &&
+          acquiredWorktreeIds.length
+        ) {
+          const active =
+            await executingResourcesByWorktree(acquiredWorktreeIds);
+          if (
+            acquiredWorktreeIds.some((id) => (active.get(id)?.length ?? 0) > 0)
+          ) {
+            throw new Error(
+              "Work started on a selected worktree. Refresh Build Data before deleting it.",
+            );
+          }
+        }
         const job = await this.agentControlService.createJob({
           agentId,
           kind,
@@ -586,12 +736,32 @@ export class BuildDataService {
               path: entry.path,
               rootPath: entry.rootPath,
               ...(isCacheOnlyGradleTarget(entry) ? { cacheOnly: true } : {}),
-              ...(entry.kind === "GRADLE_PROJECT" && entry.gitDirectory
+              ...(entry.kind === "GRADLE_PROJECT" &&
+              !isCacheOnlyGradleTarget(entry) &&
+              entry.gitDirectory
                 ? { gitDirectory: entry.gitDirectory }
                 : {}),
               ...(kind === BUILD_DATA_DELETE_JOB_KIND &&
               entry.kind === "GRADLE_PROJECT"
                 ? { kind: entry.kind, worktreeId: entry.worktreeId }
+                : {}),
+              ...(entry.androidDirectoryKind
+                ? {
+                    androidDirectoryKind: entry.androidDirectoryKind,
+                    ...(entry.workspacePath
+                      ? { workspacePath: entry.workspacePath }
+                      : {}),
+                    ...(kind === BUILD_DATA_DELETE_JOB_KIND
+                      ? {
+                          kind: entry.kind,
+                          worktreeId: entry.worktreeId,
+                          worktreePath: entry.worktreePath,
+                          name: entry.directoryPath,
+                          gitDirectory: entry.gitDirectory,
+                          checkoutIdentity: entry.checkoutIdentity,
+                        }
+                      : {}),
+                  }
                 : {}),
             })),
           },
@@ -749,26 +919,68 @@ export class BuildDataService {
       } catch {
         continue;
       }
+      const androidCheckouts = androidScanCheckouts(job.payloadJson);
+      const checkoutGitDirectories = new Map(
+        androidCheckouts?.map(({ folder, gitDirectory }) => [
+          posix.normalize(folder).replace(/\/+$/, ""),
+          gitDirectory,
+        ]),
+      );
       for (const entry of report.entries) {
+        const android = entry.kind === "ANDROID_DIRECTORY";
+        if (android && !androidCheckouts) continue;
         const worktree = buildDataWorktree(
           entry,
           worktreesByAgent.get(job.agentId) ?? [],
         );
+        const localAndroid = android && entry.workspacePath !== null;
+        const directoryPath = android
+          ? entry.workspacePath
+            ? posix.relative(entry.workspacePath, entry.path)
+            : entry.path
+          : null;
+        if (
+          localAndroid &&
+          (!directoryPath ||
+            directoryPath === ".." ||
+            directoryPath.startsWith("../"))
+        )
+          continue;
         const id = entryId(job.agentId, entry.path);
         views.set(id, {
           id,
           name: entry.name,
           kind: entry.kind,
+          androidDirectoryKind: entry.androidDirectoryKind ?? null,
+          directoryPath,
+          canDelete:
+            !android ||
+            Boolean(
+              entry.canDelete &&
+              entry.checkoutIdentity &&
+              entry.androidDirectoryKind &&
+              isDeletableAndroidBuildDataDirectoryKind(
+                entry.androidDirectoryKind,
+              ) &&
+              entry.workspacePath &&
+              worktree?.availability === "AVAILABLE" &&
+              worktree.gitDirectory ===
+                checkoutGitDirectories.get(entry.workspacePath),
+            ),
+          ...(entry.kind === "GRADLE_PROJECT" && androidCheckouts
+            ? { cacheOnly: true }
+            : {}),
+          checkoutIdentity: entry.checkoutIdentity ?? null,
           deviceSupportPlatform:
             entry.kind === "DEVICE_SUPPORT"
               ? (entry.deviceSupportPlatform ?? "iOS")
               : null,
           status:
-            entry.kind === "DEVICE_SUPPORT"
+            entry.kind === "DEVICE_SUPPORT" || localAndroid
               ? "READY"
               : entry.kind === "PENDING"
                 ? "PENDING"
-                : entry.kind === "SHARED_CACHE"
+                : entry.kind === "SHARED_CACHE" || android
                   ? "SHARED_CACHE"
                   : worktree
                     ? "READY"
@@ -902,21 +1114,10 @@ export class BuildDataService {
     const worktreeIds = visible
       .map((entry) => entry.worktreeId)
       .filter((id): id is string => Boolean(id));
-    const [locks, activeResources] = await Promise.all([
-      prisma.derivedDataLock.findMany({
-        where: {
-          OR: visible.map((entry) => ({
-            agentId: entry.agent.id,
-            path: entry.path,
-          })),
-        },
-        select: { agentId: true, path: true },
-      }),
+    const [lockedKeys, activeResources] = await Promise.all([
+      buildDataLockKeys(prisma, visible),
       executingResourcesByWorktree(worktreeIds),
     ]);
-    const lockedKeys = new Set(
-      locks.map((lock) => `${lock.agentId}\0${lock.path}`),
-    );
     for (const entry of visible) {
       entry.locked = lockedKeys.has(`${entry.agent.id}\0${entry.path}`);
       entry.activeResources = entry.worktreeId
@@ -946,6 +1147,8 @@ export class BuildDataService {
       (candidate) => candidate.id === entryIdValue,
     );
     if (!entry) throw new Error("Build Data entry not found");
+    if (!entry.canDelete)
+      throw new Error("Read-only Build Data entries cannot be locked");
     const prisma = await getPrismaClient();
     if (locked) {
       await prisma.derivedDataLock.upsert({

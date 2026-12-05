@@ -27,6 +27,7 @@ export type WorktreeSourceControlRequest = {
   number: number;
   title: string;
   url: string;
+  otherAuthorUsername?: string | null;
   isDraft: boolean;
   headRefName: string;
   headRefOid: string;
@@ -297,6 +298,7 @@ export type WorktreeMove = {
 };
 
 export type WorktreeDetail = {
+  /** Branch commits in the agent's newest-first Git log order. */
   commits: Array<{
     sha: string;
     subject: string;

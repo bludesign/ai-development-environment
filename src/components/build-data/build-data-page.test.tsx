@@ -92,6 +92,7 @@ function collection(operation: "IDLE" | "SIZING" | "DELETING" = "IDLE") {
         id: "entry-1",
         name: "App-hash",
         kind: "PROJECT",
+        canDelete: true,
         status: "READY",
         workspacePath: "/Repos/App/App.xcodeproj",
         worktreeId: "worktree-1",
@@ -106,6 +107,7 @@ function collection(operation: "IDLE" | "SIZING" | "DELETING" = "IDLE") {
         id: "entry-2",
         name: "Starting-hash",
         kind: "PENDING",
+        canDelete: true,
         status: "PENDING",
         workspacePath: null,
         worktreeId: null,
@@ -120,6 +122,7 @@ function collection(operation: "IDLE" | "SIZING" | "DELETING" = "IDLE") {
         id: "entry-3",
         name: "iOS 26.0",
         kind: "DEVICE_SUPPORT",
+        canDelete: true,
         status: "READY",
         workspacePath: null,
         worktreeId: null,
@@ -129,6 +132,56 @@ function collection(operation: "IDLE" | "SIZING" | "DELETING" = "IDLE") {
         error: null,
         locked: false,
         agent,
+      },
+    ],
+  };
+}
+
+function androidCollection() {
+  const snapshot = collection();
+  const base = snapshot.entries[0];
+  return {
+    ...snapshot,
+    entries: [
+      {
+        ...base,
+        id: "managed-android",
+        name: "Android Gradle cache",
+        kind: "GRADLE_PROJECT",
+      },
+      {
+        ...base,
+        id: "android-app",
+        name: "build",
+        kind: "ANDROID_DIRECTORY",
+        androidDirectoryKind: "MODULE_BUILD_OUTPUT",
+        directoryPath: "android/app/build",
+      },
+      {
+        ...base,
+        id: "android-idea",
+        name: ".idea",
+        kind: "ANDROID_DIRECTORY",
+        androidDirectoryKind: "PROJECT_IDE_SETTINGS",
+        directoryPath: "android/.idea",
+        canDelete: false,
+        workspacePath: "/Repos/Standalone",
+        worktreeId: null,
+        worktreePath: null,
+      },
+      {
+        ...base,
+        id: "gradle-user-cache",
+        name: "caches",
+        kind: "ANDROID_DIRECTORY",
+        status: "SHARED_CACHE",
+        androidDirectoryKind: "GRADLE_USER_CACHE",
+        directoryPath: "/Users/build/.gradle/caches",
+        canDelete: false,
+        workspacePath: null,
+        worktreeId: null,
+        worktreePath: null,
+        sizeBytes: 2 * 1024 ** 3,
       },
     ],
   };
@@ -525,6 +578,112 @@ describe("BuildDataPage", () => {
           String(query).includes("calculateDerivedDataSizes"),
         ),
       ).toBe(true),
+    );
+  });
+
+  test("includes Android checkout and shared directories in inventory, history, and sizing", async () => {
+    const fallback = request.getMockImplementation()!;
+    request.mockImplementation(async (query, ...args) => {
+      if (query.includes("mutation RefreshDerivedData"))
+        return { refreshDerivedData: androidCollection() } as never;
+      if (query.includes("query DerivedDataDeletionHistory"))
+        return {
+          derivedDataDeletionHistory: {
+            items: [
+              {
+                id: "deleted-android",
+                agentName: agent.name,
+                folderName: "android/core/build",
+                worktreePath: "App",
+                source: "USER",
+                entryKind: "ANDROID_DIRECTORY",
+                deletedAt: new Date(0).toISOString(),
+              },
+            ],
+            nextCursor: null,
+          },
+        } as never;
+      return fallback(query, ...args);
+    });
+
+    render(<BuildDataPage />);
+
+    const project = await screen.findByRole("region", {
+      name: "Project directories and managed caches",
+    });
+    expect(within(project).getByText("Managed Gradle cache")).toBeDefined();
+    const moduleRow = within(project).getByRole("row", {
+      name: /android\/app\/build/,
+    });
+    expect(within(moduleRow).getByText("Module build output")).toBeDefined();
+    expect(
+      within(moduleRow).getByRole("link", { name: "App" }).getAttribute("href"),
+    ).toBe("/dashboard/worktrees/worktree-1");
+    expect(within(project).getByText("/Repos/Standalone")).toBeDefined();
+
+    const shared = screen.getByRole("region", { name: "Shared directories" });
+    expect(
+      within(shared).getByText("/Users/build/.gradle/caches"),
+    ).toBeDefined();
+    expect(within(shared).getByText("2 GiB")).toBeDefined();
+    expect(within(shared).queryByRole("checkbox")).toBeNull();
+    expect(within(shared).queryByRole("button")).toBeNull();
+
+    const historyRow = await screen.findByRole("row", {
+      name: /android\/core\/build/,
+    });
+    expect(within(historyRow).getByText("Android Build Data")).toBeDefined();
+    expect(request).toHaveBeenCalledWith(
+      expect.stringContaining("entries(includeAndroidDirectories: true)"),
+      expect.anything(),
+      expect.anything(),
+    );
+    const historyQuery = request.mock.calls.find(([query]) =>
+      query.includes("query DerivedDataDeletionHistory"),
+    )?.[0];
+    expect(historyQuery).toContain("includeAndroidDirectories: true");
+
+    fireEvent.click(screen.getByRole("button", { name: "Calculate sizes" }));
+    expect(request).toHaveBeenCalledWith(
+      expect.stringContaining("calculateDerivedDataSizes"),
+      expect.objectContaining({
+        entryIds: [
+          "managed-android",
+          "android-app",
+          "android-idea",
+          "gradle-user-cache",
+        ],
+      }),
+    );
+  });
+
+  test("excludes read-only Android folders from bulk deletion", async () => {
+    const fallback = request.getMockImplementation()!;
+    request.mockImplementation(async (query, ...args) =>
+      query.includes("mutation RefreshDerivedData")
+        ? ({ refreshDerivedData: androidCollection() } as never)
+        : fallback(query, ...args),
+    );
+
+    render(<BuildDataPage />);
+
+    const readOnly = await screen.findByRole("row", {
+      name: /android\/\.idea/,
+    });
+    expect(within(readOnly).getByText("Read-only")).toBeDefined();
+    expect(within(readOnly).queryByRole("checkbox")).toBeNull();
+    expect(within(readOnly).queryByRole("button")).toBeNull();
+
+    fireEvent.click(
+      screen.getByRole("checkbox", {
+        name: "Select all eligible Android entries",
+      }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Delete selected" }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
+    expect(request).toHaveBeenCalledWith(
+      expect.stringContaining("deleteDerivedDataEntries"),
+      expect.objectContaining({ entryIds: ["managed-android", "android-app"] }),
     );
   });
 

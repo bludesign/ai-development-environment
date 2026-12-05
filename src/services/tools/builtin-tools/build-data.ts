@@ -22,7 +22,8 @@ export function createBuildDataToolGroup(
       serviceTool({
         name: "get_build_data_collection",
         title: "Get build data collection",
-        description: "Get a derived-data collection and its entries.",
+        description:
+          "Get a build data collection with Xcode and Android entries.",
         inputSchema: z.object({ id: z.string().min(1) }),
         service,
         method: "getCollection",
@@ -82,7 +83,8 @@ export function createBuildDataToolGroup(
       serviceTool({
         name: "delete_build_data_entries",
         title: "Delete build data entries",
-        description: "Delete selected derived-data entries from their agents.",
+        description:
+          "Delete selected cleanup-eligible build data entries from their agents.",
         inputSchema: z.object({
           collectionId: z.string().min(1),
           entryIds: z.array(z.string().min(1)).min(1),

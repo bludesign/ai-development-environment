@@ -3,6 +3,7 @@ import "server-only";
 import { createHash, randomUUID } from "node:crypto";
 
 import {
+  ANDROID_BUILD_DATA_CAPABILITY,
   BUILD_DATA_DELETE_JOB_KIND,
   GRADLE_WORKTREE_CLEANUP_CAPABILITY,
   buildDataDeletePayload,
@@ -628,8 +629,12 @@ export class DiskSpaceService {
       .filter((id): id is string => Boolean(id));
     const active = await executingResourcesByWorktree(worktreeIds);
     const lockedPaths = new Set(locks.map((lock) => lock.path));
-    const gradleCleanup = parseArray<string>(agent.capabilitiesJson).includes(
+    const capabilities = parseArray<string>(agent.capabilitiesJson);
+    const gradleCleanup = capabilities.includes(
       GRADLE_WORKTREE_CLEANUP_CAPABILITY,
+    );
+    const independentAndroidDirectories = capabilities.includes(
+      ANDROID_BUILD_DATA_CAPABILITY,
     );
     entries = entries.filter(
       (entry) =>
@@ -753,7 +758,9 @@ export class DiskSpaceService {
               name: candidate.name,
               kind: candidate.kind,
               ...(gradleOwner
-                ? { gitDirectory: gradleOwner.gitDirectory }
+                ? independentAndroidDirectories
+                  ? { cacheOnly: true }
+                  : { gitDirectory: gradleOwner.gitDirectory }
                 : {}),
               worktreeId: candidate.worktreeId,
               worktreePath: candidate.worktreePath,

@@ -34,7 +34,7 @@ export function CommitPicker({
         {truncated ? ` · ${t("fileListTruncated")}` : ""}
       </p>
       <ul className="max-h-64 space-y-0.5 overflow-y-auto">
-        {commits.map((commit) => (
+        {commits.toReversed().map((commit) => (
           <li key={commit.sha}>
             <button
               aria-current={commit.sha === selectedSha}

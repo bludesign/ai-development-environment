@@ -107,6 +107,8 @@ export type GitLabPipelineMergeRequestView = {
   title: string;
   webUrl: string;
   sourceBranch: string;
+  author?: Pick<GitLabUserView, "id" | "username"> | null;
+  otherAuthorUsername?: string | null;
   targetBranch?: string;
   sourceProjectId?: string | null;
   targetProjectId?: string;
@@ -200,6 +202,7 @@ export type GitLabMergeRequestSummaryField =
   "APPROVAL_STATE" | "UNRESOLVED_DISCUSSIONS_COUNT";
 
 export type GitLabMergeRequestView = {
+  otherAuthorUsername?: string | null;
   mergeCommitSha?: string | null;
   squashCommitSha?: string | null;
   projectPath?: string | null;

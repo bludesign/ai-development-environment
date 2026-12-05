@@ -16,6 +16,63 @@ import {
 import { screenshotSessionToken } from "../scripts/mock-data/auth";
 import { displayNumbers, ids } from "../scripts/mock-data/ids";
 
+async function stubGitLabRequestOpener(
+  page: Page,
+  surface: "detail" | "pipelines",
+) {
+  type Request = {
+    projectId: string;
+    iid?: number;
+    number?: number;
+    otherAuthorUsername: string | null;
+  };
+  type Worktree = { sourceControlRequest?: Request | null };
+  await page.route("**/api/graphql", async (route) => {
+    const { query, variables } = route.request().postDataJSON() ?? {};
+    const isPipelines =
+      surface === "pipelines" && query?.includes("query GitLabPipelines(");
+    const isDetail =
+      surface === "detail" && query?.includes("query WorktreeDetailOverview(");
+    const isMergeRequestEnrichment =
+      surface === "detail" &&
+      query?.includes("query WorktreeEnrichment(") &&
+      variables?.kind === "GITLAB_MERGE_REQUESTS";
+    if (!isPipelines && !isDetail && !isMergeRequestEnrichment)
+      return route.fallback();
+    const response = await route.fetch();
+    const json = (await response.json()) as {
+      data?: {
+        gitlabPipelines?: { items: { mergeRequests: Request[] }[] };
+        worktreeOverview?: {
+          agents: { codebases: { worktrees: Worktree[] }[] }[];
+        };
+        worktreeEnrichment?: { updates: { worktree: Worktree }[] };
+      };
+    };
+    const requests = [
+      ...(json.data?.gitlabPipelines?.items.flatMap(
+        (pipeline) => pipeline.mergeRequests,
+      ) ?? []),
+      ...(json.data?.worktreeOverview?.agents.flatMap((agent) =>
+        agent.codebases.flatMap((codebase) =>
+          codebase.worktrees.map((worktree) => worktree.sourceControlRequest),
+        ),
+      ) ?? []),
+      ...(json.data?.worktreeEnrichment?.updates.map(
+        ({ worktree }) => worktree.sourceControlRequest,
+      ) ?? []),
+    ];
+    for (const request of requests) {
+      if (
+        request?.projectId === ids.gitlab.projectId &&
+        (request.iid ?? request.number) === ids.gitlab.mergeRequestIid
+      )
+        request.otherAuthorUsername = "alex-reviewer";
+    }
+    await route.fulfill({ response, json });
+  });
+}
+
 async function waitForVisualSettle(page: Page): Promise<void> {
   await page.evaluate(async () => {
     await document.fonts.ready;
@@ -98,6 +155,12 @@ test.describe("app screenshots", () => {
       await setScreenshotTime(page);
       if (route.initScript) await page.addInitScript(route.initScript);
       if (route.stubWorktree) await stubWorktreeAgent(page);
+      // Demonstrate another opener while keeping the shared My Requests and Comments fixtures.
+      if (route.name === "gitlab-worktree-detail") {
+        await stubGitLabRequestOpener(page, "detail");
+      } else if (route.name === "gitlab-pipelines") {
+        await stubGitLabRequestOpener(page, "pipelines");
+      }
       if (route.reviewerCapture)
         await stubReviewerCapture(page, route.reviewerCapture);
       if (route.jiraProjectSettings) await stubJiraProjectSettings(page);
@@ -193,6 +256,13 @@ test.describe("app screenshots", () => {
           state: "visible",
           timeout: 30_000,
         });
+      }
+      if (route.readyRequestBadge) {
+        const badge = page
+          .getByText(route.readyRequestBadge, { exact: true })
+          .first();
+        await expect(badge).toBeVisible({ timeout: 30_000 });
+        await badge.scrollIntoViewIfNeeded();
       }
       if (route.readyEnabledButton) {
         await expect(

@@ -39,15 +39,11 @@ beforeEach(() => {
     class {
       constructor(private callback: ResizeObserverCallback) {}
       observe(target: Element) {
-        this.callback(
-          [
-            {
-              target,
-              contentRect: { width: 360, height: 144 },
-            } as ResizeObserverEntry,
-          ],
-          this as unknown as ResizeObserver,
-        );
+        Object.defineProperties(target, {
+          clientWidth: { value: 360, configurable: true },
+          clientHeight: { value: 144, configurable: true },
+        });
+        this.callback([], this as unknown as ResizeObserver);
       }
       unobserve() {}
       disconnect() {}

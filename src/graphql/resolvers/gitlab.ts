@@ -5,6 +5,7 @@ import {
 import type {
   GitLabJobView,
   GitLabPipelineView,
+  GitLabUserView,
 } from "@/services/gitlab/types";
 const capabilityRequests = new WeakMap<
   GitLabPipelineView,
@@ -48,11 +49,45 @@ function checked<T>(context: GraphQLContext, action: () => T): T {
   return action();
 }
 
+function requestViewer(
+  viewers: WeakMap<GraphQLContext, Promise<string | null>>,
+  context: GraphQLContext,
+  load: () => Promise<string | null>,
+) {
+  let viewer = viewers.get(context);
+  if (!viewer) {
+    viewer = load().catch(() => null);
+    viewers.set(context, viewer);
+  }
+  return viewer;
+}
+
 export const createGitLabResolvers = (
   gitLabService: GitLabService,
   gitHubService: GitHubService,
-) =>
-  withIntegrationConfigurationEvents(
+) => {
+  const gitHubViewers = new WeakMap<GraphQLContext, Promise<string | null>>();
+  const cachedGitHubViewers = new WeakMap<
+    GraphQLContext,
+    Promise<string | null>
+  >();
+  const gitLabViewers = new WeakMap<GraphQLContext, Promise<string | null>>();
+
+  async function gitLabOtherAuthor(
+    value: { author?: Pick<GitLabUserView, "id" | "username"> | null },
+    _args: unknown,
+    context: GraphQLContext,
+  ) {
+    const username = value.author?.username?.trim();
+    if (context.agentId || !value.author?.id || !username) return null;
+    const viewer = await requestViewer(gitLabViewers, context, async () => {
+      const settings = await gitLabService.getSettings();
+      return settings.configured ? (settings.viewer?.id ?? null) : null;
+    });
+    return viewer && viewer !== value.author.id ? username : null;
+  }
+
+  return withIntegrationConfigurationEvents(
     {
       SourceControlRequest: {
         __resolveType: (value: { provider?: string; iid?: number }) =>
@@ -62,6 +97,28 @@ export const createGitLabResolvers = (
       },
       GitHubPullRequest: {
         provider: () => "GITHUB",
+        otherAuthorUsername: async (
+          value: {
+            authorLogin?: string | null;
+            authorViewerCacheOnly?: boolean;
+          },
+          _args: unknown,
+          context: GraphQLContext,
+        ) => {
+          const author = value.authorLogin?.trim();
+          if (context.agentId || !author) return null;
+          const viewer = await requestViewer(
+            value.authorViewerCacheOnly ? cachedGitHubViewers : gitHubViewers,
+            context,
+            () =>
+              value.authorViewerCacheOnly
+                ? gitHubService.cachedViewerLogin()
+                : gitHubService.connectedViewerLogin(),
+          );
+          return viewer && author.toLowerCase() !== viewer.toLowerCase()
+            ? author
+            : null;
+        },
       },
       GitLabMergeRequestDetail: {
         mergeOperation: (value: { projectId: string; iid: number }) =>
@@ -70,12 +127,16 @@ export const createGitLabResolvers = (
       GitLabMergeRequest: {
         mergeOperation: (value: { projectId: string; iid: number }) =>
           gitLabService.mergeOperation(value.projectId, value.iid),
+        otherAuthorUsername: gitLabOtherAuthor,
         provider: () => "GITLAB",
         number: (value: { iid: number }) => value.iid,
         url: (value: { webUrl: string }) => value.webUrl,
         isDraft: (value: { draft: boolean }) => value.draft,
         headRefName: (value: { sourceBranch: string }) => value.sourceBranch,
         headRefOid: (value: { sha: string }) => value.sha,
+      },
+      GitLabPipelineMergeRequest: {
+        otherAuthorUsername: gitLabOtherAuthor,
       },
       GitLabPipeline: {
         canRetry: (pipeline: GitLabPipelineView) =>
@@ -659,3 +720,4 @@ export const createGitLabResolvers = (
       "removeGitLabProjectWebhook",
     ],
   );
+};
