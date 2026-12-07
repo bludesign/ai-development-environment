@@ -4,9 +4,16 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import {
   controlPlaneRequest,
   controlPlaneSubscriptions,
@@ -71,9 +78,104 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
+  vi.unstubAllGlobals();
 });
 
 describe("ExportSettingsForm", () => {
+  test("searches profiles in a dialog and saves the selected profile UUID", async () => {
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      },
+    );
+    Element.prototype.scrollIntoView = vi.fn();
+
+    const bundleId = "com.example.app";
+    const savedProfile = "unavailable-profile";
+    const alternateProfile = {
+      uuid: "116ee318-8396-4a8d-90cf-d959692b5d50",
+      name: "Staging Development",
+      bundleId: "org.example.staging",
+      profileType: "DEVELOPMENT",
+      teamId: "TEAM1",
+      platforms: ["iOS"],
+      expiresAt: "2030-06-08T12:00:00Z",
+      expired: false,
+      certificateSha1s: [],
+      installedAgents: [{ id: "agent-1" }],
+    };
+    request.mockResolvedValueOnce({
+      signingAgents: [{ supported: true }],
+      signingCertificates: [],
+      signingProfiles: [
+        {
+          ...alternateProfile,
+          uuid: "5bbc29d4-b8ce-4894-98af-d54f13de2868",
+          name: "App Development",
+          bundleId,
+        },
+        alternateProfile,
+      ],
+    });
+    const value = {
+      ...DEFAULT_EXPORT_SETTINGS,
+      signingStyle: "MANUAL" as const,
+      provisioningProfiles: { [bundleId]: savedProfile },
+    };
+    const onChange = vi.fn();
+    render(
+      <Dialog open>
+        <DialogContent>
+          <DialogTitle>Edit build configuration</DialogTitle>
+          <DialogDescription>Configure build signing.</DialogDescription>
+          <ExportSettingsForm onChange={onChange} value={value} />
+        </DialogContent>
+      </Dialog>,
+    );
+
+    const dialog = screen.getByRole("dialog", {
+      name: "Edit build configuration",
+    });
+    const trigger = within(dialog).getByRole<HTMLButtonElement>("combobox", {
+      name: `Provisioning profile for ${bundleId}`,
+    });
+    await waitFor(() => expect(trigger.disabled).toBe(false));
+    expect(trigger.textContent).toContain(savedProfile);
+    expect(trigger.textContent).toContain("saved value unavailable");
+    fireEvent.click(trigger);
+
+    const search = await screen.findByRole("combobox", {
+      name: "Search profiles…",
+    });
+    expect(
+      screen.getByRole("option", { name: /App Development/ }),
+    ).toBeDefined();
+    expect(
+      screen.getByRole("option", { name: /unavailable-profile/ }),
+    ).toBeDefined();
+
+    for (const query of [alternateProfile.bundleId, alternateProfile.uuid]) {
+      fireEvent.change(search, { target: { value: query } });
+      expect(
+        await screen.findByRole("option", { name: /Staging Development/ }),
+      ).toBeDefined();
+      expect(
+        screen.queryByRole("option", { name: /App Development/ }),
+      ).toBeNull();
+    }
+
+    fireEvent.click(
+      screen.getByRole("option", { name: /Staging Development/ }),
+    );
+    expect(onChange).toHaveBeenCalledExactlyOnceWith({
+      ...value,
+      provisioningProfiles: { [bundleId]: alternateProfile.uuid },
+    });
+  });
+
   test("follows every agent's refresh with one status read", async () => {
     refreshJobs = ["agent-1", "agent-2", "agent-3"].map((agentId, index) => ({
       id: `refresh-job-${index + 1}`,

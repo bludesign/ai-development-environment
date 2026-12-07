@@ -68,6 +68,14 @@ beforeEach(() => {
   Element.prototype.setPointerCapture = vi.fn();
   Element.prototype.releasePointerCapture = vi.fn();
   Element.prototype.scrollIntoView = vi.fn();
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    },
+  );
   navigation.push.mockReset();
   request.mockImplementation(async (query) => {
     const operation = String(query);
@@ -260,6 +268,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
+  vi.unstubAllGlobals();
 });
 
 describe("StartBuildDialog", () => {
@@ -403,13 +412,11 @@ describe("StartBuildDialog", () => {
       const custom = screen.getByRole("button", { name: /^Custom / });
       fireEvent.click(custom);
       let editor = screen.getByRole("region", { name: "Custom build" });
-      const source = within(editor).getAllByRole("combobox")[0]!;
-      await waitFor(() => expect(source.hasAttribute("disabled")).toBe(false));
-      fireEvent.pointerDown(source, {
-        button: 0,
-        ctrlKey: false,
-        pointerType: "mouse",
+      const source = within(editor).getByRole("combobox", {
+        name: "Xcode source",
       });
+      await waitFor(() => expect(source.hasAttribute("disabled")).toBe(false));
+      fireEvent.click(source);
       fireEvent.click(
         await screen.findByRole("option", { name: "Custom.xcworkspace" }),
       );
@@ -967,14 +974,9 @@ describe("StartBuildDialog", () => {
     expect(screen.getByText(/Example Development/)).toBeDefined();
     expect(screen.getByText(/Example Watch Development/)).toBeDefined();
 
-    const certificateField = within(dialog).getByText(
-      "Signing certificate",
-    ).parentElement!;
-    fireEvent.pointerDown(within(certificateField).getByRole("combobox"), {
-      button: 0,
-      ctrlKey: false,
-      pointerType: "mouse",
-    });
+    fireEvent.click(
+      within(dialog).getByRole("combobox", { name: "Signing certificate" }),
+    );
     const apiCertificate = await screen.findByRole("option", {
       name: /Apple Development: Created via API/,
     });
@@ -982,7 +984,6 @@ describe("StartBuildDialog", () => {
     const otherCertificate = screen.getByRole("option", {
       name: /Apple Distribution: Other Team.*May not match selected profiles/,
     });
-    expect(otherCertificate.className).toContain("text-muted-foreground");
     expect(otherCertificate.getAttribute("aria-disabled")).not.toBe("true");
     fireEvent.click(otherCertificate);
 
@@ -997,18 +998,14 @@ describe("StartBuildDialog", () => {
     );
     expect(manualBundleId.className).toContain("[overflow-wrap:anywhere]");
     expect(manualBundleId.parentElement?.className).toContain("min-w-0");
-    const manualBundleCard = manualBundleId.closest(
-      "div.rounded-lg",
-    ) as HTMLElement;
-    fireEvent.pointerDown(within(manualBundleCard).getByRole("combobox"), {
-      button: 0,
-      ctrlKey: false,
-      pointerType: "mouse",
-    });
+    fireEvent.click(
+      within(dialog).getByRole("combobox", {
+        name: "Provisioning profile for com.example.app.MissingExtension",
+      }),
+    );
     const otherProfile = await screen.findByRole("option", {
       name: /Other Enterprise Profile.*May not match this bundle/,
     });
-    expect(otherProfile.className).toContain("text-muted-foreground");
     expect(otherProfile.getAttribute("aria-disabled")).not.toBe("true");
     fireEvent.click(otherProfile);
 

@@ -5,6 +5,7 @@ import { Hammer, Plus, RefreshCw, Settings2, Trash2 } from "lucide-react";
 import { useLocale, useTranslations } from "next-intl";
 import { useCallback, useEffect, useRef, useState } from "react";
 
+import { SearchableSelect } from "@/components/common/searchable-select";
 import { ConfirmationDialog } from "@/components/confirmation-dialog";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -935,6 +936,18 @@ export function BuildConfigurationDialog({
     }
   };
 
+  const metadataOptions = (options: string[], selected: string) => [
+    ...(selected && !options.includes(selected)
+      ? [
+          {
+            value: selected,
+            label: `${selected} · ${t("savedValueUnavailable")}`,
+          },
+        ]
+      : []),
+    ...options.map((value) => ({ value, label: value })),
+  ];
+
   const title = platformEditor
     ? t("editPlatformSettings", { platform: platformLabel(platformEditor) })
     : onCustom
@@ -1095,95 +1108,69 @@ export function BuildConfigurationDialog({
                 </div>
               )}
             </div>
-            <Select
+            <SearchableSelect
+              ariaLabel={t("source")}
               disabled={loadingSources || inspecting}
+              emptyMessage={t("noMatchingOptions")}
               onValueChange={(value) => {
+                if (value === sourcePath) return;
                 const candidate = sources.find(
                   (source) => source.relativePath === value,
                 );
                 if (candidate) void inspect(candidate);
               }}
+              options={sources.map(({ kind, relativePath }) => ({
+                value: relativePath,
+                label: relativePath,
+                keywords: kind,
+              }))}
+              placeholder={
+                loadingSources ? t("loadingSources") : t("selectSource")
+              }
+              searchPlaceholder={t("searchSources")}
               value={
                 sources.some((source) => source.relativePath === sourcePath)
                   ? sourcePath
                   : ""
               }
-            >
-              <SelectTrigger>
-                <SelectValue
-                  placeholder={
-                    loadingSources ? t("loadingSources") : t("selectSource")
-                  }
-                />
-              </SelectTrigger>
-              <SelectContent>
-                {sources.map((source) => (
-                  <SelectItem
-                    key={source.relativePath}
-                    value={source.relativePath}
-                  >
-                    {source.relativePath}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+            />
             {inspection && (
               <div className="grid gap-4 sm:grid-cols-2">
                 <div className="space-y-2">
                   <Label>{t("scheme")}</Label>
-                  <Select
+                  <SearchableSelect
+                    ariaLabel={t("scheme")}
+                    emptyMessage={t("noMatchingOptions")}
                     onValueChange={(value) => {
+                      if (value === scheme) return;
                       setScheme(value);
                       void inspect(inspection.source, value);
                     }}
+                    options={metadataOptions(inspection.schemes, scheme)}
+                    placeholder={t("scheme")}
+                    searchPlaceholder={t("searchSchemes")}
                     value={scheme}
-                  >
-                    <SelectTrigger aria-label={t("scheme")}>
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {scheme && !inspection.schemes.includes(scheme) && (
-                        <SelectItem value={scheme}>
-                          {scheme} · {t("savedValueUnavailable")}
-                        </SelectItem>
-                      )}
-                      {inspection.schemes.map((value) => (
-                        <SelectItem key={value} value={value}>
-                          {value}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
+                  />
                 </div>
                 <div className="space-y-2">
                   <Label>{t("configuration")}</Label>
-                  <Select
+                  <SearchableSelect
+                    ariaLabel={t("configuration")}
+                    emptyMessage={t("noMatchingOptions")}
                     onValueChange={(value) => {
+                      if (value === buildConfiguration) return;
                       setBuildConfiguration(value);
                       if (platformEditor)
                         void inspect(inspection.source, scheme, value);
                     }}
+                    options={metadataOptions(
+                      inspection.configurations,
+                      buildConfiguration,
+                    )}
+                    placeholder={t("configuration")}
+                    searchPlaceholder={t("searchConfigurations")}
                     value={buildConfiguration}
-                  >
-                    <SelectTrigger>
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {buildConfiguration &&
-                        !inspection.configurations.includes(
-                          buildConfiguration,
-                        ) && (
-                          <SelectItem value={buildConfiguration}>
-                            {buildConfiguration} · {t("savedValueUnavailable")}
-                          </SelectItem>
-                        )}
-                      {inspection.configurations.map((value) => (
-                        <SelectItem key={value} value={value}>
-                          {value}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
+                  />
                 </div>
               </div>
             )}
@@ -1258,27 +1245,24 @@ export function BuildConfigurationDialog({
         ) && (
           <div className="space-y-2">
             <Label>{t("testPlan")}</Label>
-            <Select onValueChange={setTestPlan} value={testPlan}>
-              <SelectTrigger>
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="__SCHEME_DEFAULT__">
-                  {t("schemeDefaultTestPlan")}
-                </SelectItem>
-                {testPlan !== "__SCHEME_DEFAULT__" &&
-                  !inspection?.testPlans.includes(testPlan) && (
-                    <SelectItem value={testPlan}>
-                      {testPlan} · {t("savedValueUnavailable")}
-                    </SelectItem>
-                  )}
-                {inspection?.testPlans.map((value) => (
-                  <SelectItem key={value} value={value}>
-                    {value}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+            <SearchableSelect
+              ariaLabel={t("testPlan")}
+              emptyMessage={t("noMatchingOptions")}
+              onValueChange={setTestPlan}
+              options={[
+                {
+                  value: "__SCHEME_DEFAULT__",
+                  label: t("schemeDefaultTestPlan"),
+                },
+                ...metadataOptions(
+                  inspection?.testPlans ?? [],
+                  testPlan === "__SCHEME_DEFAULT__" ? "" : testPlan,
+                ),
+              ]}
+              placeholder={t("testPlan")}
+              searchPlaceholder={t("searchTestPlans")}
+              value={testPlan}
+            />
           </div>
         )}
         <details className="rounded-xl border p-3">

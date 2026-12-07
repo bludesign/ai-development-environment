@@ -20,6 +20,14 @@ const request = vi.mocked(controlPlaneRequest);
 const now = new Date().toISOString();
 
 beforeEach(() => {
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    },
+  );
   Element.prototype.hasPointerCapture = vi.fn(() => false);
   Element.prototype.setPointerCapture = vi.fn();
   Element.prototype.releasePointerCapture = vi.fn();
@@ -98,6 +106,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
+  vi.unstubAllGlobals();
 });
 
 describe("iOS project source card", () => {
@@ -187,14 +196,19 @@ describe("iOS project source card", () => {
         expect.anything(),
       ),
     );
-    const selects = within(dialog).getAllByRole("combobox");
-    fireEvent.click(selects[1]!);
-    expect(
-      await screen.findAllByText("RemovedScheme · saved value unavailable"),
-    ).toHaveLength(2);
-    fireEvent.keyDown(document.activeElement ?? document.body, {
-      key: "Escape",
+    const scheme = within(dialog).getByRole("combobox", { name: "Scheme" });
+    fireEvent.click(scheme);
+    const search = await screen.findByRole("combobox", {
+      name: /search schemes/i,
     });
+    fireEvent.change(search, { target: { value: "Removed" } });
+    expect(
+      await screen.findByRole("option", {
+        name: "RemovedScheme · saved value unavailable",
+      }),
+    ).toBeDefined();
+    expect(screen.queryByRole("option", { name: "CurrentScheme" })).toBeNull();
+    fireEvent.keyDown(search, { key: "Escape" });
 
     fireEvent.click(within(dialog).getByRole("button", { name: "Reparse" }));
     expect(
@@ -202,10 +216,7 @@ describe("iOS project source card", () => {
     ).toBeDefined();
     expect(within(dialog).getByText("stale metadata")).toBeDefined();
     expect(within(dialog).getByText("Error")).toBeDefined();
-    expect(
-      (within(dialog).getAllByRole("combobox")[1] as HTMLButtonElement)
-        .textContent,
-    ).toContain("RemovedScheme");
+    expect(scheme.textContent).toContain("RemovedScheme");
     fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   });
