@@ -14,7 +14,8 @@ import {
 } from "@/services/auth";
 
 export const runtime = "nodejs";
-export const maxDuration = 180;
+// Xcode source parsing can wait up to 320 seconds for the agent result.
+export const maxDuration = 360;
 
 let handler: ((request: NextRequest) => Promise<Response>) | null = null;
 const requestContext = new AsyncLocalStorage<GraphQLContext>();

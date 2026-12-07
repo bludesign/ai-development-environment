@@ -15,7 +15,8 @@ import {
 import type { ToolInvocationContext, McpToolSnapshot } from "@/services/tools";
 
 export const runtime = "nodejs";
-export const maxDuration = 180;
+// The Xcode source tools can wait up to 320 seconds for the agent result.
+export const maxDuration = 360;
 
 async function handle(request: Request): Promise<Response> {
   const url = new URL(request.url);

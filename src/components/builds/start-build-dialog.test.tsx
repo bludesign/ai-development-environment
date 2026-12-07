@@ -1036,6 +1036,7 @@ describe("StartBuildDialog", () => {
             configuration: "Debug",
           }),
         }),
+        { timeoutMs: 350_000 },
       ),
     );
 
@@ -1394,12 +1395,14 @@ describe("StartBuildDialog", () => {
             configuration: "Release",
           }),
         },
+        { timeoutMs: 350_000 },
       ),
     );
-    expect(request).not.toHaveBeenCalledWith(
-      expect.stringContaining("mutation ReparseStartBuild"),
-      expect.anything(),
-    );
+    expect(
+      request.mock.calls.some(([query]) =>
+        String(query).includes("mutation ReparseStartBuild"),
+      ),
+    ).toBe(false);
   });
 
   test("persists the reparse of a shared iOS source", async () => {
@@ -1417,6 +1420,7 @@ describe("StartBuildDialog", () => {
           worktreeId: "worktree-1",
           requestId: expect.any(String),
         },
+        { timeoutMs: 350_000 },
       ),
     );
   });

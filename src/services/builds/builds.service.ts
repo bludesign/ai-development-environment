@@ -2,6 +2,10 @@ import { SETTLED_AGENT_JOB_WHERE } from "@/services/agent-control/job-cleanup";
 import { serverUrlSettingsService } from "@/services/server-urls/server-urls.service";
 import type { ServerUrlKind } from "@/lib/server-urls";
 import { BUILD_ENDPOINT_PATHS } from "@ai-development-environment/agent-contract/builds";
+import {
+  BUILD_SOURCE_PARSE_JOB_TIMEOUT_SECONDS,
+  BUILD_SOURCE_PARSE_WAIT_MS,
+} from "@/lib/build-source-parse-timeouts";
 import { filterAsyncIterator } from "@/lib/filter-async-iterator";
 import { createHash, randomUUID } from "node:crypto";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
@@ -2165,11 +2169,13 @@ export class BuildsService {
         scheme: configuration.scheme,
       },
       idempotencyKey: `ios:source:parse:${requestId}:${configuration.id}:${worktree.id}`,
-      timeoutSeconds: 120,
+      timeoutSeconds: BUILD_SOURCE_PARSE_JOB_TIMEOUT_SECONDS,
       visibility: "SYSTEM",
     });
     try {
-      const result = this.result(await this.waitForJob(job.id));
+      const result = this.result(
+        await this.waitForJob(job.id, BUILD_SOURCE_PARSE_WAIT_MS),
+      );
       const schemes = stringArray(result.schemes);
       const configurations = stringArray(result.configurations);
       const valid =
@@ -2258,11 +2264,13 @@ export class BuildsService {
         ...(input.platform ? { platform: input.platform } : {}),
       },
       idempotencyKey: `ios:source:inspect:${input.requestId}:${worktree.id}:${source.relativePath}:${input.scheme ?? ""}:${input.configuration ?? ""}:${input.platform ?? ""}`,
-      timeoutSeconds: 120,
+      timeoutSeconds: BUILD_SOURCE_PARSE_JOB_TIMEOUT_SECONDS,
       visibility: "SYSTEM",
     });
     try {
-      const result = this.result(await this.waitForJob(job.id));
+      const result = this.result(
+        await this.waitForJob(job.id, BUILD_SOURCE_PARSE_WAIT_MS),
+      );
       return {
         source,
         schemes: stringArray(result.schemes),

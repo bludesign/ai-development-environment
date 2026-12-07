@@ -19,6 +19,7 @@ import {
   IOS_DEPLOY_JOB_KIND,
   IOS_REMOTE_DEPLOY_JOB_KIND,
   IOS_RUN_DESTINATIONS_JOB_KIND,
+  IOS_SOURCE_PARSE_JOB_KIND,
   XCODE_MULTIPLATFORM_BUILD_CAPABILITY,
   parseAndroidBuildPayload,
   parseBuildJobPayload,
@@ -30,6 +31,7 @@ import {
   BUILDS_CHANGED_TOPIC,
   SIDEBAR_STATUS_CHANGED_TOPIC,
   agentEventBus,
+  agentJobChangedTopic,
   buildLogChunkTopic,
   buildTopic,
   type AgentControlService,
@@ -140,6 +142,75 @@ describe("BuildsService", () => {
     vi.clearAllMocks();
     cachedArtifact.mockResolvedValue(null);
   });
+
+  test.each([
+    {
+      operation: "source inspection",
+      run: (service: BuildsService) =>
+        service.inspectSource({
+          worktreeId: "worktree-1",
+          sourceKind: "WORKSPACE",
+          sourcePath: "App.xcworkspace",
+          requestId: "inspect-request",
+        }),
+      expected: { schemes: ["App"], configurations: ["Debug"] },
+    },
+    {
+      operation: "saved configuration reparse",
+      run: (service: BuildsService) =>
+        service.reparse("configuration-1", "worktree-1", "reparse-request"),
+      expected: { status: "VALID", schemesJson: '["App"]' },
+    },
+  ])(
+    "lets $operation finish at the five-minute agent deadline",
+    async ({ run, expected }) => {
+      vi.useFakeTimers();
+      try {
+        const checkout = worktree();
+        checkout.codebase.agent.capabilitiesJson = JSON.stringify([
+          IOS_SOURCE_PARSE_JOB_KIND,
+        ]);
+        getPrismaClient.mockResolvedValue({
+          worktree: { findUnique: vi.fn().mockResolvedValue(checkout) },
+          buildConfiguration: {
+            findUnique: vi.fn().mockResolvedValue(configuration()),
+          },
+          buildSourceObservation: {
+            findUnique: vi.fn().mockResolvedValue(null),
+            upsert: vi.fn().mockResolvedValue({}),
+            update: vi.fn(async ({ data }) => data),
+          },
+          agentJob: { deleteMany: vi.fn().mockResolvedValue({ count: 1 }) },
+        });
+        const getJob = vi.fn().mockResolvedValue({ status: "RUNNING" });
+        const agentControl = Object.assign(control(), { getJob });
+        const pending = run(new BuildsService(agentControl)).catch(
+          (error: unknown) => error,
+        );
+
+        await vi.advanceTimersByTimeAsync(300_000);
+        getJob.mockResolvedValue({
+          status: "SUCCEEDED",
+          resultJson: JSON.stringify({
+            schemes: ["App"],
+            configurations: ["Debug"],
+          }),
+        });
+        agentEventBus.publish(agentJobChangedTopic("job-1"), {});
+
+        expect(await pending).toMatchObject(expected);
+        expect(agentControl.createJob).toHaveBeenCalledWith(
+          expect.objectContaining({
+            kind: IOS_SOURCE_PARSE_JOB_KIND,
+            timeoutSeconds: 300,
+          }),
+        );
+        expect(agentControl.cancelJob).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
 
   test("updates the shared iOS project destination default and rejects non-device destinations", async () => {
     const update = vi.fn().mockResolvedValue({ repositoryId: "repository-1" });

@@ -39,6 +39,7 @@ import {
 import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import { createClientId } from "@/lib/browser-utils";
+import { BUILD_SOURCE_PARSE_REQUEST_OPTIONS } from "@/lib/build-source-parse-timeouts";
 import { controlPlaneRequest } from "@/lib/control-plane-client";
 import { formatDateValue } from "@/lib/date-format";
 
@@ -201,6 +202,7 @@ export function IosProjectSection({
           worktreeId,
           requestId: createClientId(),
         },
+        BUILD_SOURCE_PARSE_REQUEST_OPTIONS,
       );
       await load();
     } catch (value) {
@@ -744,6 +746,7 @@ export function BuildConfigurationDialog({
             requestId: createClientId(),
           },
         },
+        BUILD_SOURCE_PARSE_REQUEST_OPTIONS,
       );
       if (request !== inspectionRequest.current) return;
       setInspection(data.inspectBuildSource);
@@ -823,6 +826,7 @@ export function BuildConfigurationDialog({
           requestId: createClientId(),
         },
       },
+      BUILD_SOURCE_PARSE_REQUEST_OPTIONS,
     );
     return data.inspectBuildSource.signingRequirements;
   };
@@ -926,6 +930,7 @@ export function BuildConfigurationDialog({
           worktreeId,
           requestId: createClientId(),
         },
+        BUILD_SOURCE_PARSE_REQUEST_OPTIONS,
       );
       await onSaved();
       onOpenChange(false);

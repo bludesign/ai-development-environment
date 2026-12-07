@@ -67,6 +67,7 @@ import { AndroidStartBuildDialog } from "./android-start-build-dialog";
 import { Textarea } from "@/components/ui/textarea";
 import { Link } from "@/i18n/navigation";
 import { createClientId } from "@/lib/browser-utils";
+import { BUILD_SOURCE_PARSE_REQUEST_OPTIONS } from "@/lib/build-source-parse-timeouts";
 import { controlPlaneRequest } from "@/lib/control-plane-client";
 import { formatDateValue } from "@/lib/date-format";
 import { cn } from "@/lib/utils";
@@ -774,6 +775,7 @@ function StartBuildDialog({
               requestId: createClientId(),
             },
           },
+          BUILD_SOURCE_PARSE_REQUEST_OPTIONS,
         );
         const parsed = data.inspectBuildSource;
         const supported =
@@ -805,6 +807,7 @@ function StartBuildDialog({
             worktreeId,
             requestId: createClientId(),
           },
+          BUILD_SOURCE_PARSE_REQUEST_OPTIONS,
         );
         nextObservation = parsed.reparseBuildConfiguration;
       }
@@ -850,6 +853,7 @@ function StartBuildDialog({
           requestId: createClientId(),
         },
       },
+      BUILD_SOURCE_PARSE_REQUEST_OPTIONS,
     );
     return data.inspectBuildSource.signingRequirements;
   };

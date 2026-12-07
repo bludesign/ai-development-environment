@@ -1,4 +1,5 @@
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -105,6 +106,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.clearAllMocks();
   vi.unstubAllGlobals();
 });
@@ -221,6 +223,47 @@ describe("iOS project source card", () => {
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   });
 
+  test("waits for a slow Xcode parse in the edit dialog", async () => {
+    const { controlPlaneRequest: actualRequest } = await vi.importActual<
+      typeof import("@/lib/control-plane-client")
+    >("@/lib/control-plane-client");
+    const original = request.getMockImplementation()!;
+    request.mockImplementation((query, variables, options) =>
+      query.includes("mutation InspectBuildSource")
+        ? actualRequest(query, variables, options)
+        : original(query, variables, options),
+    );
+    vi.stubGlobal("fetch", async (_url: string, { signal }: RequestInit) => {
+      await new Promise<void>((resolve) => setTimeout(resolve, 320_000));
+      signal?.throwIfAborted();
+      return Response.json({
+        data: {
+          inspectBuildSource: {
+            source: { kind: "WORKSPACE", relativePath: "App.xcworkspace" },
+            schemes: ["RemovedScheme"],
+            configurations: ["LegacyDebug"],
+            testPlans: ["TestPlan"],
+          },
+        },
+      });
+    });
+
+    render(<IosProjectSection codebaseId="codebase-1" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    const reparse = dialog.getByRole<HTMLButtonElement>("button", {
+      name: "Reparse",
+    });
+
+    vi.useFakeTimers();
+    fireEvent.click(reparse);
+    expect(reparse.disabled).toBe(true);
+    await act(() => vi.advanceTimersByTimeAsync(320_000));
+
+    expect(dialog.getByText("Valid")).toBeDefined();
+    expect(reparse.disabled).toBe(false);
+  });
+
   test("saves a tvOS scheme override independently of the shared scheme", async () => {
     const original = request.getMockImplementation()!;
     request.mockImplementation(async (query, variables) => {
@@ -273,6 +316,15 @@ describe("iOS project source card", () => {
           }),
         },
       ),
+    );
+    expect(request).toHaveBeenCalledWith(
+      expect.stringContaining("mutation ReparseSavedBuildConfiguration"),
+      {
+        configurationId: "configuration-1",
+        worktreeId: "worktree-1",
+        requestId: expect.any(String),
+      },
+      { timeoutMs: 350_000 },
     );
   });
 });
