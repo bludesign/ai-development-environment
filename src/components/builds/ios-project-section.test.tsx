@@ -1,4 +1,5 @@
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -20,6 +21,14 @@ const request = vi.mocked(controlPlaneRequest);
 const now = new Date().toISOString();
 
 beforeEach(() => {
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    },
+  );
   Element.prototype.hasPointerCapture = vi.fn(() => false);
   Element.prototype.setPointerCapture = vi.fn();
   Element.prototype.releasePointerCapture = vi.fn();
@@ -50,7 +59,7 @@ beforeEach(() => {
                 id: "observation-1",
                 scopeKey: "worktree:worktree-1",
                 status: "ERROR",
-                schemes: ["CurrentScheme"],
+                schemes: ["CurrentScheme", "NextScheme", "LatestScheme"],
                 configurations: ["Debug", "Release"],
                 testPlans: ["TestPlan"],
                 error: "Scheme was removed",
@@ -97,7 +106,9 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.clearAllMocks();
+  vi.unstubAllGlobals();
 });
 
 describe("iOS project source card", () => {
@@ -187,14 +198,19 @@ describe("iOS project source card", () => {
         expect.anything(),
       ),
     );
-    const selects = within(dialog).getAllByRole("combobox");
-    fireEvent.click(selects[1]!);
-    expect(
-      await screen.findAllByText("RemovedScheme · saved value unavailable"),
-    ).toHaveLength(2);
-    fireEvent.keyDown(document.activeElement ?? document.body, {
-      key: "Escape",
+    const scheme = within(dialog).getByRole("combobox", { name: "Scheme" });
+    fireEvent.click(scheme);
+    const search = await screen.findByRole("combobox", {
+      name: /search schemes/i,
     });
+    fireEvent.change(search, { target: { value: "Removed" } });
+    expect(
+      await screen.findByRole("option", {
+        name: "RemovedScheme · saved value unavailable",
+      }),
+    ).toBeDefined();
+    expect(screen.queryByRole("option", { name: "CurrentScheme" })).toBeNull();
+    fireEvent.keyDown(search, { key: "Escape" });
 
     fireEvent.click(within(dialog).getByRole("button", { name: "Reparse" }));
     expect(
@@ -202,12 +218,128 @@ describe("iOS project source card", () => {
     ).toBeDefined();
     expect(within(dialog).getByText("stale metadata")).toBeDefined();
     expect(within(dialog).getByText("Error")).toBeDefined();
-    expect(
-      (within(dialog).getAllByRole("combobox")[1] as HTMLButtonElement)
-        .textContent,
-    ).toContain("RemovedScheme");
+    expect(scheme.textContent).toContain("RemovedScheme");
     fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
+  test("waits for a slow Xcode parse in the edit dialog", async () => {
+    const { controlPlaneRequest: actualRequest } = await vi.importActual<
+      typeof import("@/lib/control-plane-client")
+    >("@/lib/control-plane-client");
+    const original = request.getMockImplementation()!;
+    request.mockImplementation((query, variables, options) =>
+      query.includes("mutation InspectBuildSource")
+        ? actualRequest(query, variables, options)
+        : original(query, variables, options),
+    );
+    vi.stubGlobal("fetch", async (_url: string, { signal }: RequestInit) => {
+      await new Promise<void>((resolve) => setTimeout(resolve, 320_000));
+      signal?.throwIfAborted();
+      return Response.json({
+        data: {
+          inspectBuildSource: {
+            source: { kind: "WORKSPACE", relativePath: "App.xcworkspace" },
+            schemes: ["RemovedScheme"],
+            configurations: ["LegacyDebug"],
+            testPlans: ["TestPlan"],
+          },
+        },
+      });
+    });
+
+    render(<IosProjectSection codebaseId="codebase-1" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    const reparse = dialog.getByRole<HTMLButtonElement>("button", {
+      name: "Reparse",
+    });
+
+    vi.useFakeTimers();
+    fireEvent.click(reparse);
+    expect(reparse.disabled).toBe(true);
+    await act(() => vi.advanceTimersByTimeAsync(320_000));
+
+    expect(dialog.getByText("Valid")).toBeDefined();
+    expect(reparse.disabled).toBe(false);
+  });
+
+  test.each([
+    {
+      name: "inspects only the latest pending scheme after an in-flight parse",
+      close: false,
+    },
+    {
+      name: "discards pending scheme inspections when the editor closes",
+      close: true,
+    },
+  ])("$name", async ({ close }) => {
+    const original = request.getMockImplementation()!;
+    const first = Promise.withResolvers();
+    const latest = Promise.withResolvers();
+    const inspect = vi
+      .fn<(input: unknown) => Promise<unknown>>()
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(latest.promise);
+    request.mockImplementation((query, variables, options) =>
+      query.includes("mutation InspectBuildSource")
+        ? (inspect(variables?.input) as never)
+        : original(query, variables, options),
+    );
+
+    render(<IosProjectSection codebaseId="codebase-1" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    const scheme = dialog.getByRole("combobox", { name: "Scheme" });
+    const reparse = dialog.getByRole<HTMLButtonElement>("button", {
+      name: "Reparse",
+    });
+    for (const name of ["CurrentScheme", "NextScheme", "LatestScheme"]) {
+      fireEvent.click(scheme);
+      fireEvent.click(await screen.findByRole("option", { name }));
+    }
+
+    expect(inspect).toHaveBeenCalledTimes(1);
+    expect(inspect).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({ scheme: "CurrentScheme" }),
+    );
+    expect(reparse.disabled).toBe(true);
+
+    const metadata = {
+      source: { kind: "WORKSPACE", relativePath: "App.xcworkspace" },
+      configurations: ["LegacyDebug"],
+      testPlans: ["TestPlan"],
+    };
+    if (close) {
+      fireEvent.click(dialog.getByRole("button", { name: "Cancel" }));
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    }
+    await act(async () => {
+      first.resolve({
+        inspectBuildSource: { ...metadata, schemes: ["CurrentScheme"] },
+      });
+    });
+    if (close) {
+      expect(inspect).toHaveBeenCalledTimes(1);
+      return;
+    }
+    expect(inspect).toHaveBeenCalledTimes(2);
+    expect(inspect).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({ scheme: "LatestScheme" }),
+    );
+    expect(scheme.textContent).toBe("LatestScheme");
+    expect(dialog.getByText("Error")).toBeDefined();
+    expect(reparse.disabled).toBe(true);
+
+    await act(async () => {
+      latest.resolve({
+        inspectBuildSource: { ...metadata, schemes: ["LatestScheme"] },
+      });
+    });
+    expect(dialog.getByText("Valid")).toBeDefined();
+    expect(reparse.disabled).toBe(false);
   });
 
   test("saves a tvOS scheme override independently of the shared scheme", async () => {
@@ -262,6 +394,15 @@ describe("iOS project source card", () => {
           }),
         },
       ),
+    );
+    expect(request).toHaveBeenCalledWith(
+      expect.stringContaining("mutation ReparseSavedBuildConfiguration"),
+      {
+        configurationId: "configuration-1",
+        worktreeId: "worktree-1",
+        requestId: expect.any(String),
+      },
+      { timeoutMs: 350_000 },
     );
   });
 });

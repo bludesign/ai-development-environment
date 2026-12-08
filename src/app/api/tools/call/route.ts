@@ -6,7 +6,8 @@ import { authorizeToolRequest } from "@/services/tools";
 import { commandPortConflictDetails } from "@/services/tools/tool-call-errors";
 
 export const runtime = "nodejs";
-export const maxDuration = 180;
+// The Xcode source tools can wait up to 320 seconds for the agent result.
+export const maxDuration = 360;
 
 const inputSchema = z.object({
   groupId: z.string().min(1),

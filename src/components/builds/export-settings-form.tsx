@@ -11,6 +11,7 @@ import { Plus, RefreshCw, ScanSearch, Trash2 } from "lucide-react";
 import { useLocale, useTranslations } from "next-intl";
 import { useCallback, useEffect, useId, useMemo, useState } from "react";
 
+import { SearchableSelect } from "@/components/common/searchable-select";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -590,24 +591,19 @@ export function ExportSettingsForm({
         <div className="space-y-2">
           <Label>{t("developmentTeam")}</Label>
           {teams.length ? (
-            <Select
+            <SearchableSelect
+              ariaLabel={t("developmentTeam")}
               disabled={disabled}
+              emptyMessage={t("noMatchingOptions")}
               onValueChange={(next) => update("teamId", next)}
+              options={teams.map((team) => ({ value: team, label: team }))}
+              placeholder={t("selectTeam")}
+              searchPlaceholder={t("searchTeams")}
               value={value.teamId ?? ""}
-            >
-              <SelectTrigger>
-                <SelectValue placeholder="ABCDE12345" />
-              </SelectTrigger>
-              <SelectContent>
-                {teams.map((team) => (
-                  <SelectItem key={team} value={team}>
-                    {team}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+            />
           ) : (
             <Input
+              aria-label={t("developmentTeam")}
               disabled={disabled}
               onChange={(event) => update("teamId", event.target.value || null)}
               placeholder="ABCDE12345"
@@ -619,44 +615,40 @@ export function ExportSettingsForm({
       <div className="space-y-2 sm:col-span-2">
         <Label>{t("signingCertificate")}</Label>
         {inventory?.certificates.length ? (
-          <Select
+          <SearchableSelect
+            ariaLabel={t("signingCertificate")}
             disabled={disabled}
+            emptyMessage={t("noMatchingOptions")}
             onValueChange={(next) =>
               update("signingCertificate", next === "AUTOMATIC" ? null : next)
             }
+            options={[
+              { value: "AUTOMATIC", label: t("certificateAutomatic") },
+              ...(value.signingCertificate && !selectedCertificateAvailable
+                ? [
+                    {
+                      value: value.signingCertificate,
+                      label: `${value.signingCertificate} · ${t("savedValueUnavailable")}`,
+                    },
+                  ]
+                : []),
+              ...availableCertificates.map((certificate) => ({
+                value: certificate.sha1,
+                label: `${certificate.name} · ${certificate.sha1.slice(0, 10)}…`,
+                description: certificateIsRecommended(certificate)
+                  ? undefined
+                  : t("certificateMayNotMatch"),
+                keywords: certificate.teamId ?? undefined,
+              })),
+            ]}
+            placeholder={t("certificateAutomatic")}
+            searchPlaceholder={t("searchCertificates")}
+            showSelectedDetails
             value={value.signingCertificate ?? "AUTOMATIC"}
-          >
-            <SelectTrigger className="w-full min-w-0">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="AUTOMATIC">
-                {t("certificateAutomatic")}
-              </SelectItem>
-              {value.signingCertificate && !selectedCertificateAvailable && (
-                <SelectItem value={value.signingCertificate}>
-                  {value.signingCertificate} · {t("savedValueUnavailable")}
-                </SelectItem>
-              )}
-              {availableCertificates.map((certificate) => (
-                <SelectItem
-                  className={
-                    certificateIsRecommended(certificate)
-                      ? undefined
-                      : "text-muted-foreground"
-                  }
-                  key={certificate.sha1}
-                  value={certificate.sha1}
-                >
-                  {certificate.name} · {certificate.sha1.slice(0, 10)}…
-                  {!certificateIsRecommended(certificate) &&
-                    ` · ${t("certificateMayNotMatch")}`}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
+          />
         ) : (
           <Input
+            aria-label={t("signingCertificate")}
             disabled={disabled}
             onChange={(event) =>
               update("signingCertificate", event.target.value || null)
@@ -836,42 +828,41 @@ export function ExportSettingsForm({
                     </Button>
                   )}
                 </div>
-                <Select
+                <SearchableSelect
+                  ariaLabel={t("profileForBundle", {
+                    bundleId: requirement.bundleId,
+                  })}
                   disabled={disabled || !inventory}
+                  emptyMessage={t("noMatchingOptions")}
                   onValueChange={(profileId) =>
                     update("provisioningProfiles", {
                       ...value.provisioningProfiles,
                       [requirement.bundleId]: profileId,
                     })
                   }
+                  options={[
+                    ...(selected && !selectedAvailable
+                      ? [
+                          {
+                            value: selected,
+                            label: `${selected} · ${t("savedValueUnavailable")}`,
+                          },
+                        ]
+                      : []),
+                    ...profiles.map((profile) => ({
+                      value: profile.uuid,
+                      label: profileLabel(profile),
+                      description: candidateIds.has(profile.uuid)
+                        ? undefined
+                        : t("profileMayNotMatch"),
+                      keywords: [profile.bundleId, profile.teamId].join(" "),
+                    })),
+                  ]}
+                  placeholder={t("selectProfile")}
+                  searchPlaceholder={t("searchProfiles")}
+                  showSelectedDetails
                   value={selected}
-                >
-                  <SelectTrigger className="w-full min-w-0">
-                    <SelectValue placeholder={t("selectProfile")} />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {selected && !selectedAvailable && (
-                      <SelectItem value={selected}>
-                        {selected} · {t("savedValueUnavailable")}
-                      </SelectItem>
-                    )}
-                    {profiles.map((profile) => (
-                      <SelectItem
-                        className={
-                          candidateIds.has(profile.uuid)
-                            ? undefined
-                            : "text-muted-foreground"
-                        }
-                        key={profile.uuid}
-                        value={profile.uuid}
-                      >
-                        {profileLabel(profile)}
-                        {!candidateIds.has(profile.uuid) &&
-                          ` · ${t("profileMayNotMatch")}`}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+                />
                 {!candidates.length && (
                   <p className="mt-1 text-xs text-destructive">
                     {t("noMatchingProfiles")}

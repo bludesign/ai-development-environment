@@ -5,6 +5,7 @@ import { Hammer, Plus, RefreshCw, Settings2, Trash2 } from "lucide-react";
 import { useLocale, useTranslations } from "next-intl";
 import { useCallback, useEffect, useRef, useState } from "react";
 
+import { SearchableSelect } from "@/components/common/searchable-select";
 import { ConfirmationDialog } from "@/components/confirmation-dialog";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -38,6 +39,7 @@ import {
 import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import { createClientId } from "@/lib/browser-utils";
+import { BUILD_SOURCE_PARSE_REQUEST_OPTIONS } from "@/lib/build-source-parse-timeouts";
 import { controlPlaneRequest } from "@/lib/control-plane-client";
 import { formatDateValue } from "@/lib/date-format";
 
@@ -200,6 +202,7 @@ export function IosProjectSection({
           worktreeId,
           requestId: createClientId(),
         },
+        BUILD_SOURCE_PARSE_REQUEST_OPTIONS,
       );
       await load();
     } catch (value) {
@@ -669,8 +672,17 @@ export function BuildConfigurationDialog({
       : "__SCHEME_DEFAULT__",
   );
   const [loadingSources, setLoadingSources] = useState(false);
-  const [inspecting, setInspecting] = useState(false);
-  const inspectionRequest = useRef(0);
+  const [inspectingSource, setInspectingSource] =
+    useState<SourceCandidate | null>(null);
+  const inspectionQueue = useRef<{
+    running: boolean;
+    latest: (() => Promise<void>) | null;
+  }>({ running: false, latest: null });
+  const inspecting = inspectingSource !== null;
+  const switchingSource =
+    inspectingSource !== null &&
+    (inspectingSource.relativePath !== sourcePath ||
+      inspectingSource.kind !== sourceKind);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [platforms, setPlatforms] = useState<BuildPlatformConfiguration[]>(
@@ -708,14 +720,12 @@ export function BuildConfigurationDialog({
     return () => window.clearTimeout(timer);
   }, [discover]);
 
-  const inspect = async (
+  const inspectSource = async (
     candidate: SourceCandidate,
-    selectedScheme?: string,
-    selectedConfiguration = buildConfiguration,
+    selectedScheme: string | undefined,
+    selectedConfiguration: string,
+    isCurrent: () => boolean,
   ) => {
-    const request = ++inspectionRequest.current;
-    setInspecting(true);
-    setError(null);
     try {
       const data = await controlPlaneRequest<{
         inspectBuildSource: SourceInspection;
@@ -743,8 +753,9 @@ export function BuildConfigurationDialog({
             requestId: createClientId(),
           },
         },
+        BUILD_SOURCE_PARSE_REQUEST_OPTIONS,
       );
-      if (request !== inspectionRequest.current) return;
+      if (!isCurrent()) return;
       setInspection(data.inspectBuildSource);
       const supportedPlatforms = data.inspectBuildSource.platforms;
       const unsupported =
@@ -769,29 +780,65 @@ export function BuildConfigurationDialog({
         );
       }
     } catch (value) {
-      if (request !== inspectionRequest.current) return;
+      if (!isCurrent()) return;
       setParseStatus("ERROR");
       setInspectionStale(Boolean(inspection));
       setError(value instanceof Error ? value.message : String(value));
+    }
+  };
+
+  const inspect = async (
+    candidate: SourceCandidate,
+    selectedScheme?: string,
+    selectedConfiguration = buildConfiguration,
+  ) => {
+    const queue = inspectionQueue.current;
+    const run = (): Promise<void> =>
+      inspectSource(
+        candidate,
+        selectedScheme,
+        selectedConfiguration,
+        () => queue.latest === run,
+      );
+    // Replacing the queued inspection also makes the in-flight result stale.
+    queue.latest = run;
+    setInspectingSource(candidate);
+    setError(null);
+    if (queue.running) return;
+
+    queue.running = true;
+    try {
+      while (queue.latest) {
+        const nextInspection: () => Promise<void> = queue.latest;
+        await nextInspection();
+        if (queue.latest === nextInspection) queue.latest = null;
+      }
     } finally {
-      if (request === inspectionRequest.current) setInspecting(false);
+      queue.running = false;
+      setInspectingSource(null);
     }
   };
 
   useEffect(() => {
-    if (!platformEditor || !sourcePath) return;
-    const timer = window.setTimeout(
-      () =>
-        void inspect({ kind: sourceKind, relativePath: sourcePath }, scheme),
-      0,
-    );
+    const queue = inspectionQueue.current;
+    const timer =
+      open && platformEditor && sourcePath
+        ? window.setTimeout(
+            () =>
+              void inspect(
+                { kind: sourceKind, relativePath: sourcePath },
+                scheme,
+              ),
+            0,
+          )
+        : undefined;
     return () => {
       window.clearTimeout(timer);
-      inspectionRequest.current += 1;
+      queue.latest = null;
     };
     // Inspect the inherited source when the platform editor first opens.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [platformEditor]);
+  }, [open, platformEditor, worktreeId]);
 
   const parseSigningRequirements = async () => {
     if (!sourcePath || !scheme || !buildConfiguration) {
@@ -822,6 +869,7 @@ export function BuildConfigurationDialog({
           requestId: createClientId(),
         },
       },
+      BUILD_SOURCE_PARSE_REQUEST_OPTIONS,
     );
     return data.inspectBuildSource.signingRequirements;
   };
@@ -925,6 +973,7 @@ export function BuildConfigurationDialog({
           worktreeId,
           requestId: createClientId(),
         },
+        BUILD_SOURCE_PARSE_REQUEST_OPTIONS,
       );
       await onSaved();
       onOpenChange(false);
@@ -934,6 +983,18 @@ export function BuildConfigurationDialog({
       setBusy(false);
     }
   };
+
+  const metadataOptions = (options: string[], selected: string) => [
+    ...(selected && !options.includes(selected)
+      ? [
+          {
+            value: selected,
+            label: `${selected} · ${t("savedValueUnavailable")}`,
+          },
+        ]
+      : []),
+    ...options.map((value) => ({ value, label: value })),
+  ];
 
   const title = platformEditor
     ? t("editPlatformSettings", { platform: platformLabel(platformEditor) })
@@ -1095,95 +1156,71 @@ export function BuildConfigurationDialog({
                 </div>
               )}
             </div>
-            <Select
+            <SearchableSelect
+              ariaLabel={t("source")}
               disabled={loadingSources || inspecting}
+              emptyMessage={t("noMatchingOptions")}
               onValueChange={(value) => {
+                if (value === sourcePath) return;
                 const candidate = sources.find(
                   (source) => source.relativePath === value,
                 );
                 if (candidate) void inspect(candidate);
               }}
+              options={sources.map(({ kind, relativePath }) => ({
+                value: relativePath,
+                label: relativePath,
+                keywords: kind,
+              }))}
+              placeholder={
+                loadingSources ? t("loadingSources") : t("selectSource")
+              }
+              searchPlaceholder={t("searchSources")}
               value={
                 sources.some((source) => source.relativePath === sourcePath)
                   ? sourcePath
                   : ""
               }
-            >
-              <SelectTrigger>
-                <SelectValue
-                  placeholder={
-                    loadingSources ? t("loadingSources") : t("selectSource")
-                  }
-                />
-              </SelectTrigger>
-              <SelectContent>
-                {sources.map((source) => (
-                  <SelectItem
-                    key={source.relativePath}
-                    value={source.relativePath}
-                  >
-                    {source.relativePath}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+            />
             {inspection && (
               <div className="grid gap-4 sm:grid-cols-2">
                 <div className="space-y-2">
                   <Label>{t("scheme")}</Label>
-                  <Select
+                  <SearchableSelect
+                    ariaLabel={t("scheme")}
+                    disabled={switchingSource}
+                    emptyMessage={t("noMatchingOptions")}
                     onValueChange={(value) => {
+                      if (value === scheme) return;
                       setScheme(value);
                       void inspect(inspection.source, value);
                     }}
+                    options={metadataOptions(inspection.schemes, scheme)}
+                    placeholder={t("scheme")}
+                    searchPlaceholder={t("searchSchemes")}
                     value={scheme}
-                  >
-                    <SelectTrigger aria-label={t("scheme")}>
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {scheme && !inspection.schemes.includes(scheme) && (
-                        <SelectItem value={scheme}>
-                          {scheme} · {t("savedValueUnavailable")}
-                        </SelectItem>
-                      )}
-                      {inspection.schemes.map((value) => (
-                        <SelectItem key={value} value={value}>
-                          {value}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
+                  />
                 </div>
                 <div className="space-y-2">
                   <Label>{t("configuration")}</Label>
-                  <Select
+                  <SearchableSelect
+                    ariaLabel={t("configuration")}
+                    disabled={switchingSource}
+                    emptyMessage={t("noMatchingOptions")}
                     onValueChange={(value) => {
+                      if (value === buildConfiguration) return;
                       setBuildConfiguration(value);
                       if (platformEditor)
                         void inspect(inspection.source, scheme, value);
                     }}
+                    options={metadataOptions(
+                      inspection.configurations,
+                      buildConfiguration,
+                    )}
+                    placeholder={t("configuration")}
+                    searchPlaceholder={t("searchConfigurations")}
                     value={buildConfiguration}
-                  >
-                    <SelectTrigger>
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {buildConfiguration &&
-                        !inspection.configurations.includes(
-                          buildConfiguration,
-                        ) && (
-                          <SelectItem value={buildConfiguration}>
-                            {buildConfiguration} · {t("savedValueUnavailable")}
-                          </SelectItem>
-                        )}
-                      {inspection.configurations.map((value) => (
-                        <SelectItem key={value} value={value}>
-                          {value}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
+                  />
                 </div>
               </div>
             )}
@@ -1258,27 +1295,24 @@ export function BuildConfigurationDialog({
         ) && (
           <div className="space-y-2">
             <Label>{t("testPlan")}</Label>
-            <Select onValueChange={setTestPlan} value={testPlan}>
-              <SelectTrigger>
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="__SCHEME_DEFAULT__">
-                  {t("schemeDefaultTestPlan")}
-                </SelectItem>
-                {testPlan !== "__SCHEME_DEFAULT__" &&
-                  !inspection?.testPlans.includes(testPlan) && (
-                    <SelectItem value={testPlan}>
-                      {testPlan} · {t("savedValueUnavailable")}
-                    </SelectItem>
-                  )}
-                {inspection?.testPlans.map((value) => (
-                  <SelectItem key={value} value={value}>
-                    {value}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+            <SearchableSelect
+              ariaLabel={t("testPlan")}
+              emptyMessage={t("noMatchingOptions")}
+              onValueChange={setTestPlan}
+              options={[
+                {
+                  value: "__SCHEME_DEFAULT__",
+                  label: t("schemeDefaultTestPlan"),
+                },
+                ...metadataOptions(
+                  inspection?.testPlans ?? [],
+                  testPlan === "__SCHEME_DEFAULT__" ? "" : testPlan,
+                ),
+              ]}
+              placeholder={t("testPlan")}
+              searchPlaceholder={t("searchTestPlans")}
+              value={testPlan}
+            />
           </div>
         )}
         <details className="rounded-xl border p-3">
