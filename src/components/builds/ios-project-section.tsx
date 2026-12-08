@@ -672,8 +672,17 @@ export function BuildConfigurationDialog({
       : "__SCHEME_DEFAULT__",
   );
   const [loadingSources, setLoadingSources] = useState(false);
-  const [inspecting, setInspecting] = useState(false);
-  const inspectionRequest = useRef(0);
+  const [inspectingSource, setInspectingSource] =
+    useState<SourceCandidate | null>(null);
+  const inspectionQueue = useRef<{
+    running: boolean;
+    latest: (() => Promise<void>) | null;
+  }>({ running: false, latest: null });
+  const inspecting = inspectingSource !== null;
+  const switchingSource =
+    inspectingSource !== null &&
+    (inspectingSource.relativePath !== sourcePath ||
+      inspectingSource.kind !== sourceKind);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [platforms, setPlatforms] = useState<BuildPlatformConfiguration[]>(
@@ -711,14 +720,12 @@ export function BuildConfigurationDialog({
     return () => window.clearTimeout(timer);
   }, [discover]);
 
-  const inspect = async (
+  const inspectSource = async (
     candidate: SourceCandidate,
-    selectedScheme?: string,
-    selectedConfiguration = buildConfiguration,
+    selectedScheme: string | undefined,
+    selectedConfiguration: string,
+    isCurrent: () => boolean,
   ) => {
-    const request = ++inspectionRequest.current;
-    setInspecting(true);
-    setError(null);
     try {
       const data = await controlPlaneRequest<{
         inspectBuildSource: SourceInspection;
@@ -748,7 +755,7 @@ export function BuildConfigurationDialog({
         },
         BUILD_SOURCE_PARSE_REQUEST_OPTIONS,
       );
-      if (request !== inspectionRequest.current) return;
+      if (!isCurrent()) return;
       setInspection(data.inspectBuildSource);
       const supportedPlatforms = data.inspectBuildSource.platforms;
       const unsupported =
@@ -773,29 +780,65 @@ export function BuildConfigurationDialog({
         );
       }
     } catch (value) {
-      if (request !== inspectionRequest.current) return;
+      if (!isCurrent()) return;
       setParseStatus("ERROR");
       setInspectionStale(Boolean(inspection));
       setError(value instanceof Error ? value.message : String(value));
+    }
+  };
+
+  const inspect = async (
+    candidate: SourceCandidate,
+    selectedScheme?: string,
+    selectedConfiguration = buildConfiguration,
+  ) => {
+    const queue = inspectionQueue.current;
+    const run = (): Promise<void> =>
+      inspectSource(
+        candidate,
+        selectedScheme,
+        selectedConfiguration,
+        () => queue.latest === run,
+      );
+    // Replacing the queued inspection also makes the in-flight result stale.
+    queue.latest = run;
+    setInspectingSource(candidate);
+    setError(null);
+    if (queue.running) return;
+
+    queue.running = true;
+    try {
+      while (queue.latest) {
+        const nextInspection: () => Promise<void> = queue.latest;
+        await nextInspection();
+        if (queue.latest === nextInspection) queue.latest = null;
+      }
     } finally {
-      if (request === inspectionRequest.current) setInspecting(false);
+      queue.running = false;
+      setInspectingSource(null);
     }
   };
 
   useEffect(() => {
-    if (!platformEditor || !sourcePath) return;
-    const timer = window.setTimeout(
-      () =>
-        void inspect({ kind: sourceKind, relativePath: sourcePath }, scheme),
-      0,
-    );
+    const queue = inspectionQueue.current;
+    const timer =
+      open && platformEditor && sourcePath
+        ? window.setTimeout(
+            () =>
+              void inspect(
+                { kind: sourceKind, relativePath: sourcePath },
+                scheme,
+              ),
+            0,
+          )
+        : undefined;
     return () => {
       window.clearTimeout(timer);
-      inspectionRequest.current += 1;
+      queue.latest = null;
     };
     // Inspect the inherited source when the platform editor first opens.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [platformEditor]);
+  }, [open, platformEditor, worktreeId]);
 
   const parseSigningRequirements = async () => {
     if (!sourcePath || !scheme || !buildConfiguration) {
@@ -1145,6 +1188,7 @@ export function BuildConfigurationDialog({
                   <Label>{t("scheme")}</Label>
                   <SearchableSelect
                     ariaLabel={t("scheme")}
+                    disabled={switchingSource}
                     emptyMessage={t("noMatchingOptions")}
                     onValueChange={(value) => {
                       if (value === scheme) return;
@@ -1161,6 +1205,7 @@ export function BuildConfigurationDialog({
                   <Label>{t("configuration")}</Label>
                   <SearchableSelect
                     ariaLabel={t("configuration")}
+                    disabled={switchingSource}
                     emptyMessage={t("noMatchingOptions")}
                     onValueChange={(value) => {
                       if (value === buildConfiguration) return;

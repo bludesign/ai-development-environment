@@ -59,7 +59,7 @@ beforeEach(() => {
                 id: "observation-1",
                 scopeKey: "worktree:worktree-1",
                 status: "ERROR",
-                schemes: ["CurrentScheme"],
+                schemes: ["CurrentScheme", "NextScheme", "LatestScheme"],
                 configurations: ["Debug", "Release"],
                 testPlans: ["TestPlan"],
                 error: "Scheme was removed",
@@ -260,6 +260,84 @@ describe("iOS project source card", () => {
     expect(reparse.disabled).toBe(true);
     await act(() => vi.advanceTimersByTimeAsync(320_000));
 
+    expect(dialog.getByText("Valid")).toBeDefined();
+    expect(reparse.disabled).toBe(false);
+  });
+
+  test.each([
+    {
+      name: "inspects only the latest pending scheme after an in-flight parse",
+      close: false,
+    },
+    {
+      name: "discards pending scheme inspections when the editor closes",
+      close: true,
+    },
+  ])("$name", async ({ close }) => {
+    const original = request.getMockImplementation()!;
+    const first = Promise.withResolvers();
+    const latest = Promise.withResolvers();
+    const inspect = vi
+      .fn<(input: unknown) => Promise<unknown>>()
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(latest.promise);
+    request.mockImplementation((query, variables, options) =>
+      query.includes("mutation InspectBuildSource")
+        ? (inspect(variables?.input) as never)
+        : original(query, variables, options),
+    );
+
+    render(<IosProjectSection codebaseId="codebase-1" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    const scheme = dialog.getByRole("combobox", { name: "Scheme" });
+    const reparse = dialog.getByRole<HTMLButtonElement>("button", {
+      name: "Reparse",
+    });
+    for (const name of ["CurrentScheme", "NextScheme", "LatestScheme"]) {
+      fireEvent.click(scheme);
+      fireEvent.click(await screen.findByRole("option", { name }));
+    }
+
+    expect(inspect).toHaveBeenCalledTimes(1);
+    expect(inspect).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({ scheme: "CurrentScheme" }),
+    );
+    expect(reparse.disabled).toBe(true);
+
+    const metadata = {
+      source: { kind: "WORKSPACE", relativePath: "App.xcworkspace" },
+      configurations: ["LegacyDebug"],
+      testPlans: ["TestPlan"],
+    };
+    if (close) {
+      fireEvent.click(dialog.getByRole("button", { name: "Cancel" }));
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    }
+    await act(async () => {
+      first.resolve({
+        inspectBuildSource: { ...metadata, schemes: ["CurrentScheme"] },
+      });
+    });
+    if (close) {
+      expect(inspect).toHaveBeenCalledTimes(1);
+      return;
+    }
+    expect(inspect).toHaveBeenCalledTimes(2);
+    expect(inspect).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({ scheme: "LatestScheme" }),
+    );
+    expect(scheme.textContent).toBe("LatestScheme");
+    expect(dialog.getByText("Error")).toBeDefined();
+    expect(reparse.disabled).toBe(true);
+
+    await act(async () => {
+      latest.resolve({
+        inspectBuildSource: { ...metadata, schemes: ["LatestScheme"] },
+      });
+    });
     expect(dialog.getByText("Valid")).toBeDefined();
     expect(reparse.disabled).toBe(false);
   });
