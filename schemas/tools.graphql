@@ -80,6 +80,8 @@ type ToolCallAudit {
   correlationId: String!
   "The caller associated with this tool call audit."
   caller: String!
+  "The current name of the caller's API key, when available to a signed-in user."
+  apiKeyName: String
   "The source associated with this tool call audit."
   source: String!
   "Identifier of the related group."

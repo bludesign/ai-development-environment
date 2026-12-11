@@ -14,6 +14,94 @@ import type { McpToolSnapshotEntry } from "./types";
 
 afterEach(() => vi.unstubAllGlobals());
 
+describe("tool call audit API key names", () => {
+  function auditRow(id: string, caller: string) {
+    return {
+      id,
+      caller,
+      correlationId: id,
+      source: "MCP",
+      groupId: "builtin:codebases",
+      toolName: "get_codebases",
+      argumentsSha256: "hash",
+      resultStatus: "SUCCEEDED",
+      durationMs: 1,
+      startedAt: new Date(0),
+      finishedAt: new Date(1),
+    };
+  }
+
+  test("looks up each API key ID once and preserves every recorded caller", async () => {
+    const rows = [
+      auditRow("1", "api-key:key-1@192.0.2.1"),
+      auditRow("2", "api-key:key-1@192.0.2.2"),
+      auditRow("3", "api-key:deleted@unknown"),
+      auditRow("4", "api-key:unnamed@unknown"),
+      auditRow("5", "user:user-1@unknown"),
+    ];
+    const findAuditRows = vi.fn().mockResolvedValue(rows);
+    const findApiKeys = vi.fn().mockResolvedValue([
+      { id: "key-1", name: "Build automation" },
+      { id: "unnamed", name: null },
+    ]);
+    getPrismaClient.mockResolvedValue({
+      toolCallAudit: { findMany: findAuditRows },
+      apiKey: { findMany: findApiKeys },
+    });
+
+    const service = new ToolsService({} as never);
+    const audits = await service.toolCallAudits({
+      first: 5,
+      toolName: "get_codebases",
+      resultStatus: "SUCCEEDED",
+      includeApiKeyNames: true,
+    });
+
+    expect(findAuditRows).toHaveBeenCalledWith({
+      where: { toolName: "get_codebases", resultStatus: "SUCCEEDED" },
+      orderBy: { startedAt: "desc" },
+      take: 5,
+    });
+    expect(findApiKeys).toHaveBeenCalledExactlyOnceWith({
+      where: { id: { in: ["key-1", "deleted", "unnamed"] } },
+      select: { id: true, name: true },
+    });
+    expect(audits.map(({ caller }) => caller)).toEqual(
+      rows.map(({ caller }) => caller),
+    );
+    expect(audits.map(({ apiKeyName }) => apiKeyName)).toEqual([
+      "Build automation",
+      "Build automation",
+      null,
+      null,
+      null,
+    ]);
+  });
+
+  test("skips the key lookup without opt-in or API key callers", async () => {
+    const findAuditRows = vi
+      .fn()
+      .mockResolvedValueOnce([auditRow("1", "api-key:key-1@unknown")])
+      .mockResolvedValueOnce([auditRow("2", "user:user-1@unknown")]);
+    const findApiKeys = vi.fn();
+    getPrismaClient.mockResolvedValue({
+      toolCallAudit: { findMany: findAuditRows },
+      apiKey: { findMany: findApiKeys },
+    });
+
+    const service = new ToolsService({} as never);
+    await expect(service.toolCallAudits()).resolves.toMatchObject([
+      { caller: "api-key:key-1@unknown", apiKeyName: null },
+    ]);
+    await expect(
+      service.toolCallAudits({ includeApiKeyNames: true }),
+    ).resolves.toMatchObject([
+      { caller: "user:user-1@unknown", apiKeyName: null },
+    ]);
+    expect(findApiKeys).not.toHaveBeenCalled();
+  });
+});
+
 describe("external MCP configuration", () => {
   test("rejects a managed Session building its own source while allowing sibling and manual builds", async () => {
     getPrismaClient.mockResolvedValue({

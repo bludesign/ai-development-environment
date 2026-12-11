@@ -78,7 +78,12 @@ export const createToolsResolvers = (service: ToolsService) => ({
       context: GraphQLContext,
     ) => {
       requireControlPlane(context);
-      return service.toolCallAudits({ first, toolName, resultStatus });
+      return service.toolCallAudits({
+        first,
+        toolName,
+        resultStatus,
+        includeApiKeyNames: context.principal?.kind === "user",
+      });
     },
   },
   Mutation: {

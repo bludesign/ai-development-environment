@@ -145,6 +145,10 @@ export type ToolCallAuditView = {
   finishedAt: string | null;
 };
 
+export type ToolCallAuditWithApiKeyName = ToolCallAuditView & {
+  apiKeyName: string | null;
+};
+
 export type ToolCatalogGroup = {
   id: string;
   name: string;

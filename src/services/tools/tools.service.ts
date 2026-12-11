@@ -46,7 +46,7 @@ import type {
   McpToolPresetView,
   ToolCatalogGroup,
   ToolCatalogItem,
-  ToolCallAuditView,
+  ToolCallAuditWithApiKeyName,
   McpToolReference,
   McpToolSnapshot,
   McpToolSnapshotEntry,
@@ -338,14 +338,40 @@ export class ToolsService {
     return presets.map(presetView);
   }
 
-  async toolCallAudits(
-    input: {
-      first?: number;
-      toolName?: string | null;
-      resultStatus?: string | null;
-    } = {},
-  ): Promise<ToolCallAuditView[]> {
-    return this.audit.list(input);
+  async toolCallAudits({
+    includeApiKeyNames = false,
+    ...filters
+  }: {
+    first?: number;
+    toolName?: string | null;
+    resultStatus?: string | null;
+    includeApiKeyNames?: boolean;
+  } = {}): Promise<ToolCallAuditWithApiKeyName[]> {
+    const audits = await this.audit.list(filters);
+    const keyIdsByCaller = new Map<string, string>();
+    if (includeApiKeyNames) {
+      for (const { caller } of audits) {
+        const keyId = /^api-key:([^@]+)@/.exec(caller)?.[1];
+        if (keyId) keyIdsByCaller.set(caller, keyId);
+      }
+    }
+
+    const keyNames = new Map<string, string | null>();
+    if (keyIdsByCaller.size > 0) {
+      const prisma = await getPrismaClient();
+      const keys = await prisma.apiKey.findMany({
+        where: { id: { in: [...new Set(keyIdsByCaller.values())] } },
+        select: { id: true, name: true },
+      });
+      for (const { id, name } of keys) {
+        keyNames.set(id, name?.trim() || null);
+      }
+    }
+
+    return audits.map((audit) => ({
+      ...audit,
+      apiKeyName: keyNames.get(keyIdsByCaller.get(audit.caller) ?? "") ?? null,
+    }));
   }
 
   async clearToolCallAudits(): Promise<{ count: number }> {
