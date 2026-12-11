@@ -67,30 +67,51 @@ afterEach(() => {
 
 describe("ToolsPage", () => {
   test("switches to a searchable tool call audit table", async () => {
+    const workflowAudit = {
+      id: "audit-1",
+      correlationId: "correlation-1",
+      caller: "runner-1",
+      apiKeyName: null,
+      source: "WORKFLOW",
+      groupId: "builtin:codebases",
+      toolName: "get_codebase",
+      argumentsSha256:
+        "807074c963aab9d3d09b49b6056652a6b05b1f1e88066dbac57e2a03658be3dc",
+      resultStatus: "SUCCEEDED",
+      durationMs: 42,
+      startedAt: "2026-07-26T12:00:00.000Z",
+      finishedAt: "2026-07-26T12:00:00.042Z",
+    };
+    const namedCaller = "api-key:key-2@192.0.2.10";
+    const deletedCaller = "api-key:deleted-key@192.0.2.11";
     let cleared = false;
     requestMock.mockImplementation(async (query) => {
       if (query.includes("mutation ClearToolCallAudits")) {
         cleared = true;
-        return { clearToolCallAudits: { count: 1 } } as never;
+        return { clearToolCallAudits: { count: 3 } } as never;
       }
       if (query.includes("query ToolCallAudits")) {
         return {
           toolCallAudits: cleared
             ? []
             : [
+                workflowAudit,
                 {
-                  id: "audit-1",
-                  correlationId: "correlation-1",
-                  caller: "runner-1",
-                  source: "WORKFLOW",
-                  groupId: "builtin:codebases",
-                  toolName: "get_codebase",
-                  argumentsSha256:
-                    "807074c963aab9d3d09b49b6056652a6b05b1f1e88066dbac57e2a03658be3dc",
-                  resultStatus: "SUCCEEDED",
-                  durationMs: 42,
-                  startedAt: "2026-07-26T12:00:00.000Z",
-                  finishedAt: "2026-07-26T12:00:00.042Z",
+                  ...workflowAudit,
+                  id: "audit-2",
+                  correlationId: "correlation-2",
+                  caller: namedCaller,
+                  apiKeyName: "Release Automation",
+                  source: "MCP",
+                  toolName: "list_codebases",
+                },
+                {
+                  ...workflowAudit,
+                  id: "audit-3",
+                  correlationId: "correlation-3",
+                  caller: deletedCaller,
+                  source: "MCP",
+                  toolName: "create_codebase",
                 },
               ],
         } as never;
@@ -105,19 +126,37 @@ describe("ToolsPage", () => {
     render(<ToolsPage />);
     fireEvent.click(screen.getByRole("tab", { name: "Audit" }));
 
-    expect(await screen.findByText("get_codebase")).toBeDefined();
-    expect(screen.getByText("Succeeded")).toBeDefined();
-    expect(screen.getByText("Workflow")).toBeDefined();
-    expect(screen.getByText("42 ms")).toBeDefined();
+    const workflowRow = await screen.findByRole("row", {
+      name: /get_codebase/,
+    });
+    expect(within(workflowRow).getByText("Succeeded")).toBeDefined();
+    expect(within(workflowRow).getByText("Workflow")).toBeDefined();
+    expect(within(workflowRow).getByText("42 ms")).toBeDefined();
+    expect(within(workflowRow).getByText("runner-1")).toBeDefined();
     expect(screen.getByTitle("correlation-1")).toBeDefined();
+    expect(screen.getByRole("cell", { name: "Release Automation" })).toBe(
+      screen.getByTitle(namedCaller),
+    );
+    expect(screen.getByRole("cell", { name: deletedCaller })).toBeDefined();
     expect(requestMock).toHaveBeenCalledWith(
       expect.stringContaining("toolCallAudits(first: 200)"),
     );
-
-    fireEvent.change(
-      screen.getByRole("searchbox", { name: "Search tool call audit" }),
-      { target: { value: "no-match" } },
+    expect(requestMock).toHaveBeenCalledWith(
+      expect.stringContaining("apiKeyName"),
     );
+
+    const search = screen.getByRole("searchbox", {
+      name: "Search tool call audit",
+    });
+    fireEvent.change(search, { target: { value: "release automation" } });
+    expect(screen.getByText("Release Automation")).toBeDefined();
+    expect(screen.queryByText("get_codebase")).toBeNull();
+    expect(screen.queryByText(deletedCaller)).toBeNull();
+
+    fireEvent.change(search, { target: { value: namedCaller } });
+    expect(screen.getByText("Release Automation")).toBeDefined();
+
+    fireEvent.change(search, { target: { value: "no-match" } });
     expect(screen.queryByText("get_codebase")).toBeNull();
     expect(
       screen.getByText("No audit records match the search."),

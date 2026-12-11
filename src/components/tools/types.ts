@@ -1,10 +1,14 @@
 import type {
   ExternalMcpServerView,
   ToolCatalogSummaryGroup as ToolCatalogGroup,
-  ToolCallAuditView,
+  ToolCallAuditWithApiKeyName,
 } from "@/services/tools/types";
 
-export type { ExternalMcpServerView, ToolCatalogGroup, ToolCallAuditView };
+export type {
+  ExternalMcpServerView,
+  ToolCatalogGroup,
+  ToolCallAuditWithApiKeyName,
+};
 
 export type ExternalMcpHeaderDraft = {
   id?: string;

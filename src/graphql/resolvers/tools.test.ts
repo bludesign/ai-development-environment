@@ -5,8 +5,11 @@ import type { ToolsService } from "@/services/tools";
 
 import { createToolsResolvers } from "./tools";
 
-function context(agentId: string | null): GraphQLContext {
-  return { agentId } as GraphQLContext;
+function context(
+  agentId: string | null,
+  principal?: GraphQLContext["principal"],
+): GraphQLContext {
+  return { agentId, principal } as GraphQLContext;
 }
 
 describe("tools resolvers", () => {
@@ -56,7 +59,12 @@ describe("tools resolvers", () => {
     await resolvers.Query.toolCallAudits(
       {},
       { first: 25, toolName: "get_codebase", resultStatus: "SUCCEEDED" },
-      context(null),
+      context(null, {
+        kind: "user",
+        userId: "user-1",
+        email: "user@example.com",
+        sessionId: "session-1",
+      }),
     );
     await resolvers.Mutation.clearToolCallAudits({}, {}, context(null));
     await resolvers.Mutation.createExternalMcpServer(
@@ -80,6 +88,7 @@ describe("tools resolvers", () => {
       first: 25,
       toolName: "get_codebase",
       resultStatus: "SUCCEEDED",
+      includeApiKeyNames: true,
     });
     expect(service.clearToolCallAudits).toHaveBeenCalledOnce();
     expect(service.updateExternalServer).toHaveBeenCalledWith(
@@ -89,12 +98,36 @@ describe("tools resolvers", () => {
     expect(service.deleteExternalServer).toHaveBeenCalledWith("server-1");
   });
 
-  test("rejects agent credentials", async () => {
+  test("returns audits without resolving key names for API key credentials", async () => {
+    const auditRows = [{ caller: "api-key:key-1@unknown", apiKeyName: null }];
+    const toolCallAudits = vi.fn().mockResolvedValue(auditRows);
+    const resolvers = createToolsResolvers({
+      toolCallAudits,
+    } as unknown as ToolsService);
+    const actor = context(null, {
+      kind: "apiKey",
+      apiKeyId: "key-1",
+      userId: "user-1",
+      name: "CI",
+    });
+
+    await expect(resolvers.Query.toolCallAudits({}, {}, actor)).resolves.toBe(
+      auditRows,
+    );
+    expect(toolCallAudits).toHaveBeenCalledWith(
+      expect.objectContaining({ includeApiKeyNames: false }),
+    );
+  });
+
+  test("rejects agent credentials", () => {
     const service = { externalServers: vi.fn() } as unknown as ToolsService;
     const resolvers = createToolsResolvers(service);
 
     expect(() =>
       resolvers.Query.externalMcpServers({}, {}, context("agent-1")),
+    ).toThrow(/cannot perform control-plane operations/);
+    expect(() =>
+      resolvers.Query.toolCallAudits({}, {}, context("agent-1")),
     ).toThrow(/cannot perform control-plane operations/);
   });
 });

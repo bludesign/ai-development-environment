@@ -22,11 +22,11 @@ import {
 } from "@/components/ui/table";
 import { controlPlaneRequest } from "@/lib/control-plane-client";
 
-import type { ToolCallAuditView } from "./types";
+import type { ToolCallAuditWithApiKeyName } from "./types";
 
 const AUDIT_FIELDS = `
-  id correlationId caller source groupId toolName argumentsSha256 resultStatus
-  durationMs startedAt finishedAt
+  id correlationId caller apiKeyName source groupId toolName argumentsSha256
+  resultStatus durationMs startedAt finishedAt
 `;
 
 function statusVariant(status: string) {
@@ -39,7 +39,7 @@ export function ToolAuditTable() {
   const t = useTranslations("tools");
   const tc = useTranslations("common");
   const locale = useLocale();
-  const [audits, setAudits] = useState<ToolCallAuditView[]>([]);
+  const [audits, setAudits] = useState<ToolCallAuditWithApiKeyName[]>([]);
   const [query, setQuery] = useState("");
   const [loading, setLoading] = useState(true);
   const [clearing, setClearing] = useState(false);
@@ -49,7 +49,7 @@ export function ToolAuditTable() {
     setLoading(true);
     try {
       const data = await controlPlaneRequest<{
-        toolCallAudits: ToolCallAuditView[];
+        toolCallAudits: ToolCallAuditWithApiKeyName[];
       }>(
         `query ToolCallAudits { toolCallAudits(first: 200) { ${AUDIT_FIELDS} } }`,
       );
@@ -90,6 +90,7 @@ export function ToolAuditTable() {
         audit.id,
         audit.correlationId,
         audit.caller,
+        audit.apiKeyName ?? "",
         audit.source,
         audit.groupId,
         audit.toolName,
@@ -218,7 +219,11 @@ export function ToolAuditTable() {
                       {sourceLabels[audit.source] ?? audit.source}
                     </Badge>
                   </TableCell>
-                  <TableCell>{audit.caller}</TableCell>
+                  <TableCell
+                    title={audit.apiKeyName ? audit.caller : undefined}
+                  >
+                    {audit.apiKeyName || audit.caller}
+                  </TableCell>
                   <TableCell className="font-mono text-xs">
                     {audit.groupId}
                   </TableCell>
