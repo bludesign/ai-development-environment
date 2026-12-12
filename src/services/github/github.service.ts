@@ -2927,6 +2927,7 @@ export class GitHubService {
     force = false,
   ) {
     type State = {
+      headMatches: boolean;
       approvalStatus?: string;
       behindCount?: number | null;
       needsRebase?: boolean;
@@ -3020,7 +3021,9 @@ export class GitHubService {
             }
           }
         }
+        const headMatches = node.headRefOid === pr.headRefOid;
         result.set(pr.id, {
+          headMatches,
           approvalStatus:
             node.reviewDecision === undefined
               ? undefined
@@ -3029,7 +3032,7 @@ export class GitHubService {
           needsRebase: node.mergeStateStatus === "BEHIND",
           viewerHasApproved: review === "APPROVED",
           viewerReviewState: review,
-          canMerge: blockedReason === null && node.headRefOid === pr.headRefOid,
+          canMerge: blockedReason === null && headMatches,
           mergeBlockedReason: blockedReason,
         });
       });

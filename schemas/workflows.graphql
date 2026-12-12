@@ -661,6 +661,14 @@ input SaveWorkflowDraftInput {
   blocksGitOperations: Boolean
 }
 
+"Checkout that must still be available when a worktree workflow starts."
+input ExpectedWorkflowWorktreeInput {
+  "Branch displayed when the action was offered."
+  branch: String!
+  "Commit displayed when the action was offered."
+  headSha: String!
+}
+
 "Values used to trigger a workflow."
 input TriggerWorkflowInput {
   "Identifier of the workflow to use."
@@ -671,6 +679,8 @@ input TriggerWorkflowInput {
   resourceKind: String
   "Identifier of the resource to use."
   resourceId: ID
+  "Reject the launch if the targeted worktree has moved or disappeared."
+  expectedWorktree: ExpectedWorkflowWorktreeInput
   "The subject key to use for the request."
   subjectKey: String
   "Key of the option picked on a choice trigger. Omit to run the plain trigger."

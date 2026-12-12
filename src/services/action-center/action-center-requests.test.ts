@@ -56,6 +56,7 @@ describe("Action Center request discovery", () => {
   let gitlab: ReturnType<typeof gitlabStub>;
   function githubStub() {
     const singleState = vi.fn().mockResolvedValue({
+      headMatches: true,
       viewerHasApproved: false,
       canMerge: true,
       mergeBlockedReason: null,
@@ -293,6 +294,67 @@ describe("Action Center request discovery", () => {
     expect(gitlab.mergeRequests).not.toHaveBeenCalled();
   });
 
+  test.each(["discovery", "review webhook"])(
+    "disables stale GitHub failures detected during %s until discovery catches up",
+    async (stage) => {
+      const index = service();
+      const updates = index as unknown as {
+        applyGitHubRequest(event: unknown): Promise<void>;
+        applyGitHubPipeline(event: unknown): Promise<void>;
+      };
+      const pipeline = { id: "check", status: "FAILURE", url: null };
+      const pr = request("mine", {
+        pipelineStatus: "FAILURE",
+        worktreeId: "worktree-1",
+        pipelines: [pipeline],
+      });
+      github.pullRequests.mockResolvedValue({
+        items: [pr],
+        hasNextPage: false,
+        endCursor: null,
+      });
+      if (stage === "review webhook") await index.refresh(["GITHUB"]);
+      github.actionCenterRequestState.mockResolvedValueOnce({
+        headMatches: false,
+        viewerHasApproved: false,
+        canMerge: false,
+        mergeBlockedReason: null,
+      });
+      if (stage === "discovery") await index.refresh(["GITHUB"]);
+      else
+        await updates.applyGitHubRequest({
+          repositoryName: pr.repositoryNameWithOwner,
+          number: pr.number,
+          action: "submitted",
+          event: "pull_request_review",
+        });
+      await updates.applyGitHubPipeline({
+        githubPipelineStatusChanged: {
+          snapshot: {
+            repositoryGithubId: pr.repositoryGithubId,
+            headSha: pr.headRefOid,
+            pipelineStatus: "FAILURE",
+            pipelines: [pipeline],
+          },
+        },
+      });
+      const readRequest = async () =>
+        JSON.parse(
+          (await prisma.actionCenterRequest.findFirstOrThrow()).payloadJson,
+        ).request;
+      expect(await readRequest()).toMatchObject({
+        headMatches: false,
+        failingPipelines: [],
+      });
+      pr.headRefOid = "new-head";
+      await index.refresh(["GITHUB"]);
+      expect(await readRequest()).toMatchObject({
+        headMatches: true,
+        failingPipelines: [{ headSha: "new-head" }],
+      });
+    },
+  );
+
   test("moves a GitHub request with optional approval from failed CI to ready when CI recovers", async () => {
     github.pullRequests.mockImplementation(async (scope) => ({
       items:
@@ -410,6 +472,7 @@ describe("Action Center request discovery", () => {
         [
           "mine",
           {
+            headMatches: true,
             approvalStatus: "APPROVED",
             viewerHasApproved: true,
             viewerReviewState: "APPROVED",

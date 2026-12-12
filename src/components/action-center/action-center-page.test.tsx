@@ -688,6 +688,7 @@ describe("Action Center requests", () => {
             workflowId: diagnose.id,
             resourceKind: "WORKTREE",
             resourceId: "worktree-1",
+            expectedWorktree: { branch: "feature", headSha: "sha" },
             subjectKey: "WORKTREE:worktree-1",
             choice: github ? null : "logs",
             sessionData: { worktree: { failingPipelines: [pipeline] } },
@@ -746,6 +747,15 @@ describe("Action Center requests", () => {
       await screen.findByRole("menuitem", { name: diagnose.name }),
     );
     expect(await screen.findByText("Workflow failed to start")).toBeDefined();
+    expect(request).toHaveBeenCalledWith(
+      expect.stringContaining("triggerWorkflow"),
+      {
+        input: expect.objectContaining({
+          expectedWorktree: { branch: "feature", headSha: "sha" },
+          sessionData: { worktree: { failingPipelines: [] } },
+        }),
+      },
+    );
     expect(button.getAttribute("aria-busy")).toBe("false");
   });
 

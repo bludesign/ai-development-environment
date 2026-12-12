@@ -52,11 +52,13 @@ export function WorkflowQuickActions(props: WorkflowQuickActionsProps) {
 
 export function useWorktreeQuickAction({
   worktreeId,
+  expectedWorktree,
   sessionData,
   onError,
   refresh,
 }: {
   worktreeId: string;
+  expectedWorktree?: { branch: string; headSha: string };
   sessionData: Record<string, unknown>;
   onError: (error: string | null) => void;
   refresh: () => Promise<void>;
@@ -79,6 +81,7 @@ export function useWorktreeQuickAction({
             sessionData,
             resourceKind: "WORKTREE",
             resourceId: worktreeId,
+            ...(expectedWorktree && { expectedWorktree }),
             subjectKey: `WORKTREE:${worktreeId}`,
             choice,
           },

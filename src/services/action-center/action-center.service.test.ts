@@ -292,6 +292,7 @@ describe("ActionCenterService", () => {
   };
   test.each([
     ["legacy GitHub failure", {}, {}, "local-repo"],
+    ["superseded GitHub head", { headMatches: false }, {}, null],
     [
       "GitLab failure",
       { ...gitlab, failingPipelines: [failure] },

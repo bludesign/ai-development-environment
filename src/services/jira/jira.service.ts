@@ -5,6 +5,7 @@ import {
 import "server-only";
 
 import { createHash, randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 
 import {
   createAgileClient,
@@ -1819,13 +1820,14 @@ export class JiraService {
           })
         )?.defaultResolutionId ?? null)
       : null;
-    return transitions.map((transition) => ({
-      ...transition,
-      unresolvedRequiredFields: resolveTransitionFields(
-        transition.fields,
-        resolutionId,
-      ).unresolved,
-    }));
+    return transitions.map((transition) => {
+      const resolved = resolveTransitionFields(transition.fields, resolutionId);
+      return {
+        ...transition,
+        resolvedFields: resolved.values,
+        unresolvedRequiredFields: resolved.unresolved,
+      };
+    });
   }
 
   async ticketEditFields(issueKey: string): Promise<JiraEditField[]> {
@@ -2091,30 +2093,21 @@ export class JiraService {
   async transitionTicket(
     issueKey: string,
     transitionId: string,
+    reviewed?: JiraTransition,
   ): Promise<JiraTicketDetail> {
     const key = normalizeIssueKey(issueKey);
-    const transition = (await this.ticketTransitions(key)).find(
+    const transition = (await this.ticketTransitions(key, !!reviewed)).find(
       (item) => item.id === transitionId,
     );
     if (!transition) throw new Error("The Jira transition is not available");
-    const resolutionId = transition.fields?.some(
-      (field) => field.id === "resolution" && field.required,
-    )
-      ? ((
-          await (
-            await getPrismaClient()
-          ).jiraProject.findUnique({
-            where: { key: key.split("-")[0] },
-            select: { defaultResolutionId: true },
-          })
-        )?.defaultResolutionId ?? null)
-      : null;
-    const resolved = transition.fields
-      ? resolveTransitionFields(transition.fields, resolutionId)
-      : { values: {}, unresolved: transition.requiredFields };
-    if (resolved.unresolved.length > 0) {
+    if (reviewed && !isDeepStrictEqual(reviewed, transition))
+      throw new Error("The Jira transition changed after confirmation");
+    const fields = transition.resolvedFields ?? {};
+    const unresolved =
+      transition.unresolvedRequiredFields ?? transition.requiredFields;
+    if (unresolved.length > 0) {
       throw new Error(
-        `Cannot transition ${key}: required Jira fields need values: ${resolved.unresolved.join(", ")}. Configure a fallback Resolution in project ${key.split("-")[0]} settings, or complete these fields in Jira.`,
+        `Cannot transition ${key}: required Jira fields need values: ${unresolved.join(", ")}. Configure a fallback Resolution in project ${key.split("-")[0]} settings, or complete these fields in Jira.`,
       );
     }
     return this.mutateTicket(key, "TRANSITION_ISSUE", async () => {
@@ -2122,9 +2115,7 @@ export class JiraService {
       await cloud.issues.doTransition({
         issueIdOrKey: key,
         transition: { id: transition.id },
-        ...(Object.keys(resolved.values).length
-          ? { fields: resolved.values }
-          : {}),
+        ...(Object.keys(fields).length ? { fields } : {}),
       });
     });
   }

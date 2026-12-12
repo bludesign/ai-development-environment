@@ -183,6 +183,93 @@ describe("workflow quick actions", () => {
     );
   });
 
+  const checkout = {
+    id: "worktree-1",
+    branch: "feature",
+    headSha: "expected-head",
+    availability: "AVAILABLE",
+    missingAt: null,
+  };
+
+  function launchRepair(
+    current: Record<string, unknown> | null,
+    hydrated: Record<string, unknown> = checkout,
+  ) {
+    prisma.workflow.findUnique.mockResolvedValueOnce({
+      id: "workflow-1",
+      enabled: true,
+      activeVersion: {
+        id: "version-1",
+        name: "Repair CI",
+        triggers: [
+          {
+            kind: "RESOURCE_MANUAL",
+            configJson: JSON.stringify({ resourceKind: "WORKTREE" }),
+          },
+        ],
+      },
+    });
+    prisma.workflowRun.findUnique.mockResolvedValueOnce(null);
+    prisma.worktree.findUnique.mockResolvedValueOnce(current);
+    const service = new WorkflowsService(
+      new WorkflowEventsService(),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        ticketKeyForWorktree: vi.fn(),
+        workflowSessionDataForWorktree: vi
+          .fn()
+          .mockResolvedValue({ worktree: hydrated }),
+      },
+    );
+    return service.trigger({
+      workflowId: "workflow-1",
+      resourceKind: "WORKTREE",
+      resourceId: checkout.id,
+      expectedWorktree: { branch: checkout.branch, headSha: checkout.headSha },
+      sessionData: { worktree: { failingPipelines: [] } },
+    });
+  }
+
+  test.each([
+    ["different branch", { ...checkout, branch: "another" }],
+    ["different commit", { ...checkout, headSha: "new-head" }],
+    ["unavailable", { ...checkout, availability: "UNKNOWN" }],
+    ["missing", { ...checkout, missingAt: new Date() }],
+    ["deleted", null],
+  ] as const)(
+    "rejects a %s checkout even for aggregate failures without checks",
+    async (_case, current) => {
+      await expect(launchRepair(current)).rejects.toThrow(
+        "worktree changed or is unavailable",
+      );
+      expect(prisma.workflowRun.create).not.toHaveBeenCalled();
+      expect(prisma.workflowRun.update).not.toHaveBeenCalled();
+    },
+  );
+
+  test("rejects stale session data even if the checkout has moved back", async () => {
+    await expect(
+      launchRepair(checkout, { ...checkout, branch: "another" }),
+    ).rejects.toThrow("worktree changed or is unavailable");
+    expect(prisma.workflowRun.create).not.toHaveBeenCalled();
+  });
+
+  test("queues an aggregate failure repair when the checkout still matches", async () => {
+    prisma.workflowRunNumberSequence.upsert.mockResolvedValueOnce({
+      nextValue: 2,
+    });
+    prisma.workflowRun.create.mockResolvedValueOnce({ id: "run-1" });
+    await launchRepair(checkout);
+    expect(prisma.workflowRun.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({ worktreeId: checkout.id }),
+    });
+  });
+
   test("returns enabled worktree actions inherited from the repository", async () => {
     const accepted = emptyWorkflowDefinition("Accepted");
     accepted.triggers = [
@@ -2251,7 +2338,7 @@ describe("workflow runtime lifecycle guards", () => {
         "parent-run",
         { sessionData: {}, parentRunId: "parent-run" },
         "new-subworkflow-key",
-        "parent-run",
+        { parentRunId: "parent-run" },
       ),
     ).rejects.toThrow("The parent pipeline repair is no longer active");
     expect(prisma.workflowRun.create).not.toHaveBeenCalled();

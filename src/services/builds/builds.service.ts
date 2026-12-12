@@ -595,6 +595,12 @@ const buildInclude = {
   exports: { orderBy: { createdAt: "desc" as const } },
 } satisfies Prisma.BuildInclude;
 
+type BuildSubmission = Prisma.BuildGetPayload<{
+  include: typeof buildInclude;
+}> & {
+  alreadySubmitted?: true;
+};
+
 export type SaveBuildConfigurationInput = {
   id?: string | null;
   codebaseId: string;
@@ -2828,7 +2834,7 @@ export class BuildsService {
           buildConfiguration: string;
         };
       },
-  ): Promise<Prisma.BuildGetPayload<{ include: typeof buildInclude }>> {
+  ): Promise<BuildSubmission> {
     const requestId = cleanName(input.requestId, "Request ID", 200);
     const requestKey = `${input.worktreeId}:${requestId}`;
     const prisma = await getPrismaClient();
@@ -2837,6 +2843,10 @@ export class BuildsService {
       include: buildInclude,
     });
     if (existing) {
+      // Another confirmation may have claimed the one retry for this build.
+      // Never resume its queued payload under a different reviewed checkout.
+      if (input.reviewedCheckout)
+        return { ...existing, alreadySubmitted: true };
       if (
         ACTIVE_BUILD_STATUSES.includes(existing.status) &&
         !existing.jobId &&
@@ -3368,7 +3378,7 @@ export class BuildsService {
     capturedSettings?: ReturnType<typeof parseAndroidBuildSettings>,
     automaticBuild?: AutomaticBuildRevision,
     reviewedCheckout?: ReviewedCheckout,
-  ): Promise<Prisma.BuildGetPayload<{ include: typeof buildInclude }>> {
+  ): Promise<BuildSubmission> {
     const prisma = await getPrismaClient();
     const requestId = cleanName(input.requestId, "Request ID", 200);
     const requestKey = `android:${input.worktreeId}:${requestId}`;
@@ -3377,6 +3387,7 @@ export class BuildsService {
       include: buildInclude,
     });
     if (existing) {
+      if (reviewedCheckout) return { ...existing, alreadySubmitted: true };
       if (
         existing.status === "QUEUED" &&
         !existing.jobId &&

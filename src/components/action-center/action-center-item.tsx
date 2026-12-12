@@ -178,6 +178,8 @@ export function ActionCenterItem({
             name={title}
             repositoryId={item.request.codebaseRepositoryId}
             worktreeId={item.worktree.id}
+            branch={item.request.branch}
+            headSha={item.request.headSha}
             failingPipelines={item.request.failingPipelines ?? []}
           />
         )}

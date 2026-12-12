@@ -1,4 +1,6 @@
 import { getPrismaClient } from "@/data/prisma-client";
+import { mapIntegrationRequests } from "@/services/integration-request";
+import { agentConnectionStatus } from "@/services/tools/builtin-views";
 import type { ServerServices } from "@/services/server-services";
 import {
   display,
@@ -9,7 +11,7 @@ import {
   type EntityRequest,
 } from "./contract";
 
-import { inventory, inventoryKinds } from "./inventory";
+import { inventory, inventoryKinds, type PageLoader } from "./inventory";
 
 const kinds = {
   ...inventoryKinds,
@@ -206,14 +208,35 @@ export async function findEntities(body: unknown, services: ServerServices) {
       normalized.includes(kinds[prefix]) ||
       normalized.includes(prefix.toUpperCase().replaceAll("-", "_"))) &&
     (!keys || keys.some((key) => key.startsWith(prefix + ":")));
+  const distinctKeys = keys && [...new Set(keys)];
   const ids = (prefix: Prefix, count = 1) =>
-    keys
+    distinctKeys
       ?.filter((key) => key.startsWith(prefix + ":"))
       .map((key) => parts(key, prefix, count));
-  const page = {
-    orderBy: { updatedAt: "desc" as const },
-    take: keys ? 100 : query || status ? 100 : limit,
-  };
+  // Titles, computed statuses and nested CI jobs can only be matched after
+  // projection. Read newest first until this source contributes enough matches.
+  async function* batches<T>(load: PageLoader<T>) {
+    const before = results.size;
+    let skip = 0;
+    for (;;) {
+      const take = skip > 0 || keys || query || status ? 100 : limit;
+      const batch = await load({ skip, take });
+      if (!batch.length) return;
+      yield batch;
+      if (
+        batch.length < take ||
+        (distinctKeys
+          ? results.size === distinctKeys.length
+          : results.size - before >= limit)
+      )
+        return;
+      skip += take;
+    }
+  }
+  async function* rows<T>(load: PageLoader<T>) {
+    for await (const batch of batches(load)) yield* batch;
+  }
+  const newest = [{ updatedAt: "desc" as const }, { id: "asc" as const }];
   const base = { id: true, updatedAt: true } as const;
   const named = { ...base, name: true } as const;
   const where = (prefix: Prefix) =>
@@ -261,12 +284,15 @@ export async function findEntities(body: unknown, services: ServerServices) {
     if (matches(item)) results.set(key, item);
   }
 
-  if (want("app"))
-    for (const row of await db.app.findMany({
-      ...page,
-      where: nameFilter("app"),
-      select: named,
-    }))
+  if (!states.size && want("app"))
+    for await (const row of rows((page) =>
+      db.app.findMany({
+        ...page,
+        orderBy: newest,
+        where: nameFilter("app"),
+        select: named,
+      }),
+    ))
       add(
         "app",
         [row.id],
@@ -275,12 +301,15 @@ export async function findEntities(body: unknown, services: ServerServices) {
         null,
         row.updatedAt,
       );
-  if (want("repository"))
-    for (const row of await db.codebaseRepository.findMany({
-      ...page,
-      where: nameFilter("repository"),
-      select: named,
-    }))
+  if (!states.size && want("repository"))
+    for await (const row of rows((page) =>
+      db.codebaseRepository.findMany({
+        ...page,
+        orderBy: newest,
+        where: nameFilter("repository"),
+        select: named,
+      }),
+    ))
       add(
         "repository",
         [row.id],
@@ -290,16 +319,19 @@ export async function findEntities(body: unknown, services: ServerServices) {
         row.updatedAt,
       );
   if (want("codebase"))
-    for (const row of await db.codebase.findMany({
-      ...page,
-      where: where("codebase"),
-      select: {
-        ...base,
-        availability: true,
-        repository: { select: { name: true } },
-        agent: { select: { name: true } },
-      },
-    }))
+    for await (const row of rows((page) =>
+      db.codebase.findMany({
+        ...page,
+        orderBy: newest,
+        where: where("codebase"),
+        select: {
+          ...base,
+          availability: true,
+          repository: { select: { name: true } },
+          agent: { select: { name: true } },
+        },
+      }),
+    ))
       add(
         "codebase",
         [row.id],
@@ -309,16 +341,19 @@ export async function findEntities(body: unknown, services: ServerServices) {
         row.updatedAt,
       );
   if (want("worktree"))
-    for (const row of await db.worktree.findMany({
-      ...page,
-      where: { ...where("worktree"), missingAt: null },
-      select: {
-        ...base,
-        branch: true,
-        availability: true,
-        codebase: { select: { repository: { select: { name: true } } } },
-      },
-    }))
+    for await (const row of rows((page) =>
+      db.worktree.findMany({
+        ...page,
+        orderBy: newest,
+        where: { ...where("worktree"), missingAt: null },
+        select: {
+          ...base,
+          branch: true,
+          availability: true,
+          codebase: { select: { repository: { select: { name: true } } } },
+        },
+      }),
+    ))
       add(
         "worktree",
         [row.id],
@@ -330,11 +365,14 @@ export async function findEntities(body: unknown, services: ServerServices) {
         row.updatedAt,
       );
   if (want("workflow"))
-    for (const row of await db.workflow.findMany({
-      ...page,
-      where: { ...nameFilter("workflow"), archivedAt: null },
-      select: { ...named, enabled: true },
-    }))
+    for await (const row of rows((page) =>
+      db.workflow.findMany({
+        ...page,
+        orderBy: newest,
+        where: { ...nameFilter("workflow"), archivedAt: null },
+        select: { ...named, enabled: true },
+      }),
+    ))
       add(
         "workflow",
         [row.id],
@@ -344,16 +382,19 @@ export async function findEntities(body: unknown, services: ServerServices) {
         row.updatedAt,
       );
   if (want("workflow-run"))
-    for (const row of await db.workflowRun.findMany({
-      ...page,
-      where: { ...where("workflow-run"), ...state, archivedAt: null },
-      select: {
-        ...base,
-        displayNumber: true,
-        status: true,
-        workflow: { select: { name: true } },
-      },
-    }))
+    for await (const row of rows((page) =>
+      db.workflowRun.findMany({
+        ...page,
+        orderBy: newest,
+        where: { ...where("workflow-run"), ...state, archivedAt: null },
+        select: {
+          ...base,
+          displayNumber: true,
+          status: true,
+          workflow: { select: { name: true } },
+        },
+      }),
+    ))
       add(
         "workflow-run",
         [row.id],
@@ -362,12 +403,15 @@ export async function findEntities(body: unknown, services: ServerServices) {
         row.status,
         row.updatedAt,
       );
-  if (want("command"))
-    for (const row of await db.commandDefinition.findMany({
-      ...page,
-      where: { ...nameFilter("command"), archivedAt: null },
-      select: named,
-    }))
+  if (!states.size && want("command"))
+    for await (const row of rows((page) =>
+      db.commandDefinition.findMany({
+        ...page,
+        orderBy: newest,
+        where: { ...nameFilter("command"), archivedAt: null },
+        select: named,
+      }),
+    ))
       add(
         "command",
         [row.id],
@@ -377,11 +421,14 @@ export async function findEntities(body: unknown, services: ServerServices) {
         row.updatedAt,
       );
   if (want("command-run"))
-    for (const row of await db.commandRun.findMany({
-      ...page,
-      where: { ...where("command-run"), ...state, archivedAt: null },
-      select: { ...base, displayNumber: true, status: true },
-    }))
+    for await (const row of rows((page) =>
+      db.commandRun.findMany({
+        ...page,
+        orderBy: newest,
+        where: { ...where("command-run"), ...state, archivedAt: null },
+        select: { ...base, displayNumber: true, status: true },
+      }),
+    ))
       add(
         "command-run",
         [row.id],
@@ -390,12 +437,15 @@ export async function findEntities(body: unknown, services: ServerServices) {
         row.status,
         row.updatedAt,
       );
-  if (want("skill"))
-    for (const row of await db.skill.findMany({
-      ...page,
-      where: { ...nameFilter("skill"), deletedAt: null },
-      select: named,
-    }))
+  if (!states.size && want("skill"))
+    for await (const row of rows((page) =>
+      db.skill.findMany({
+        ...page,
+        orderBy: newest,
+        where: { ...nameFilter("skill"), deletedAt: null },
+        select: named,
+      }),
+    ))
       add(
         "skill",
         [row.id],
@@ -404,12 +454,15 @@ export async function findEntities(body: unknown, services: ServerServices) {
         null,
         row.updatedAt,
       );
-  if (want("skill-group"))
-    for (const row of await db.skillGroup.findMany({
-      ...page,
-      where: nameFilter("skill-group"),
-      select: named,
-    }))
+  if (!states.size && want("skill-group"))
+    for await (const row of rows((page) =>
+      db.skillGroup.findMany({
+        ...page,
+        orderBy: newest,
+        where: nameFilter("skill-group"),
+        select: named,
+      }),
+    ))
       add(
         "skill-group",
         [row.id],
@@ -419,25 +472,36 @@ export async function findEntities(body: unknown, services: ServerServices) {
         row.updatedAt,
       );
   if (want("agent"))
-    for (const row of await db.agent.findMany({
-      ...page,
-      where: nameFilter("agent"),
-      select: { ...named, disconnectedAt: true },
-    }))
+    for await (const row of rows((page) =>
+      db.agent.findMany({
+        ...page,
+        orderBy: newest,
+        where: nameFilter("agent"),
+        select: {
+          ...named,
+          disconnectedAt: true,
+          lastSeenAt: true,
+          heartbeatIntervalSeconds: true,
+        },
+      }),
+    ))
       add(
         "agent",
         [row.id],
         row.name,
         "/dashboard/agents/" + enc(row.id),
-        row.disconnectedAt ? "OFFLINE" : null,
+        agentConnectionStatus(row),
         row.updatedAt,
       );
   if (want("agent-job"))
-    for (const row of await db.agentJob.findMany({
-      ...page,
-      where: { ...where("agent-job"), ...state, visibility: "USER" },
-      select: { ...base, kind: true, status: true },
-    }))
+    for await (const row of rows((page) =>
+      db.agentJob.findMany({
+        ...page,
+        orderBy: newest,
+        where: { ...where("agent-job"), ...state, visibility: "USER" },
+        select: { ...base, kind: true, status: true },
+      }),
+    ))
       add(
         "agent-job",
         [row.id],
@@ -447,17 +511,20 @@ export async function findEntities(body: unknown, services: ServerServices) {
         row.updatedAt,
       );
   if (want("build"))
-    for (const row of await db.build.findMany({
-      ...page,
-      where: { ...where("build"), ...state },
-      select: {
-        ...base,
-        action: true,
-        status: true,
-        configuration: { select: { name: true } },
-        androidConfiguration: { select: { name: true } },
-      },
-    }))
+    for await (const row of rows((page) =>
+      db.build.findMany({
+        ...page,
+        orderBy: newest,
+        where: { ...where("build"), ...state },
+        select: {
+          ...base,
+          action: true,
+          status: true,
+          configuration: { select: { name: true } },
+          androidConfiguration: { select: { name: true } },
+        },
+      }),
+    ))
       add(
         "build",
         [row.id],
@@ -477,17 +544,20 @@ export async function findEntities(body: unknown, services: ServerServices) {
         !keys && Number.isInteger(n) && n > 0 && n < 2147483648
           ? { displayNumber: n }
           : {};
-      for (const row of await db.agentRun.findMany({
-        ...page,
-        where: {
-          ...where(prefix),
-          ...state,
-          ...byNumber,
-          kind: kinds[prefix],
-          archivedAt: null,
-        },
-        select: { ...base, status: true, displayNumber: true },
-      }))
+      for await (const row of rows((page) =>
+        db.agentRun.findMany({
+          ...page,
+          orderBy: newest,
+          where: {
+            ...where(prefix),
+            ...state,
+            ...byNumber,
+            kind: kinds[prefix],
+            archivedAt: null,
+          },
+          select: { ...base, status: true, displayNumber: true },
+        }),
+      ))
         add(
           prefix,
           [row.id],
@@ -497,16 +567,19 @@ export async function findEntities(body: unknown, services: ServerServices) {
           row.updatedAt,
         );
     }
-  if (want("notification"))
-    for (const row of await db.appNotification.findMany({
-      ...page,
-      where: {
-        ...where("notification"),
-        sidebarRequested: true,
-        sidebarDismissedAt: null,
-      },
-      select: { ...base, typeKey: true },
-    }))
+  if ((!states.size || states.has("ACTIVE")) && want("notification"))
+    for await (const row of rows((page) =>
+      db.appNotification.findMany({
+        ...page,
+        orderBy: newest,
+        where: {
+          ...where("notification"),
+          sidebarRequested: true,
+          sidebarDismissedAt: null,
+        },
+        select: { ...base, typeKey: true },
+      }),
+    ))
       add(
         "notification",
         [row.id],
@@ -516,48 +589,62 @@ export async function findEntities(body: unknown, services: ServerServices) {
         row.updatedAt,
       );
   if (want("ticket"))
-    for (const row of await db.jiraCachedTicket.findMany({
-      ...page,
-      where: keys
-        ? { issueKey: { in: ids("ticket")!.map(([id]) => id) } }
-        : query
-          ? { issueKey: { contains: query } }
-          : {},
-      select: {
-        issueKey: true,
-        summaryJson: true,
-        detailJson: true,
-        updatedAt: true,
-      },
-    }))
+    for await (const row of rows((page) =>
+      db.jiraCachedTicket.findMany({
+        ...page,
+        orderBy: [{ updatedAt: "desc" }, { issueKey: "asc" }],
+        where: keys
+          ? { issueKey: { in: ids("ticket")!.map(([id]) => id) } }
+          : query
+            ? { issueKey: { contains: query } }
+            : {},
+        select: {
+          issueKey: true,
+          summaryJson: true,
+          summaryFetchedAt: true,
+          detailJson: true,
+          detailFetchedAt: true,
+          updatedAt: true,
+        },
+      }),
+    ))
       add(
         "ticket",
         [row.issueKey],
         row.issueKey,
         "/jira/tickets/" + enc(row.issueKey),
-        jiraStatus(row.detailJson ?? row.summaryJson),
+        jiraStatus(
+          row.detailFetchedAt &&
+            (!row.summaryFetchedAt ||
+              row.detailFetchedAt > row.summaryFetchedAt)
+            ? (row.detailJson ?? row.summaryJson)
+            : (row.summaryJson ?? row.detailJson),
+        ),
         row.updatedAt,
       );
   if (want("pull-request"))
-    for (const row of await db.worktreePullRequest.findMany({
-      ...page,
-      where: keys
-        ? {
-            OR: ids("pull-request", 2)!.map(
-              ([repositoryNameWithOwner, num]) => ({
-                repositoryNameWithOwner,
-                number: positive(num),
-              }),
-            ),
-          }
-        : {},
-      select: {
-        repositoryNameWithOwner: true,
-        number: true,
-        state: true,
-        updatedAt: true,
-      },
-    })) {
+    for await (const row of rows((page) =>
+      db.worktreePullRequest.findMany({
+        ...page,
+        orderBy: [{ updatedAt: "desc" }, { worktreeId: "asc" }],
+        where: keys
+          ? {
+              OR: ids("pull-request", 2)!.map(
+                ([repositoryNameWithOwner, num]) => ({
+                  repositoryNameWithOwner,
+                  number: positive(num),
+                }),
+              ),
+            }
+          : {},
+        select: {
+          repositoryNameWithOwner: true,
+          number: true,
+          state: true,
+          updatedAt: true,
+        },
+      }),
+    )) {
       const repo = row.repositoryNameWithOwner;
       add(
         "pull-request",
@@ -572,18 +659,21 @@ export async function findEntities(body: unknown, services: ServerServices) {
       );
     }
   if (want("gitlab-merge-request"))
-    for (const row of await db.worktreeGitLabMergeRequest.findMany({
-      ...page,
-      where: keys
-        ? {
-            OR: ids("gitlab-merge-request", 2)!.map(([projectId, num]) => ({
-              projectId,
-              iid: positive(num),
-            })),
-          }
-        : {},
-      select: { projectId: true, iid: true, state: true, updatedAt: true },
-    }))
+    for await (const row of rows((page) =>
+      db.worktreeGitLabMergeRequest.findMany({
+        ...page,
+        orderBy: [{ updatedAt: "desc" }, { worktreeId: "asc" }],
+        where: keys
+          ? {
+              OR: ids("gitlab-merge-request", 2)!.map(([projectId, num]) => ({
+                projectId,
+                iid: positive(num),
+              })),
+            }
+          : {},
+        select: { projectId: true, iid: true, state: true, updatedAt: true },
+      }),
+    ))
       add(
         "gitlab-merge-request",
         [row.projectId, String(row.iid)],
@@ -602,55 +692,61 @@ export async function findEntities(body: unknown, services: ServerServices) {
         checkSuiteId,
       })),
     ];
-    const rows = await db.gitHubPipelineRecord.findMany({
-      ...page,
-      where: { isCurrent: true, ...(keys ? { OR: requested } : {}) },
-      select: {
-        name: true,
-        runNumber: true,
-        workflowRunId: true,
-        status: true,
-        checkSuiteId: true,
-        jobsJson: true,
-        updatedAt: true,
-        snapshot: {
-          select: { repositoryGithubId: true, repositoryNameWithOwner: true },
+    for await (const batch of batches((page) =>
+      db.gitHubPipelineRecord.findMany({
+        ...page,
+        orderBy: newest,
+        where: { isCurrent: true, ...(keys ? { OR: requested } : {}) },
+        select: {
+          name: true,
+          runNumber: true,
+          workflowRunId: true,
+          status: true,
+          checkSuiteId: true,
+          jobsJson: true,
+          updatedAt: true,
+          snapshot: {
+            select: { repositoryGithubId: true, repositoryNameWithOwner: true },
+          },
         },
-      },
-    });
-    const origin = (name: string) => "github.com/" + name.toLowerCase();
-    const repos = await db.codebaseRepository.findMany({
-      where: {
-        canonicalOrigin: {
-          in: rows.map((row) => origin(row.snapshot.repositoryNameWithOwner)),
+      }),
+    )) {
+      const origin = (name: string) => "github.com/" + name.toLowerCase();
+      const repos = await db.codebaseRepository.findMany({
+        where: {
+          canonicalOrigin: {
+            in: batch.map((row) =>
+              origin(row.snapshot.repositoryNameWithOwner),
+            ),
+          },
         },
-      },
-      select: { id: true, canonicalOrigin: true },
-    });
-    const lookup = new Map(repos.map((row) => [row.canonicalOrigin, row.id]));
-    for (const row of rows) {
-      const repo = lookup.get(origin(row.snapshot.repositoryNameWithOwner));
-      if (!repo || !row.workflowRunId) continue;
-      const title = row.name + (row.runNumber ? " #" + row.runNumber : "");
-      const href = "/github/actions?repository=" + enc(repo);
-      add(
-        "github-run",
-        [repo, row.workflowRunId],
-        title,
-        href,
-        row.status,
-        row.updatedAt,
-      );
-      if (row.checkSuiteId && want("github-job"))
-        for (const job of savedJobs(row.jobsJson))
-          add(
-            "github-job",
-            [row.snapshot.repositoryGithubId, row.checkSuiteId, job.id],
-            title + " · " + job.name,
-            href,
-            job.status,
-            row.updatedAt,
-          );
+        select: { id: true, canonicalOrigin: true },
+      });
+      const lookup = new Map(repos.map((row) => [row.canonicalOrigin, row.id]));
+      for (const row of batch) {
+        const repo = lookup.get(origin(row.snapshot.repositoryNameWithOwner));
+        if (!repo || !row.workflowRunId) continue;
+        const title = row.name + (row.runNumber ? " #" + row.runNumber : "");
+        const href = "/github/actions?repository=" + enc(repo);
+        add(
+          "github-run",
+          [repo, row.workflowRunId],
+          title,
+          href,
+          row.status,
+          row.updatedAt,
+        );
+        if (row.checkSuiteId && want("github-job"))
+          for (const job of savedJobs(row.jobsJson))
+            add(
+              "github-job",
+              [row.snapshot.repositoryGithubId, row.checkSuiteId, job.id],
+              title + " · " + job.name,
+              href,
+              job.status,
+              row.updatedAt,
+            );
+      }
     }
   }
   if (want("gitlab-pipeline") || want("gitlab-job")) {
@@ -661,43 +757,47 @@ export async function findEntities(body: unknown, services: ServerServices) {
       pipelineId,
       snapshot: { projectId },
     }));
-    const rows = await db.gitLabPipelineRecord.findMany({
-      ...page,
-      where: keys ? { OR: requested } : {},
-      select: {
-        pipelineId: true,
-        status: true,
-        updatedAt: true,
-        jobsJson: true,
-        snapshot: { select: { projectId: true } },
-      },
-    });
-    for (const row of rows) {
-      const project = row.snapshot.projectId;
-      const title = project + " #" + row.pipelineId;
-      const href =
-        "/gitlab/pipelines?project=" +
-        enc(project) +
-        "&pipeline=" +
-        enc(row.pipelineId);
-      add(
-        "gitlab-pipeline",
-        [project, row.pipelineId],
-        title,
-        href,
-        row.status,
-        row.updatedAt,
-      );
-      if (want("gitlab-job"))
-        for (const job of savedJobs(row.jobsJson))
-          add(
-            "gitlab-job",
-            [project, row.pipelineId, job.id],
-            title + " · " + job.name,
-            href,
-            job.status,
-            row.updatedAt,
-          );
+    for await (const batch of batches((page) =>
+      db.gitLabPipelineRecord.findMany({
+        ...page,
+        orderBy: newest,
+        where: keys ? { OR: requested } : {},
+        select: {
+          pipelineId: true,
+          status: true,
+          updatedAt: true,
+          jobsJson: true,
+          snapshot: { select: { projectId: true } },
+        },
+      }),
+    )) {
+      for (const row of batch) {
+        const project = row.snapshot.projectId;
+        const title = project + " #" + row.pipelineId;
+        const href =
+          "/gitlab/pipelines?project=" +
+          enc(project) +
+          "&pipeline=" +
+          enc(row.pipelineId);
+        add(
+          "gitlab-pipeline",
+          [project, row.pipelineId],
+          title,
+          href,
+          row.status,
+          row.updatedAt,
+        );
+        if (want("gitlab-job"))
+          for (const job of savedJobs(row.jobsJson))
+            add(
+              "gitlab-job",
+              [project, row.pipelineId, job.id],
+              title + " · " + job.name,
+              href,
+              job.status,
+              row.updatedAt,
+            );
+      }
     }
   }
   // A saved detail can be reachable in the app without a local worktree.
@@ -801,23 +901,43 @@ export async function findEntities(body: unknown, services: ServerServices) {
   }
   if ((keys || normalized.length) && want("gitlab-discussion")) {
     const targets = ids("gitlab-discussion", 3);
-    const specific =
-      targets?.length === 1
-        ? {
-            projectId: targets[0][0],
-            iid: positive(targets[0][1]),
-            discussionId: targets[0][2],
-          }
-        : {};
-    for (const row of (
-      await services.gitLabService
+    const load = async (target?: {
+      projectId: string;
+      iid: number;
+      discussionId: string;
+    }) =>
+      services.gitLabService
         .comments({
-          ...specific,
+          ...target,
           includeOtherAuthors: true,
-          first: Math.min(50, limit),
+          first: target ? 1 : Math.min(50, limit),
         })
-        .catch(unavailable)
-    ).threads) {
+        .catch((error) => {
+          // The service and route can be bundled separately by Next, so they
+          // may have different GitLabRequestError constructors.
+          if (
+            target &&
+            error instanceof Error &&
+            error.name === "GitLabRequestError" &&
+            "statusCode" in error &&
+            error.statusCode === 404
+          )
+            return { threads: [] };
+          return unavailable(error);
+        });
+    const threads = targets
+      ? (
+          await mapIntegrationRequests(
+            targets.map(([projectId, iid, discussionId]) => ({
+              projectId,
+              iid: positive(iid),
+              discussionId,
+            })),
+            load,
+          )
+        ).flatMap((page) => page.threads)
+      : (await load()).threads;
+    for (const row of threads) {
       const mr = row.mergeRequest;
       const notes = row.discussion.notes;
       add(
@@ -833,7 +953,7 @@ export async function findEntities(body: unknown, services: ServerServices) {
     }
   }
   if (keys || normalized.length) {
-    for (const row of await inventory(input, want, services))
+    for await (const row of inventory(input, want, services, rows, states))
       add(row.prefix, [row.id], row.title, row.href, row.status, row.date);
   }
   const items = keys

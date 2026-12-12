@@ -197,6 +197,22 @@ test("missing configuration prevents native work before dispatch", async () => {
   await expect(execute({ native })).rejects.toThrow("Configure and enable");
   expect(native).not.toHaveBeenCalled();
 });
+test.each(["RETRY", "CANCEL"] as const)(
+  "a changed %s script stops both components before execution",
+  async (action) => {
+    await configure();
+    const reviewed = await service.preflight("21", action, [job()]);
+    if (!reviewed || !("revision" in reviewed))
+      throw new Error("Missing revision");
+    await configure("return { replaced: true };");
+    const native = vi.fn();
+    await expect(
+      execute({ action, native, reviewedRevision: reviewed.revision }),
+    ).rejects.toThrow("changed after confirmation");
+    expect(native).not.toHaveBeenCalled();
+    expect(await service.executions("21", "94")).toEqual([]);
+  },
+);
 test("canonical repository context includes synthetic refs, fork MR identity and selected job without app credentials", async () => {
   await configure(
     "return {version: context.version, action: context.action, origin: context.origin, repository: context.repository, gitlab: context.gitlab, project: context.project, pipeline: context.pipeline, mr: context.mergeRequest, mrs: context.mergeRequests, jobs: context.externalJobs, job: context.job, secrets: Object.keys(context.secrets)};",

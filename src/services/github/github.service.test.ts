@@ -1161,7 +1161,7 @@ describe("GitHub service", () => {
     vi.stubGlobal("fetch", fetchMock);
     const prs = Array.from({ length: 26 }, (_, i) => ({
       id: String(i),
-      headRefOid: "head",
+      headRefOid: i === 1 ? "superseded" : "head",
     }));
     const states = await new GitHubService().actionCenterRequestStates(
       [...prs, prs[0]],
@@ -1169,9 +1169,14 @@ describe("GitHub service", () => {
     );
     expect(states.size).toBe(26);
     expect(states.get("0")).toMatchObject({
+      headMatches: true,
       approvalStatus: "NONE",
       viewerHasApproved: true,
       canMerge: true,
+    });
+    expect(states.get("1")).toMatchObject({
+      headMatches: false,
+      canMerge: false,
     });
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(cacheClient.query).toHaveBeenCalledWith(

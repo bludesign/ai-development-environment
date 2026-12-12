@@ -172,8 +172,16 @@ result, check the item and its provider in AI Dev before starting another
 request. A cancelled workflow can also stop linked runs and commands.
 Dismissing a sidebar notification affects everyone and preserves history.
 Assigning reviewers can update Jira. Build retry requires a failed saved
-build or test, a clean checkout and a compatible agent. Builds with
-additional scripts or automatic export require review in the app.
+build or test, a clean checkout and a compatible agent. Each failed build
+can have one retry through App Intents. If the retry fails, target that
+new build. Builds with additional scripts or automatic export require
+review in the app.
+
+GitLab comments post independently of pending drafts. Finish any pending
+drafts in GitLab before approving or requesting changes. If a decision
+succeeds but the accompanying comment fails, the result is partial.
+Approvals apply to the reviewed commit. A change to a configured GitLab
+pipeline script or a required Jira transition default needs a new preview.
 
 Run the endpoint tests against an isolated database with
 `npx vitest run src/app/api/auth/config/route.test.ts src/app/api/ios/intents/route.test.ts`.

@@ -27,6 +27,8 @@ import { FAILED_REQUEST_PIPELINE_STATUSES } from "./request-pipeline-status";
 
 export type ActionCenterRequestView = {
   codebaseRepositoryId?: string | null;
+  /** False when a later GitHub detail read has superseded the discovery head. */
+  headMatches?: boolean;
   failingPipelines?: FailingPipeline[];
   behindCount?: number | null;
   needsRebase?: boolean;
@@ -310,6 +312,7 @@ export class ActionCenterRequests {
       const candidate = JSON.parse(row.payloadJson) as Candidate;
       const request = candidate.request;
       if (
+        request.headMatches === false ||
         request.repositoryId !== change.snapshot.repositoryGithubId ||
         request.headSha !== change.snapshot.headSha
       )
@@ -429,6 +432,10 @@ export class ActionCenterRequests {
                 providerCanMerge: state.canMerge,
                 request: {
                   ...request,
+                  headMatches: state.headMatches,
+                  failingPipelines: state.headMatches
+                    ? request.failingPipelines
+                    : [],
                   approvalStatus,
                   behindCount: state.behindCount ?? null,
                   needsRebase: state.needsRebase ?? false,
@@ -703,10 +710,13 @@ export class ActionCenterRequests {
                 draft: pr.isDraft,
                 pipelineStatus: pr.pipelineStatus,
                 pipelineUrl: pr.pipelines[0]?.url ?? null,
-                failingPipelines: failingGitHubPipelines({
-                  ...pr,
-                  headSha: pr.headRefOid,
-                }),
+                headMatches: state.headMatches,
+                failingPipelines: state.headMatches
+                  ? failingGitHubPipelines({
+                      ...pr,
+                      headSha: pr.headRefOid,
+                    })
+                  : [],
                 approvalStatus: state.approvalStatus ?? pr.reviewDecision,
                 behindCount: state.behindCount ?? null,
                 needsRebase: state.needsRebase ?? false,

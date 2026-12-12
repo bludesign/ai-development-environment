@@ -4,6 +4,7 @@ import { getPrismaClient } from "@/data/prisma-client";
 import type { ServerServices } from "@/services/server-services";
 import {
   display,
+  IntentError,
   parts,
   requireCurrent,
   type Action,
@@ -81,6 +82,19 @@ export async function prepareAction(
         };
       }
       const tree = row.worktree;
+      const retryRequestId = "ios-retry:" + digest(id);
+      if (tree) {
+        const previous = await db.build.findFirst({
+          where: { worktreeId: tree.id, requestId: retryRequestId },
+          select: { id: true },
+        });
+        if (previous)
+          throw new IntentError(
+            "This build was already retried. Open build " +
+              display(previous.id.slice(0, 8)) +
+              " in AI Dev to check its result.",
+          );
+      }
       const snapshot = snapshotSchema.safeParse(JSON.parse(row.snapshotJson));
       requireCurrent(
         row.status === "FAILED" &&
@@ -122,14 +136,16 @@ export async function prepareAction(
           // Each failed build has one successor, even if two devices confirm concurrently.
           const next = await services.buildsService.rebuildBuild(
             id,
-            "ios-retry:" + digest(id),
+            retryRequestId,
             undefined,
             checkout,
           );
           return {
-            status: ["FAILED", "CANCELLED"].includes(next.status)
-              ? "unchanged"
-              : "submitted",
+            status:
+              next.alreadySubmitted ||
+              ["FAILED", "CANCELLED"].includes(next.status)
+                ? "unchanged"
+                : "submitted",
             resultId: next.id,
           };
         },

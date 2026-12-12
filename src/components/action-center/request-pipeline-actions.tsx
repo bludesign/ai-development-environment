@@ -25,12 +25,16 @@ export function RequestPipelineActions({
   name,
   repositoryId,
   worktreeId,
+  branch,
+  headSha,
   failingPipelines,
 }: {
   compact: boolean;
   name: string;
   repositoryId: string;
   worktreeId: string;
+  branch: string;
+  headSha: string;
   failingPipelines: FailingPipeline[];
 }) {
   const t = useTranslations("actionCenter");
@@ -46,6 +50,7 @@ export function RequestPipelineActions({
   );
   const { triggering, trigger } = useWorktreeQuickAction({
     worktreeId,
+    expectedWorktree: { branch, headSha },
     onError: reportError,
     refresh,
     sessionData: {

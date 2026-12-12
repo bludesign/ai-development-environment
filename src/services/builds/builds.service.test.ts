@@ -39,6 +39,9 @@ import {
 } from "@/services/agent-control";
 
 import { BuildsService } from "./builds.service";
+import { prepareAction } from "@/services/ios-intents/actions";
+import { digest } from "@/services/ios-intents/confirmation";
+import type { ServerServices } from "@/services/server-services";
 import type { TelemetryService } from "@/services/telemetry";
 
 const destination: BuildDestination = {
@@ -632,6 +635,99 @@ describe("BuildsService", () => {
       "SUCCEEDED",
     );
   });
+
+  test.each(["IOS", "ANDROID"])(
+    "a confirmed %s retry never claims an earlier build as a new submission",
+    async (platform) => {
+      const android = platform === "ANDROID";
+      const checkout = { ...worktree(), cleanForAutoBuild: true };
+      checkout.codebase.agent.capabilitiesJson = JSON.stringify([
+        CLEAN_WORKTREE_BUILD_CAPABILITY,
+        android ? ANDROID_BUILD_JOB_KIND : IOS_BUILD_JOB_KIND,
+      ]);
+      const failed = {
+        id: "original",
+        status: "FAILED",
+        updatedAt: new Date(),
+        worktreeId: checkout.id,
+        worktree: checkout,
+        configurationId: android ? null : "saved",
+        androidConfigurationId: android ? "saved" : null,
+        action: "BUILD",
+        destinationType: android ? "HOST" : "SIMULATOR",
+        destinationJson: JSON.stringify(
+          android ? ANDROID_BUILD_DESTINATION : destination,
+        ),
+        snapshotJson: JSON.stringify({
+          platform,
+          configuration: android
+            ? {
+                projectPath: ".",
+                module: ":app",
+                variant: "debug",
+                apkPath: null,
+              }
+            : {
+                source: { kind: "PROJECT", relativePath: "App.xcodeproj" },
+                scheme: "App",
+                buildConfiguration: "Debug",
+              },
+          scripts: [],
+        }),
+      };
+      const oldRetry = {
+        id: "earlier-build",
+        status: "SUCCEEDED",
+        snapshotJson: JSON.stringify({ worktree: { headSha: "previous" } }),
+      };
+      const requestId = "ios-retry:" + digest(failed.id);
+      const requestKey =
+        (android ? "android:" : "") + checkout.id + ":" + requestId;
+      const findFirst = vi
+        .fn()
+        .mockResolvedValueOnce(oldRetry)
+        .mockResolvedValue(null);
+      getPrismaClient.mockResolvedValue({
+        build: {
+          findFirst,
+          findUnique: vi.fn(({ where }) =>
+            where.id === failed.id
+              ? failed
+              : where.requestKey === requestKey
+                ? oldRetry
+                : null,
+          ),
+        },
+      });
+      const createJob = vi.fn();
+      const services = {
+        buildsService: new BuildsService(control(createJob)),
+      } as ServerServices;
+      const preview = () =>
+        prepareAction(
+          {
+            action: "retryBuild",
+            target: "build:original",
+            phase: "preview",
+            requestId: "test",
+          },
+          services,
+          null,
+        );
+      await expect(preview()).rejects.toThrow("already retried");
+      expect(findFirst).toHaveBeenCalledWith({
+        where: { worktreeId: checkout.id, requestId },
+        select: { id: true },
+      });
+      // Another device can claim the successor after the preview check.
+      const plan = await preview();
+      expect(await plan.perform()).toEqual({
+        status: "unchanged",
+        resultId: oldRetry.id,
+      });
+      expect(createJob).not.toHaveBeenCalled();
+    },
+  );
 
   test("a confirmed retry checks branch and HEAD and asks the agent to enforce a clean checkout", async () => {
     const createJob = vi.fn().mockResolvedValue({ id: "job" });

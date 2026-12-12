@@ -167,10 +167,16 @@ export async function prepareCI(
   requireCurrent(
     selected.length && (retryJob || cancel || pipeline.status === "FAILED"),
   );
+  const operation = cancel ? "CANCEL" : "RETRY";
+  const external = selected.filter((item) => item.kind === "EXTERNAL");
+  const externalRevision = external.length
+    ? await api.externalPipelineActionRevision(project, operation, external)
+    : null;
   const state = [
     pipeline.sha,
     pipeline.updatedAt,
     pipeline.status,
+    externalRevision,
     jobs.map((item) => [
       item.id,
       item.status,
@@ -179,7 +185,10 @@ export async function prepareCI(
       item.canRetry,
     ]),
   ];
-  const external = selected.some((item) => item.kind === "EXTERNAL");
+  const includesCanceled =
+    !job &&
+    !cancel &&
+    jobs.some((item) => item.kind !== "EXTERNAL" && item.status === "CANCELED");
   const summary =
     verb +
     " GitLab " +
@@ -187,14 +196,10 @@ export async function prepareCI(
     " pipeline #" +
     display(id) +
     (job ? ", job " + display(selected[0].name) : "") +
-    (external ? " including configured external actions" : "") +
-    (!job &&
-    !cancel &&
-    jobs.some((item) => item.kind !== "EXTERNAL" && item.status === "CANCELED")
-      ? " and canceled native jobs"
-      : "") +
+    (external.length ? " including configured external actions" : "") +
+    (includesCanceled ? " and canceled native jobs" : "") +
     "?";
-  if (job && !external) {
+  if (job && !external.length) {
     requireCurrent(selected[0].kind === "NATIVE");
     return {
       summary,
@@ -212,11 +217,16 @@ export async function prepareCI(
       const { execution } = await api.dispatchPipelineAction(
         project,
         id,
-        cancel ? "CANCEL" : "RETRY",
+        operation,
         "MANUAL",
         job,
-        // Restrict configured external scripts to exactly the reviewed jobs.
-        selected,
+        {
+          externalJobs: external,
+          nativeAllowed:
+            includesCanceled ||
+            selected.some((item) => item.kind !== "EXTERNAL"),
+          reviewedExternalRevision: externalRevision,
+        },
       );
       if (execution?.status === "PARTIAL") return { status: "partial" };
       if (execution?.status === "FAILED" || execution?.status === "UNCERTAIN")

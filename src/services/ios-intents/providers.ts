@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { JiraTransition } from "@/services/jira/types";
 import type { ServerServices } from "@/services/server-services";
 import { prepareCI } from "./ci";
 import {
@@ -36,6 +37,27 @@ function editedFields(value: string) {
 function message(value?: string | null) {
   if (!value?.trim()) throw new IntentError("Enter a message.", 400);
   return value.trim();
+}
+
+function transitionDefaults(transition: JiraTransition) {
+  const fields = Object.entries(transition.resolvedFields ?? {}).map(
+    ([id, value]) => {
+      const field = transition.fields?.find((entry) => entry.id === id);
+      const labels = (Array.isArray(value) ? value : [value]).map((item) => {
+        const key = item?.id ?? item?.name ?? item?.value ?? item;
+        const option = field?.allowedValues.find((entry) => entry.id === key);
+        const name = option?.name ?? item?.name ?? key;
+        requireCurrent(
+          ["string", "number", "boolean"].includes(typeof name) &&
+            String(name).length <= 125,
+          "Open AI Dev to review the required Jira fields.",
+        );
+        return display(String(name));
+      });
+      return display(field?.name ?? id) + " = " + labels.join(", ");
+    },
+  );
+  return fields.length ? " with " + fields.join(", ") : "";
 }
 
 async function prepareTicket(
@@ -94,10 +116,16 @@ async function prepareTicket(
         transition && !transition.unresolvedRequiredFields?.length,
       );
       return {
-        summary: "Move " + label + " to " + display(transition.toStatus) + "?",
+        summary:
+          "Move " +
+          label +
+          " to " +
+          display(transition.toStatus) +
+          transitionDefaults(transition) +
+          "?",
         state: [state, transition],
         perform: async () => {
-          await api.transitionTicket(key, transition.id);
+          await api.transitionTicket(key, transition.id, transition);
           return { status: "submitted" };
         },
       };
@@ -262,25 +290,52 @@ export async function prepareProviderAction(
             outcome === "COMMENT") &&
           (values?.length ?? 0) <= 1 &&
           (outcome !== "COMMENT" || body) &&
+          (outcome !== "REQUEST_CHANGES" || mr.projectPath) &&
           !/^\s*\//m.test(body ?? ""),
       );
+      if (outcome !== "COMMENT")
+        requireCurrent(
+          !(await gl.hasPendingReviewDrafts(projectId, iid)),
+          "Finish the pending review in GitLab before submitting a decision.",
+        );
+      const verb =
+        outcome === "COMMENT"
+          ? "Post a comment on"
+          : outcome === "APPROVE"
+            ? "Approve"
+            : "Request changes on";
+      const subject = `${display(projectId)} !${iid} at ${display(mr.sha.slice(0, 8))}`;
+      const note = outcome !== "COMMENT" && body ? " and post a comment" : "";
       return {
-        summary:
-          "Submit " +
-          outcome.replace("_", " ") +
-          " on " +
-          display(projectId) +
-          " !" +
-          iid +
-          " at " +
-          display(mr.sha.slice(0, 8)) +
-          "?",
-        state: [mr.id, mr.sha, mr.updatedAt],
+        summary: `${verb} ${subject}${note}?`,
+        state: [mr.id, mr.sha, mr.updatedAt, mr.projectPath, mr.targetBranch],
         perform: async () => {
           const fresh = await gl.mergeRequestState(projectId, iid);
-          if (fresh.sha !== mr.sha || fresh.state !== mr.state)
-            return { status: "uncertain" };
-          await gl.submitReview({ projectId, iid, outcome, body });
+          if (
+            fresh.id !== mr.id ||
+            fresh.sha !== mr.sha ||
+            fresh.state !== mr.state ||
+            fresh.projectPath !== mr.projectPath ||
+            fresh.targetBranch !== mr.targetBranch ||
+            fresh.updatedAt !== mr.updatedAt ||
+            (outcome !== "COMMENT" &&
+              (await gl.hasPendingReviewDrafts(projectId, iid)))
+          )
+            return { status: "unchanged" };
+          if (outcome === "APPROVE")
+            await gl.approveMergeRequest(projectId, iid, mr.sha);
+          else if (outcome === "REQUEST_CHANGES") {
+            requireCurrent(mr.projectPath);
+            await gl.requestMergeRequestChanges(projectId, iid, mr.projectPath);
+          }
+          if (body) {
+            try {
+              await gl.addMergeRequestNote(projectId, iid, body);
+            } catch (error) {
+              if (outcome === "COMMENT") throw error;
+              return { status: "partial" };
+            }
+          }
           return { status: "submitted" };
         },
       };

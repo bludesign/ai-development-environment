@@ -21,6 +21,8 @@ const mocks = vi.hoisted(() => ({
   crossOriginError: vi.fn(),
   dismiss: vi.fn(),
   ticketActionState: vi.fn(),
+  ticketTransitions: vi.fn(),
+  transitionTicket: vi.fn(),
   assignableUsers: vi.fn(),
   assignTicket: vi.fn(),
   updateTicket: vi.fn(),
@@ -37,6 +39,7 @@ const mocks = vi.hoisted(() => ({
   cancelActionsWorkflowRun: vi.fn(),
   pipeline: vi.fn(),
   pipelineJobs: vi.fn(),
+  externalPipelineActionRevision: vi.fn(),
   dispatchPipelineAction: vi.fn(),
 }));
 vi.mock("@/data/prisma-client", () => ({
@@ -154,6 +157,7 @@ beforeEach(() => {
   mocks.requireUserPrincipal.mockResolvedValue(user);
   mocks.crossOriginError.mockReturnValue(null);
   mocks.dismiss.mockResolvedValue(true);
+  mocks.externalPipelineActionRevision.mockResolvedValue("revision-one");
   mocks.ticketActionState.mockResolvedValue({
     id: "jira",
     key: "PROJ-123",
@@ -307,6 +311,26 @@ test("rejects a changed GitHub workflow attempt before dispatching cancellation"
   expect(mocks.cancelActionsWorkflowRun).not.toHaveBeenCalled();
 });
 
+test.each(["retryCI", "cancelCI"])(
+  "rejects %s if the selected external script changes",
+  async (action) => {
+    const status = action === "retryCI" ? "FAILED" : "RUNNING";
+    mocks.pipeline.mockResolvedValue({
+      id: "7",
+      projectId: "99",
+      status,
+      sha: "abc",
+    });
+    mocks.pipelineJobs.mockResolvedValue([
+      { id: "55", kind: "EXTERNAL", status, canRetry: true, canCancel: true },
+    ]);
+    const commit = await review(input(action, "gitlab-pipeline:99:7"));
+    mocks.externalPipelineActionRevision.mockResolvedValue("revision-two");
+    expect((await POST(request(commit))).status).toBe(409);
+    expect(mocks.dispatchPipelineAction).not.toHaveBeenCalled();
+  },
+);
+
 test("surfaces partially completed GitLab pipeline work and refuses a second dispatch", async () => {
   mocks.pipeline.mockResolvedValue({
     id: "7",
@@ -326,6 +350,45 @@ test("surfaces partially completed GitLab pipeline work and refuses a second dis
       status: "partial",
     });
   expect(mocks.dispatchPipelineAction).toHaveBeenCalledTimes(1);
+  expect(mocks.dispatchPipelineAction.mock.calls[0].at(-1)).toMatchObject({
+    externalJobs: [{ id: "55" }],
+    nativeAllowed: false,
+    reviewedExternalRevision: "revision-one",
+  });
+});
+
+test("shows the effective Jira resolution and rejects a changed default", async () => {
+  const transition = (id: string) => ({
+    id: "31",
+    toStatus: "Done",
+    fields: [
+      {
+        id: "resolution",
+        name: "Resolution",
+        allowedValues: [
+          { id: "1", name: "Fixed" },
+          { id: "2", name: "Won't Fix" },
+        ],
+      },
+    ],
+    resolvedFields: { resolution: { id } },
+    unresolvedRequiredFields: [],
+  });
+  mocks.ticketTransitions.mockResolvedValue([transition("1")]);
+  const action = { ...input("jiraTransition", "ticket:PROJ-123"), value: "31" };
+  const preview = await (await POST(request(action))).json();
+  expect(preview.summary).toContain("Resolution = Fixed");
+  mocks.ticketTransitions.mockResolvedValue([transition("2")]);
+  const commit = { ...action, phase: "commit", token: preview.token };
+  expect((await POST(request(commit))).status).toBe(409);
+  expect(mocks.transitionTicket).not.toHaveBeenCalled();
+  const fresh = await review({ ...action, requestId: randomUUID() });
+  expect((await POST(request(fresh))).status).toBe(200);
+  expect(mocks.transitionTicket).toHaveBeenCalledWith(
+    "PROJ-123",
+    "31",
+    transition("2"),
+  );
 });
 
 test("private inventory requires explicit keys or kinds and omits device, cache, signing and endpoint secrets", async () => {

@@ -2832,19 +2832,41 @@ export class GitLabService {
     query: string,
     variables: Record<string, unknown>,
   ): Promise<T> {
+    return this.graphql<T>(query, variables, {
+      method: "GET",
+      operation: "GitLabReviewerApprovalRules",
+      requestSource: "WORKTREES",
+    });
+  }
+
+  private async graphql<T>(
+    query: string,
+    variables: Record<string, unknown>,
+    request: {
+      method: "GET" | "POST";
+      operation: string;
+      requestSource: GitLabRequestSource;
+    },
+  ): Promise<T> {
     const connection = await this.connection();
     const endpoint = `${connection.baseUrl.replace(/\/+$/, "")}/api/graphql`;
     const url = new URL(endpoint);
-    url.searchParams.set("query", query);
-    url.searchParams.set("variables", JSON.stringify(variables));
+    const post = request.method === "POST";
+    if (!post) {
+      url.searchParams.set("query", query);
+      url.searchParams.set("variables", JSON.stringify(variables));
+    }
     const startedAt = Date.now();
     let statusCode: number | null = null;
     try {
       const response = await fetch(url, {
+        method: request.method,
         headers: {
           Accept: "application/json",
           Authorization: `Bearer ${connection.token}`,
+          ...(post ? { "Content-Type": "application/json" } : {}),
         },
+        body: post ? JSON.stringify({ query, variables }) : undefined,
         cache: "no-store",
         redirect: "manual",
         signal: AbortSignal.timeout(30_000),
@@ -2866,10 +2888,8 @@ export class GitLabService {
         );
       }
       await this.logCall({
-        method: "GET",
+        ...request,
         endpoint,
-        operation: "GitLabReviewerApprovalRules",
-        requestSource: "WORKTREES",
         requestSummary: stableStringify({ variables }),
         source: "LIVE",
         durationMs: Date.now() - startedAt,
@@ -2879,10 +2899,8 @@ export class GitLabService {
       return body.data;
     } catch (error) {
       await this.logCall({
-        method: "GET",
+        ...request,
         endpoint,
-        operation: "GitLabReviewerApprovalRules",
-        requestSource: "WORKTREES",
         requestSummary: stableStringify({ variables }),
         source: "ERROR",
         durationMs: Date.now() - startedAt,
@@ -2938,6 +2956,77 @@ export class GitLabService {
       body: { reviewer_ids: reviewerIds },
       invalidateProjectId: input.projectId,
     });
+  }
+
+  async hasPendingReviewDrafts(projectId: string, iid: number) {
+    const { data } = await this.get<unknown[]>({
+      path: `/projects/${encodeURIComponent(projectId)}/merge_requests/${iid}/draft_notes`,
+      operation: "GitLabReviewDrafts",
+      source: "MERGE_REQUEST_DETAILS",
+      query: { per_page: 1 },
+      force: true,
+      allowStaleOnError: false,
+      // Draft text is private. Never persist this response in the REST cache.
+      maxAgeSeconds: 0,
+    });
+    if (!Array.isArray(data)) throw new Error("Unable to verify GitLab drafts");
+    return data.length > 0;
+  }
+
+  async addMergeRequestNote(projectId: string, iid: number, body: string) {
+    await this.mutate({
+      method: "POST",
+      path: `/projects/${encodeURIComponent(projectId)}/merge_requests/${iid}/notes`,
+      operation: "GitLabAddMergeRequestNote",
+      source: "MERGE_REQUEST_DETAILS",
+      body: { body },
+      invalidateProjectId: projectId,
+    });
+  }
+
+  async approveMergeRequest(projectId: string, iid: number, sha: string) {
+    await this.mutate({
+      method: "POST",
+      path: `/projects/${encodeURIComponent(projectId)}/merge_requests/${iid}/approve`,
+      operation: "GitLabApproveMergeRequest",
+      source: "MERGE_REQUEST_DETAILS",
+      body: { sha },
+      invalidateProjectId: projectId,
+    });
+  }
+
+  // This mutation changes only the reviewer's decision. The /submit_review
+  // quick action would also publish every pending draft and its quick actions.
+  async requestMergeRequestChanges(
+    projectId: string,
+    iid: number,
+    projectPath: string,
+  ) {
+    this.invalidatePendingGets();
+    const data = await this.graphql<{
+      mergeRequestRequestChanges: {
+        errors: string[];
+        mergeRequest: { id: string } | null;
+      } | null;
+    }>(
+      `mutation RequestChanges($projectPath: ID!, $iid: String!) {
+        mergeRequestRequestChanges(input: { projectPath: $projectPath, iid: $iid }) {
+          errors
+          mergeRequest { id }
+        }
+      }`,
+      { projectPath, iid: String(iid) },
+      {
+        method: "POST",
+        operation: "GitLabRequestChanges",
+        requestSource: "MERGE_REQUEST_DETAILS",
+      },
+    );
+    const result = data.mergeRequestRequestChanges;
+    if (!result?.mergeRequest || result.errors.length)
+      throw new Error("GitLab could not request changes");
+    await this.invalidateCache(projectId);
+    publishIntegrationConfiguration("gitlab");
   }
 
   async submitReview(input: {
@@ -4048,14 +4137,32 @@ export class GitLabService {
     return pipeline;
   }
 
+  async externalPipelineActionRevision(
+    projectId: string,
+    action: ExternalAction,
+    jobs: GitLabJobView[],
+  ) {
+    const match = await externalPipelineActionsService.preflight(
+      projectId,
+      action,
+      jobs,
+    );
+    if (!match || !("revision" in match))
+      throw new Error("External pipeline action is unavailable");
+    return match.revision;
+  }
+
   async dispatchPipelineAction(
     projectId: string,
     pipelineId: string,
     action: ExternalAction,
     origin: ActionOrigin = "MANUAL",
     jobId?: string,
-    automaticJobs?: GitLabJobView[],
-    nativeAllowed = true,
+    scope?: {
+      externalJobs: GitLabJobView[];
+      nativeAllowed: boolean;
+      reviewedExternalRevision?: string | null;
+    },
   ) {
     const pipeline = await this.pipeline(projectId, pipelineId, true);
     const jobs = await this.pipelineJobs(projectId, pipelineId, true, pipeline);
@@ -4068,16 +4175,26 @@ export class GitLabService {
       (job) =>
         eligibleExternalJob(job, action, origin === "AUTOMATIC") &&
         (!jobId || job.id === jobId) &&
-        (!automaticJobs ||
-          automaticJobs.some((target) => target.id === job.id)),
+        (!scope || scope.externalJobs.some((target) => target.id === job.id)),
     );
     if (jobId && !eligible.length)
       throw new Error(
         "This external status is no longer eligible for the requested action",
       );
+    if (
+      scope?.reviewedExternalRevision !== undefined &&
+      (eligible.length !== scope.externalJobs.length ||
+        eligible.some(
+          (job) =>
+            !scope.externalJobs.some(
+              (target) => target.id === job.id && target.status === job.status,
+            ),
+        ))
+    )
+      throw new Error("External pipeline jobs changed after confirmation");
     const native =
       !jobId &&
-      nativeAllowed &&
+      scope?.nativeAllowed !== false &&
       jobs.some(
         (job) =>
           job.kind !== "EXTERNAL" &&
@@ -4087,7 +4204,7 @@ export class GitLabService {
             : activeStates.has(job.status)),
       );
     if (!eligible.length) {
-      if (jobId || automaticJobs) {
+      if (jobId || scope) {
         if (!native) throw new Error("No eligible pipeline work remains");
       }
       return {
@@ -4107,6 +4224,7 @@ export class GitLabService {
       selectedJob,
       action,
       origin,
+      reviewedRevision: scope?.reviewedExternalRevision ?? undefined,
       native: native
         ? () => this.nativePipelineAction(projectId, pipelineId, action)
         : undefined,
@@ -4725,8 +4843,7 @@ export class GitLabService {
           "RETRY",
           "AUTOMATIC",
           undefined,
-          externalJobs,
-          nativeAllowed,
+          { externalJobs, nativeAllowed },
         );
         if (dispatched.execution)
           await externalPipelineActionsService.finishAutomatic(

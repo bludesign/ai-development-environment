@@ -306,6 +306,7 @@ export type TriggerWorkflowInput = {
   sessionData?: Record<string, unknown> | null;
   resourceKind?: string | null;
   resourceId?: string | null;
+  expectedWorktree?: { branch: string; headSha: string } | null;
   subjectKey?: string | null;
   /** Key of the option picked on a choice trigger; null runs the plain one. */
   choice?: string | null;
@@ -3121,6 +3122,7 @@ export class WorkflowsService {
       subjectKey,
       payload,
       idempotencyKey ?? `manual:${workflow.id}:${randomUUID()}`,
+      { expectedWorktree: input.expectedWorktree },
     );
     publishRunChanged(run.id);
     return this.run(run.id);
@@ -3135,8 +3137,15 @@ export class WorkflowsService {
     subjectKey: string,
     payload: Record<string, unknown>,
     idempotencyKey: string,
-    parentRunId: string | null = null,
-    deliveryId: string | null = null,
+    {
+      parentRunId = null,
+      deliveryId = null,
+      expectedWorktree,
+    }: {
+      parentRunId?: string | null;
+      deliveryId?: string | null;
+      expectedWorktree?: TriggerWorkflowInput["expectedWorktree"];
+    } = {},
   ): Promise<WorkflowRun> {
     const prisma = await getPrismaClient();
     return prisma.$transaction(async (transaction) => {
@@ -3164,15 +3173,39 @@ export class WorkflowsService {
         "Session data",
       );
       const requestedWorktreeId = getSessionValue(sessionSeed, "worktree.id");
-      const worktreeId =
+      const worktree =
         typeof requestedWorktreeId === "string" && requestedWorktreeId
-          ? ((
-              await transaction.worktree.findUnique({
-                where: { id: requestedWorktreeId },
-                select: { id: true },
-              })
-            )?.id ?? null)
+          ? await transaction.worktree.findUnique({
+              where: { id: requestedWorktreeId },
+              select: {
+                id: true,
+                branch: true,
+                headSha: true,
+                availability: true,
+                missingAt: true,
+              },
+            })
           : null;
+      // The checkout can move while the menu is open or while session data
+      // is being loaded. Verify both snapshots before creating or coalescing.
+      if (
+        expectedWorktree &&
+        (!worktree ||
+          worktree.id !== payload.resourceId ||
+          worktree.availability !== "AVAILABLE" ||
+          worktree.missingAt !== null ||
+          worktree.branch !== expectedWorktree.branch ||
+          worktree.headSha !== expectedWorktree.headSha ||
+          getSessionValue(sessionSeed, "worktree.branch") !==
+            expectedWorktree.branch ||
+          getSessionValue(sessionSeed, "worktree.headSha") !==
+            expectedWorktree.headSha)
+      ) {
+        throw new Error(
+          "The worktree changed or is unavailable. Refresh before starting the workflow.",
+        );
+      }
+      const worktreeId = worktree?.id ?? null;
       if (workflow.overlapPolicy === "COALESCE_LATEST") {
         const queued = await transaction.workflowRun.findFirst({
           where: {
@@ -3354,8 +3387,7 @@ export class WorkflowsService {
               event.subjectKey,
               payload,
               deliveryId,
-              null,
-              deliveryId,
+              { deliveryId },
             );
             publishRunChanged(run.id);
           }
@@ -5797,7 +5829,7 @@ export class WorkflowsService {
       run.id,
       { sessionData: mapped, parentRunId: run.id },
       `${attempt.id}:subworkflow:${version.id}`,
-      run.id,
+      { parentRunId: run.id },
     );
     publishRunChanged(child.id);
     return {

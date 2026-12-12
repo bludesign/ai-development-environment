@@ -466,6 +466,7 @@ export class ActionCenterService {
         // Provider links match a source branch, but the checkout can move between scans.
         request.failingPipelines ??= [];
         request.codebaseRepositoryId =
+          request.headMatches !== false &&
           worktree?.availability === "AVAILABLE" &&
           worktree.missingAt === null &&
           worktree.branch &&
