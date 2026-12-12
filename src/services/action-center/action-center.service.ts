@@ -2,6 +2,7 @@ import "server-only";
 
 import {
   actionCenterSettings,
+  requestReason,
   type ActionCenterRequests,
   type ActionCenterRequestView,
 } from "./action-center-requests";
@@ -500,6 +501,9 @@ export class ActionCenterService {
         : [];
       for (const { record, data } of parsed) {
         const request = data.request;
+        // A status change can land between index selection and hydration.
+        // Use the same saved request for its classification and check status.
+        const reason = requestReason(request);
         const worktree =
           worktrees.find((worktree) => worktree.id === data.worktreeId) ?? null;
         // Provider links match a source branch, but the checkout can move between scans.
@@ -535,8 +539,7 @@ export class ActionCenterService {
         hydratedItems.push({
           key,
           resourceKind: record.resourceKind as ActionCenterResourceKind,
-          reason:
-            indexedReasons.get(key) ?? (record.reason as ActionCenterReason),
+          reason,
           resourceId: record.id,
           href,
           displayNumber: request.number,

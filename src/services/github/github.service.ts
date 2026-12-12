@@ -7,6 +7,10 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 
 import { getPrismaClient } from "@/data/prisma-client";
 import {
+  agentEventBus,
+  GITHUB_PULL_REQUEST_OBSERVED_TOPIC,
+} from "@/services/agent-control";
+import {
   hasLocalSourceWorktrees,
   mergeReservationBlockedReason,
   recoverMergeReservations,
@@ -65,6 +69,7 @@ import type {
   GitHubPullRequestLiveStatus,
   GitHubPullRequestMergeOptions,
   GitHubPullRequestMergeResult,
+  GitHubPullRequestObservation,
   GitHubPullRequestPage,
   GitHubPullRequestScope,
   GitHubPullRequestState,
@@ -2928,6 +2933,7 @@ export class GitHubService {
   ) {
     type State = {
       headMatches: boolean;
+      fetchedAt?: number;
       approvalStatus?: string;
       behindCount?: number | null;
       needsRebase?: boolean;
@@ -3024,6 +3030,7 @@ export class GitHubService {
         const headMatches = node.headRefOid === pr.headRefOid;
         result.set(pr.id, {
           headMatches,
+          fetchedAt: this.graphqlFetchedAt.get(node)?.getTime(),
           approvalStatus:
             node.reviewDecision === undefined
               ? undefined
@@ -5189,8 +5196,9 @@ export class GitHubService {
         ),
       ),
     });
-    return {
+    const live = {
       id: pullRequest.id,
+      headFetchedAt: sourceFetchedAt.getTime(),
       ...(pullRequest.author !== undefined && {
         authorLogin: pullRequest.author?.login ?? null,
       }),
@@ -5208,7 +5216,26 @@ export class GitHubService {
       viewerCanEnableAutoMerge: Boolean(pullRequest.viewerCanEnableAutoMerge),
       viewerCanDisableAutoMerge: Boolean(pullRequest.viewerCanDisableAutoMerge),
       headRefOid: pullRequest.headRefOid,
-    };
+    } satisfies GitHubPullRequestLiveStatus;
+    // A different PR head can point to an already-known snapshot, so it may
+    // have no pipeline change event of its own. Exclude discovery scans.
+    if (
+      requestSource === "WORKTREES" ||
+      requestSource === "PULL_REQUEST_DETAILS"
+    )
+      agentEventBus.publish<GitHubPullRequestObservation>(
+        GITHUB_PULL_REQUEST_OBSERVED_TOPIC,
+        {
+          id: live.id,
+          fetchedAt: live.headFetchedAt,
+          updatedAt: pullRequest.updatedAt,
+          snapshot: canonical.snapshot,
+          reviewDecision: live.reviewDecision,
+          isDraft: live.isDraft,
+          state: live.state,
+        },
+      );
+    return live;
   }
 
   private async normalizePullRequest(

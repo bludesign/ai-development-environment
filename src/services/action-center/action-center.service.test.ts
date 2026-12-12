@@ -358,7 +358,11 @@ describe("ActionCenterService", () => {
               {
                 resourceId: record.id,
                 resourceKind,
-                reason,
+                // Simulate a new pending commit between selection and hydration.
+                reason:
+                  request.pipelineStatus === "PENDING"
+                    ? "READY_TO_MERGE"
+                    : reason,
                 key: `${resourceKind}:${record.id}`,
               },
             ])
@@ -371,6 +375,7 @@ describe("ActionCenterService", () => {
       );
 
       const { items } = await new ActionCenterService().list();
+      expect(items[0]?.reason).toBe(reason);
       expect(items[0]?.request).toMatchObject({
         codebaseRepositoryId: repositoryId,
         failingPipelines:

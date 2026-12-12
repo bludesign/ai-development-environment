@@ -515,6 +515,7 @@ describe("request visibility in the mixed index", () => {
     [true, false, "APPROVED", "RUNNING", true],
     [false, true, "REVIEW_REQUIRED", "SUCCESS", true],
     [true, true, "NONE", "SUCCESS", true],
+    [true, true, "NONE", "PENDING", false],
     [true, true, "NOT_REQUIRED", "NONE", true],
     [true, true, "APPROVED", "QUEUED", false],
     [true, true, "APPROVED", "WAITING_FOR_RESOURCE", false],

@@ -486,6 +486,8 @@ export type GitHubActionsWorkflowRunPage = {
 
 export type GitHubPullRequestView = {
   updatedAt?: string;
+  /** Original GraphQL response time in milliseconds, including on cache hits. */
+  headFetchedAt?: number;
   id: string;
   number: number;
   title: string;
@@ -521,6 +523,7 @@ export type GitHubPullRequestView = {
 export type GitHubPullRequestLiveStatus = Pick<
   GitHubPullRequestView,
   | "id"
+  | "headFetchedAt"
   | "authorLogin"
   | "pipelineStatus"
   | "pipelines"
@@ -537,6 +540,16 @@ export type GitHubPullRequestLiveStatus = Pick<
   | "viewerCanDisableAutoMerge"
   | "headRefOid"
 >;
+
+export type GitHubPullRequestObservation = {
+  id: string;
+  fetchedAt: number;
+  updatedAt?: string;
+  snapshot: GitHubPipelineStatusSnapshotView;
+  reviewDecision: GitHubReviewDecision;
+  isDraft: boolean;
+  state: GitHubPullRequestState;
+};
 
 export type GitHubPullRequestActor = {
   login: string;

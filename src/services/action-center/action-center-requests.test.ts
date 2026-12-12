@@ -4,12 +4,15 @@ import { PrismaBetterSqlite3 } from "@prisma/adapter-better-sqlite3";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { PrismaClient } from "@/generated/prisma/client";
 import type { GitHubService } from "@/services/github";
+import type { GitHubPullRequestObservation } from "@/services/github/types";
 import type { GitLabService } from "@/services/gitlab";
 import type { PollingService } from "@/services/polling";
 import type { NotificationsService } from "@/services/notifications";
 import {
   agentEventBus,
+  ACTION_CENTER_CHANGED_TOPIC,
   GITHUB_PIPELINE_STATUS_CHANGED_TOPIC,
+  GITHUB_PULL_REQUEST_OBSERVED_TOPIC,
   INTEGRATION_CONFIGURATION_CHANGED_TOPIC,
 } from "@/services/agent-control";
 import { AsyncEventBus } from "@/services/agent-control/event-bus";
@@ -50,6 +53,30 @@ const request = (id: string, extra = {}) => ({
   ...extra,
 });
 
+function observation(
+  headSha = "new",
+  fetchedAt = 200,
+): GitHubPullRequestObservation {
+  return {
+    id: "mine",
+    state: "OPEN",
+    isDraft: false,
+    reviewDecision: "NONE",
+    fetchedAt,
+    updatedAt: now,
+    snapshot: {
+      repositoryGithubId: "repo",
+      repositoryNameWithOwner: "acme/app",
+      repositoryUrl: "https://github.com/acme/app",
+      headSha,
+      revision: 1,
+      pipelineStatus: "PENDING",
+      pipelines: [],
+      updatedAt: now,
+    },
+  };
+}
+
 describe("Action Center request discovery", () => {
   let prisma: PrismaClient;
   let github: ReturnType<typeof githubStub>;
@@ -62,6 +89,7 @@ describe("Action Center request discovery", () => {
       mergeBlockedReason: null,
     });
     return {
+      pipelineStatus: { snapshot: vi.fn().mockResolvedValue(null) },
       actionCenterRequestStates: vi.fn(
         async (prs: Array<{ id: string }>) =>
           new Map(
@@ -236,6 +264,259 @@ describe("Action Center request discovery", () => {
     expect(firstCutoff).toBe("2026-09-29T00:00:00.000Z");
     expect(await prisma.actionCenterRequest.count()).toBe(0);
     expect(gitlab.getSettings).not.toHaveBeenCalled();
+  });
+
+  describe("GitHub head and check freshness", () => {
+    const ready = {
+      headMatches: true,
+      viewerHasApproved: false,
+      canMerge: true,
+      mergeBlockedReason: null,
+      fetchedAt: 100,
+    };
+    const read = async () => {
+      const row = await prisma.actionCenterRequest.findFirstOrThrow();
+      return { reason: row.reason, ...JSON.parse(row.payloadJson) };
+    };
+    const setup = async () => {
+      github.pullRequests.mockImplementation(async (scope) => ({
+        items:
+          scope === "MINE"
+            ? [
+                request("mine", {
+                  headFetchedAt: 100,
+                  pipelineRevision: 12,
+                  reviewDecision: "NONE",
+                  pipelines: [
+                    { url: "https://github.com/acme/app/actions/runs/1" },
+                  ],
+                }),
+              ]
+            : [],
+        hasNextPage: false,
+        endCursor: null,
+      }));
+      github.actionCenterRequestState.mockResolvedValue(ready);
+      const index = service();
+      await index.refresh(["GITHUB"]);
+      expect(await read()).toMatchObject({ reason: "READY_TO_MERGE" });
+      const updates = index as unknown as {
+        applyGitHubObservation(
+          event: GitHubPullRequestObservation,
+        ): Promise<void>;
+        applyGitHubPipeline(event: unknown): Promise<void>;
+      };
+      const pipeline = (
+        headSha: string,
+        revision: number,
+        pipelineStatus: string,
+      ) =>
+        updates.applyGitHubPipeline({
+          githubPipelineStatusChanged: {
+            snapshot: {
+              ...observation(headSha).snapshot,
+              revision,
+              pipelineStatus,
+            },
+          },
+        });
+      return { index, updates, pipeline };
+    };
+
+    test("invalidates the old head before the targeted GitHub lookup, even if cached discovery still reports success", async () => {
+      const { index, pipeline } = await setup();
+      const events = new AsyncEventBus();
+      vi.spyOn(agentEventBus, "iterate").mockImplementation((topic) =>
+        events.iterate(topic),
+      );
+      const publish = vi.spyOn(agentEventBus, "publish");
+      vi.useFakeTimers();
+      index.start();
+      const lookup = deferred<typeof ready>();
+      const started = deferred<void>();
+      github.actionCenterRequestState.mockImplementationOnce(() => {
+        started.resolve();
+        return lookup.promise;
+      });
+      github.pullRequests.mockClear();
+      events.publish(GITHUB_PULL_REQUEST_OBSERVED_TOPIC, observation());
+      await started.promise;
+      expect(github.pullRequests).not.toHaveBeenCalled();
+      expect(github.actionCenterRequestStates).toHaveBeenLastCalledWith(
+        [{ id: "mine", headRefOid: "new" }],
+        "alice",
+        true,
+      );
+      expect(publish).toHaveBeenCalledWith(ACTION_CENTER_CHANGED_TOPIC, {
+        actionCenterChanged: true,
+      });
+      const pending = {
+        reason: "ACTIVE",
+        pipelineRevision: 1,
+        request: {
+          headSha: "new",
+          pipelineStatus: "PENDING",
+          canMerge: false,
+          pipelineUrl: null,
+        },
+      };
+      expect(await read()).toMatchObject(pending);
+      await index.refresh(["GITHUB"]);
+      await pipeline("sha", 13, "SUCCESS");
+      expect(await read()).toMatchObject(pending);
+      lookup.resolve({ ...ready, fetchedAt: 220 });
+      await vi.waitFor(async () =>
+        expect((await read()).stateFetchedAt).toBe(220),
+      );
+      expect(await read()).toMatchObject(pending);
+      await pipeline("new", 2, "SUCCESS");
+      expect(await read()).toMatchObject({
+        reason: "READY_TO_MERGE",
+        request: { headSha: "new", canMerge: true },
+      });
+    });
+
+    test("rejects unlinked check events, another repository, and delayed observations from an older head", async () => {
+      const { updates, pipeline } = await setup();
+      await pipeline("unpushed-local-commit", 30, "PENDING");
+      const other = observation();
+      other.snapshot.repositoryGithubId = "other";
+      await updates.applyGitHubObservation(other);
+      await updates.applyGitHubObservation({ ...observation(), id: "unknown" });
+      await updates.applyGitHubObservation(observation("older", 50));
+      await updates.applyGitHubObservation({
+        ...observation("older", 300),
+        updatedAt: "2020-01-01T00:00:00Z",
+      });
+      expect(await read()).toMatchObject({
+        reason: "READY_TO_MERGE",
+        request: { headSha: "sha" },
+      });
+      expect(github.actionCenterRequestStates).toHaveBeenCalledOnce();
+    });
+
+    test("keeps the most recent revision during a rerun and an overlapping scan of the same commit", async () => {
+      const { index, pipeline } = await setup();
+      const started = deferred<void>();
+      const scan = deferred<typeof ready>();
+      github.actionCenterRequestState.mockImplementationOnce(() => {
+        started.resolve();
+        return scan.promise;
+      });
+      const refresh = index.refresh(["GITHUB"]);
+      await started.promise;
+      await pipeline("sha", 14, "PENDING");
+      await pipeline("sha", 13, "SUCCESS");
+      scan.resolve(ready);
+      await refresh;
+      expect(await read()).toMatchObject({
+        pipelineRevision: 14,
+        reason: "ACTIVE",
+        request: { pipelineStatus: "PENDING", canMerge: false },
+      });
+    });
+
+    test.each(["sha", "new"])(
+      "replays a pending observation for %s that arrives during initial discovery",
+      async (headSha) => {
+        const index = service();
+        const started = deferred<void>();
+        const scan = deferred<typeof ready>();
+        github.pullRequests.mockResolvedValue({
+          items: [request("mine", { headFetchedAt: 100, pipelineRevision: 0 })],
+          hasNextPage: false,
+          endCursor: null,
+        });
+        github.actionCenterRequestState.mockImplementationOnce(() => {
+          started.resolve();
+          return scan.promise;
+        });
+        const refresh = index.refresh(["GITHUB"]);
+        await started.promise;
+        const update = (
+          index as unknown as {
+            applyGitHubObservation(
+              event: GitHubPullRequestObservation,
+            ): Promise<void>;
+          }
+        ).applyGitHubObservation(observation(headSha));
+        scan.resolve(ready);
+        await Promise.all([refresh, update]);
+        expect(await read()).toMatchObject({
+          request: { headSha, pipelineStatus: "PENDING", canMerge: false },
+        });
+        expect(github.actionCenterRequestStates).toHaveBeenCalledTimes(
+          headSha === "sha" ? 1 : 2,
+        );
+      },
+    );
+
+    test("keeps an unverified head blocked on a provider error until fresh discovery confirms it", async () => {
+      const { index, updates } = await setup();
+      const event = observation();
+      event.snapshot.pipelineStatus = "SUCCESS";
+      github.actionCenterRequestState.mockRejectedValueOnce(
+        new Error("offline"),
+      );
+      await expect(updates.applyGitHubObservation(event)).rejects.toThrow(
+        "offline",
+      );
+      await index.refresh(["GITHUB"]);
+      expect(await read()).toMatchObject({
+        reason: "ACTIVE",
+        request: { headSha: "new", pipelineStatus: "SUCCESS", canMerge: false },
+      });
+      github.pullRequests.mockResolvedValue({
+        items: [
+          request("mine", {
+            headRefOid: "new",
+            headFetchedAt: 300,
+            pipelineRevision: 1,
+          }),
+        ],
+        hasNextPage: false,
+        endCursor: null,
+      });
+      github.actionCenterRequestState.mockResolvedValue({
+        ...ready,
+        fetchedAt: 310,
+        viewerHasApproved: true,
+      });
+      await index.refresh(["GITHUB"]);
+      expect(await read()).toMatchObject({
+        reason: "READY_TO_MERGE",
+        request: { headSha: "new", canMerge: true },
+      });
+    });
+
+    test("uses checks recorded before the switch and only restores readiness after GitHub clears the blocker", async () => {
+      const { updates, pipeline } = await setup();
+      const event = observation();
+      github.pipelineStatus.snapshot.mockResolvedValueOnce({
+        ...event.snapshot,
+        revision: 2,
+      });
+      event.snapshot.pipelineStatus = "SUCCESS";
+      github.actionCenterRequestState.mockResolvedValueOnce({
+        ...ready,
+        canMerge: false,
+        fetchedAt: 210,
+      });
+      await updates.applyGitHubObservation(event);
+      expect(await read()).toMatchObject({
+        pipelineRevision: 2,
+        request: { canMerge: false, pipelineStatus: "PENDING" },
+      });
+      github.actionCenterRequestState.mockResolvedValueOnce({
+        ...ready,
+        fetchedAt: 250,
+      });
+      await pipeline("new", 3, "SUCCESS");
+      expect(await read()).toMatchObject({
+        reason: "READY_TO_MERGE",
+        stateFetchedAt: 250,
+      });
+    });
   });
 
   test("applies pipeline observations locally without scanning either provider", async () => {
