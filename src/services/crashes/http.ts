@@ -50,7 +50,7 @@ export function jsonError(
 
 /** Maps the errors crash and dSYM handling throw onto HTTP responses. */
 export function crashErrorResponse(error: unknown, context: string): Response {
-  if (error instanceof CrashParseError) {
+  if (CrashParseError.is(error)) {
     return jsonError(error.status, error.code, error.message);
   }
   if (error instanceof CrashRequestError) {

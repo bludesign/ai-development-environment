@@ -100,9 +100,12 @@ async function importDsym(metadata = {}) {
   });
 }
 
-async function ingest(name: string) {
+async function ingest(
+  name: string,
+  bytes = readFileSync(join(fixtures, name)),
+) {
   return service.ingestCrashReport({
-    bytes: readFileSync(join(fixtures, name)),
+    bytes,
     filename: name,
     uploader: {
       source: "API",
@@ -368,6 +371,39 @@ describe("CrashesService", () => {
     ]);
     expect(first!.signature).toBe(second!.signature);
     expect(await service.similarCrashCount(first!)).toBe(1);
+  });
+
+  test("stores metadata-only extension crashes separately without claiming symbolication", async () => {
+    const snapshot = (id: string) =>
+      Buffer.from(
+        [
+          JSON.stringify({ bug_type: "309", incident_id: id }),
+          JSON.stringify({
+            exception: { type: "EXC_BREAKPOINT", codes: "0x1" },
+            asi: { CrashReportExtension: ["App-generated crash report"] },
+            threads: [],
+          }),
+        ].join("\n"),
+      );
+    const first = await ingest("extension.ips", snapshot("first"));
+    const second = await ingest("extension.ips", snapshot("second"));
+    const retry = await ingest("extension.ips", snapshot("first"));
+    const crash = first.crashes[0]!;
+    expect(crash).toMatchObject({
+      status: "FAILED",
+      statusMessage:
+        "CrashReportExtension captured no stack frames to symbolicate.",
+      signatureTitle: "EXC_BREAKPOINT",
+      crashedThread: null,
+      jobId: null,
+    });
+    expect(second.crashes[0]!.signature).not.toBe(crash.signature);
+    expect(retry.duplicate).toBe(true);
+    expect(retry.crashes[0]!.id).toBe(crash.id);
+    expect(await service.symbolicate(crash.id)).toMatchObject({
+      status: "FAILED",
+      signature: crash.signature,
+    });
   });
 
   test("treats a re-sent report and a re-uploaded zip as duplicates", async () => {
