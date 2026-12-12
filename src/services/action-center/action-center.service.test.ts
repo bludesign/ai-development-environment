@@ -84,7 +84,7 @@ const reasonPriority = {
   BLOCKED: 1,
   FAILED: 2,
   UNRUN_BUILD: 3,
-  ACTIVE: 4,
+  ACTIVE: 7,
 } as const;
 
 function actionCenterIndex(acknowledgedResourceIds: string[] = []) {
@@ -132,7 +132,12 @@ function actionCenterIndex(acknowledgedResourceIds: string[] = []) {
       key: "BUILD:build-active",
       updatedAt: at(8).toISOString(),
     },
-  ].filter(({ resourceId }) => !acknowledged.has(resourceId));
+  ]
+    .filter(({ resourceId }) => !acknowledged.has(resourceId))
+    .map((row) => ({
+      ...row,
+      priority: reasonPriority[row.reason as keyof typeof reasonPriority],
+    }));
 
   return vi.fn().mockImplementation((query: string, ...values: unknown[]) => {
     if (query.includes("COUNT(*)")) {
@@ -151,8 +156,7 @@ function actionCenterIndex(acknowledgedResourceIds: string[] = []) {
     const limit = Number(values[8]);
     const remaining = hasCursor
       ? rows.filter((row) => {
-          const priority =
-            reasonPriority[row.reason as keyof typeof reasonPriority];
+          const { priority } = row;
           return (
             priority > cursorPriority ||
             (priority === cursorPriority &&
@@ -438,6 +442,85 @@ describe("ActionCenterService", () => {
     );
     expect(database.workflowRun.findMany).not.toHaveBeenCalled();
     expect(database.build.findMany).not.toHaveBeenCalled();
+    expect(database.worktree.findMany).not.toHaveBeenCalled();
+  });
+
+  test("hydrates a dirty worktree alongside its workflow and uses the stable index cursor", async () => {
+    const checkout = {
+      ...worktree,
+      availability: "AVAILABLE",
+      missingAt: null,
+      headSha: "current-sha",
+      hasStagedChanges: false,
+      hasUnstagedChanges: true,
+      createdAt: at(6),
+      updatedAt: at(15),
+      codebase: {
+        agent: { baseRepoDirectory: "/repos" },
+        repositoryId: "local-repo",
+        repository: { name: "Demo" },
+      },
+    };
+    const row = {
+      key: `WORKTREE:${checkout.id}`,
+      resourceKind: "WORKTREE",
+      resourceId: checkout.id,
+      reason: "DIRTY_WORKTREE",
+      priority: BigInt(6),
+      updatedAt: checkout.createdAt.toISOString(),
+    };
+    const database = prisma({
+      $queryRawUnsafe: vi
+        .fn()
+        .mockResolvedValueOnce([
+          {
+            resourceKind: "WORKFLOW",
+            resourceId: "workflow-blocked",
+            key: "WORKFLOW:workflow-blocked",
+            reason: "BLOCKED",
+          },
+          row,
+          { ...row, resourceId: "other", key: "WORKTREE:other" },
+        ])
+        .mockResolvedValueOnce([{ totalCount: 3, needsAttentionCount: 3 }]),
+      worktree: { findMany: vi.fn().mockResolvedValue([checkout]) },
+    });
+    getPrismaClient.mockResolvedValue(database);
+    const { items, nextCursor } = await new ActionCenterService().list({
+      first: 2,
+    });
+    expect(database.worktree.findMany).toHaveBeenCalledTimes(1);
+    expect(database.worktree.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: { in: [checkout.id] } },
+      }),
+    );
+    expect(items).toMatchObject([
+      { key: "WORKFLOW:workflow-blocked", worktree: { id: checkout.id } },
+      {
+        key: row.key,
+        resourceKind: "WORKTREE",
+        reason: "DIRTY_WORKTREE",
+        href: "/dashboard/worktrees/worktree-1",
+        label: "Demo",
+        status: "DIRTY",
+        updatedAt: checkout.updatedAt.toISOString(),
+        worktree: {
+          ...worktree,
+          codebaseRepositoryId: "local-repo",
+          headSha: "current-sha",
+        },
+        failureFingerprint: null,
+        dismissalFingerprint: null,
+      },
+    ]);
+    expect(
+      JSON.parse(Buffer.from(nextCursor!, "base64url").toString()),
+    ).toMatchObject({
+      priority: 6,
+      key: row.key,
+      updatedAt: row.updatedAt,
+    });
   });
 
   test("hides an acknowledged failure and paginates the mixed feed", async () => {

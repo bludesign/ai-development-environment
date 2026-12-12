@@ -20,28 +20,50 @@ import type { FailingPipeline } from "@/services/worktrees/pipeline-repair";
 
 import { useActionCenter } from "./action-center-provider";
 
-export function RequestPipelineActions({
-  compact,
-  name,
-  repositoryId,
-  worktreeId,
-  branch,
-  headSha,
-  failingPipelines,
-}: {
-  compact: boolean;
+type WorktreeQuickActionsProps = {
   name: string;
   repositoryId: string;
   worktreeId: string;
-  branch: string;
-  headSha: string;
-  failingPipelines: FailingPipeline[];
-}) {
+} & (
+  | {
+      kind: "FAILING_PIPELINE";
+      compact: boolean;
+      branch: string;
+      headSha: string;
+      failingPipelines: FailingPipeline[];
+    }
+  | {
+      kind: "STANDARD";
+      compact?: false;
+      branch: string | null;
+      headSha: string | null;
+    }
+);
+
+function pipelineSessionData(failingPipelines: FailingPipeline[]) {
+  return {
+    worktree: {
+      // GraphQL returns null for optional IDs that worktree quick actions omit.
+      failingPipelines: failingPipelines.map(
+        ({ repositoryGithubId, projectId, workflowRunId, ...failure }) => ({
+          ...failure,
+          ...(repositoryGithubId && { repositoryGithubId }),
+          ...(projectId && { projectId }),
+          ...(workflowRunId && { workflowRunId }),
+        }),
+      ),
+    },
+  };
+}
+
+export function WorktreeQuickActions(props: WorktreeQuickActionsProps) {
+  const { kind, compact, name, repositoryId, worktreeId, branch, headSha } =
+    props;
   const t = useTranslations("actionCenter");
   const workflowsT = useTranslations("workflows");
   const { reportError, refresh } = useActionCenter();
   const workflows = useWorkflowQuickActions(
-    "FAILING_PIPELINE",
+    kind,
     "WORKTREE",
     repositoryId,
   ).filter(
@@ -50,26 +72,23 @@ export function RequestPipelineActions({
   );
   const { triggering, trigger } = useWorktreeQuickAction({
     worktreeId,
-    expectedWorktree: { branch, headSha },
+    expectedWorktree: branch && headSha ? { branch, headSha } : undefined,
     onError: reportError,
     refresh,
-    sessionData: {
-      worktree: {
-        // GraphQL returns null for optional IDs that worktree quick actions omit.
-        failingPipelines: failingPipelines.map(
-          ({ repositoryGithubId, projectId, workflowRunId, ...failure }) => ({
-            ...failure,
-            ...(repositoryGithubId && { repositoryGithubId }),
-            ...(projectId && { projectId }),
-            ...(workflowRunId && { workflowRunId }),
-          }),
-        ),
-      },
-    },
+    // The server hydrates the current worktree context from its ID.
+    sessionData:
+      props.kind === "FAILING_PIPELINE"
+        ? pipelineSessionData(props.failingPipelines)
+        : {},
   });
   if (!workflows.length) return null;
 
-  const label = t("failedPipelineActionsNamed", { name });
+  const label = t(
+    kind === "FAILING_PIPELINE"
+      ? "failedPipelineActionsNamed"
+      : "dirtyWorktreeActionsNamed",
+    { name },
+  );
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>

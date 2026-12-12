@@ -112,6 +112,8 @@ export const ACTION_CENTER_DEFAULTS = {
   confirmClearAllNotifications: true,
   showIntegrationCountsInSidebar: true,
   showWorktreeCountsInSidebar: true,
+  showDirtyWorktreesInActionCenter: false,
+  showDirtyWorktreesInSidebar: true,
 };
 
 export function actionCenterRequestCutoff(maximumRequestAgeDays: number) {

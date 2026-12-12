@@ -12,6 +12,8 @@ enum ActionCenterResourceKind {
   BUILD
   "Represents the workflow option."
   WORKFLOW
+  "A local Git worktree."
+  WORKTREE
 }
 
 "Reasons reported for action center."
@@ -28,6 +30,8 @@ enum ActionCenterReason {
   FAILED
   "Indicates unrun build as the reason."
   UNRUN_BUILD
+  "The worktree has staged or unstaged changes."
+  DIRTY_WORKTREE
   "Indicates active as the reason."
   ACTIVE
 }
@@ -36,6 +40,10 @@ enum ActionCenterReason {
 type ActionCenterWorktree {
   "Stable identifier for this action center worktree."
   id: ID!
+  "Local repository identifier for worktree quick actions, when available."
+  codebaseRepositoryId: ID
+  "Commit checked out in the worktree, when available."
+  headSha: String
   "The folder associated with this action center worktree."
   folder: String!
   "Display path relative to the agent's repository directory."
@@ -181,7 +189,7 @@ input DismissActionCenterItemInput {
 }
 
 extend type Query {
-  "Shared settings for Action Center request discovery and sidebar visibility."
+  "Shared settings for Action Center items and sidebar visibility."
   actionCenterSettings: ActionCenterSettings!
   "Returns an action center page."
   actionCenter(
@@ -199,7 +207,7 @@ extend type Query {
 extend type Mutation {
   "Updates shared Action Center settings."
   saveActionCenterSettings(
-    "The shared request preferences to save."
+    "The shared Action Center preferences to save."
     input: SaveActionCenterSettingsInput!
   ): ActionCenterSettings!
   "Refreshes the local request index using the configured provider caches."
@@ -296,7 +304,7 @@ type ActionCenterRequest {
   mergeBlockedReason: String
 }
 
-"Shared Action Center request preferences."
+"Shared Action Center preferences."
 type ActionCenterSettings {
   "Hide requests with queued or running pipelines in the sidebar, except failed pipelines."
   hideRunningPipelineRequestsInSidebar: Boolean!
@@ -308,6 +316,10 @@ type ActionCenterSettings {
   showIntegrationCountsInSidebar: Boolean!
   "Show dirty worktree and non-default branch counters in the sidebar."
   showWorktreeCountsInSidebar: Boolean!
+  "Show worktrees with staged or unstaged changes as needing attention."
+  showDirtyWorktreesInActionCenter: Boolean!
+  "Also include dirty worktrees in the sidebar when enabled in Action Center."
+  showDirtyWorktreesInSidebar: Boolean!
   "Exclude requests created more than this many days ago; zero disables the cutoff."
   maximumRequestAgeDays: Int!
   "Include the connected account’s open requests in the sidebar."
@@ -316,7 +328,7 @@ type ActionCenterSettings {
   showReviewRequestsInSidebar: Boolean!
 }
 
-"Shared Action Center request preferences."
+"Shared Action Center preferences."
 input SaveActionCenterSettingsInput {
   "Hide requests with queued or running pipelines in the sidebar, except failed pipelines."
   hideRunningPipelineRequestsInSidebar: Boolean
@@ -328,6 +340,10 @@ input SaveActionCenterSettingsInput {
   showIntegrationCountsInSidebar: Boolean
   "Show dirty worktree and non-default branch counters in the sidebar."
   showWorktreeCountsInSidebar: Boolean
+  "Show worktrees with staged or unstaged changes as needing attention."
+  showDirtyWorktreesInActionCenter: Boolean
+  "Also include dirty worktrees in the sidebar when enabled in Action Center."
+  showDirtyWorktreesInSidebar: Boolean
   "Exclude requests created more than this many days ago; zero disables the cutoff."
   maximumRequestAgeDays: Int!
   "Include the connected account’s open requests in the sidebar."

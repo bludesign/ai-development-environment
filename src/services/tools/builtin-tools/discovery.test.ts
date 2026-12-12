@@ -65,6 +65,53 @@ describe("discovery MCP tools", () => {
     ).rejects.toThrow();
   });
 
+  test("filters dirty worktrees and projects their public Action Center fields", async () => {
+    const item = {
+      key: "WORKTREE:wt",
+      resourceKind: "WORKTREE",
+      resourceId: "wt",
+      reason: "DIRTY_WORKTREE",
+      status: "DIRTY",
+      label: "Example",
+      href: "/dashboard/worktrees/wt",
+      displayNumber: null,
+      summary: null,
+      phase: null,
+      error: null,
+      createdAt: "2026-12-12T12:00:00Z",
+      updatedAt: "2026-12-12T12:00:00Z",
+      worktree: {
+        id: "wt",
+        folder: "demo",
+        branch: "main",
+        highlightColor: null,
+      },
+      questionBatches: [],
+      buildRun: null,
+      failureFingerprint: null,
+      dismissalFingerprint: null,
+    };
+    const list = vi.fn().mockResolvedValue({
+      items: [
+        { ...item, worktree: { ...item.worktree, codebase: { agent: {} } } },
+      ],
+      nextCursor: null,
+      totalCount: 1,
+      needsAttentionCount: 1,
+      activeCount: 0,
+    });
+    const group = createActionCenterToolGroup({ list } as never);
+    const result = await tool(group, "get_action_center").invoke({
+      resourceKinds: ["WORKTREE"],
+    });
+    expect(list).toHaveBeenCalledWith({
+      first: 50,
+      resourceKinds: ["WORKTREE"],
+    });
+    expect(result).toMatchObject({ page: { items: [item] } });
+    expect(result).not.toHaveProperty("page.items.0.worktree.codebase");
+  });
+
   test("projects app summaries without returning nested agent or repository configuration", async () => {
     const now = new Date("2026-09-29T12:00:00.000Z");
     const app = {

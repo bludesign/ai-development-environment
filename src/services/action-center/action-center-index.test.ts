@@ -7,7 +7,16 @@ import { PrismaClient } from "@/generated/prisma/client";
 import { queryActionCenterIndex } from "./action-center-index";
 
 const TABLES = [
-  `CREATE TABLE ActionCenterSettings (id TEXT PRIMARY KEY, maximumRequestAgeDays INTEGER, showMyRequestsInSidebar BOOLEAN, showReviewRequestsInSidebar BOOLEAN, hideUnapprovedRequestsInSidebar BOOLEAN DEFAULT 0, hideRunningPipelineRequestsInSidebar BOOLEAN DEFAULT 0)`,
+  `CREATE TABLE ActionCenterSettings (
+    id TEXT PRIMARY KEY,
+    maximumRequestAgeDays INTEGER,
+    showMyRequestsInSidebar BOOLEAN,
+    showReviewRequestsInSidebar BOOLEAN,
+    hideUnapprovedRequestsInSidebar BOOLEAN DEFAULT 0,
+    hideRunningPipelineRequestsInSidebar BOOLEAN DEFAULT 0,
+    showDirtyWorktreesInActionCenter BOOLEAN DEFAULT 0,
+    showDirtyWorktreesInSidebar BOOLEAN DEFAULT 1
+  )`,
   `CREATE TABLE ActionCenterRequest (id TEXT PRIMARY KEY, resourceKind TEXT, reason TEXT, isMine BOOLEAN, requiresMyApproval BOOLEAN, createdAt DATETIME, updatedAt DATETIME, payloadJson TEXT DEFAULT '{"request":{"pipelineStatus":"SUCCESS","approvalStatus":"APPROVED"}}')`,
   `CREATE TABLE AgentRun (
     id TEXT PRIMARY KEY,
@@ -50,7 +59,11 @@ const TABLES = [
   `CREATE TABLE Worktree (
     id TEXT PRIMARY KEY,
     missingAt DATETIME,
-    availability TEXT NOT NULL
+    availability TEXT NOT NULL,
+    hasStagedChanges BOOLEAN DEFAULT 0,
+    hasUnstagedChanges BOOLEAN DEFAULT 0,
+    createdAt DATETIME,
+    updatedAt DATETIME
   )`,
   `CREATE TABLE BuildArtifact (
     id TEXT PRIMARY KEY,
@@ -178,6 +191,137 @@ describe("Action Center index", () => {
     await expect(
       queryActionCenterIndex(prisma, { first: 10, cursor: null }),
     ).resolves.toMatchObject({ rows: [], totalCount: 0 });
+  });
+
+  test("dirty worktrees are opt-in and can be hidden in the sidebar alone", async () => {
+    await prisma.$executeRawUnsafe(
+      `INSERT INTO Worktree (id, availability, hasStagedChanges, createdAt)
+       VALUES ('staged', 'AVAILABLE', 1, ?)`,
+      timestamp(9),
+    );
+    const counts = () =>
+      Promise.all(
+        ["FULL", "SIDEBAR"].map(async (surface) => {
+          const page = await queryActionCenterIndex(prisma, {
+            first: 1,
+            cursor: null,
+            surface,
+          });
+          expect(page.activeCount).toBe(0);
+          expect(page.totalCount).toBe(page.rows.length);
+          return page.needsAttentionCount;
+        }),
+      );
+    expect(await counts()).toEqual([0, 0]);
+    await prisma.$executeRawUnsafe(
+      "INSERT INTO ActionCenterSettings (id) VALUES ('default')",
+    );
+    expect(await counts()).toEqual([0, 0]);
+    await prisma.$executeRawUnsafe(
+      "UPDATE ActionCenterSettings SET showDirtyWorktreesInActionCenter = 1",
+    );
+    expect(await counts()).toEqual([1, 1]);
+    await prisma.$executeRawUnsafe(
+      "UPDATE ActionCenterSettings SET showDirtyWorktreesInSidebar = 0",
+    );
+    expect(await counts()).toEqual([1, 0]);
+  });
+
+  test("counts each available dirty worktree once and removes clean worktrees", async () => {
+    await prisma.$executeRawUnsafe(
+      "INSERT INTO ActionCenterSettings (id, showDirtyWorktreesInActionCenter) VALUES ('default', 1)",
+    );
+    await prisma.$executeRawUnsafe(
+      `INSERT INTO Worktree (id, availability, hasStagedChanges, hasUnstagedChanges, missingAt, createdAt)
+       VALUES ('staged', 'AVAILABLE', 1, 0, NULL, ?),
+              ('unstaged', 'AVAILABLE', 0, 1, NULL, ?),
+              ('both', 'AVAILABLE', 1, 1, NULL, ?),
+              ('clean', 'AVAILABLE', 0, 0, NULL, ?),
+              ('missing', 'AVAILABLE', 1, 1, ?, ?),
+              ('unavailable', 'ERROR', 0, 1, NULL, ?)`,
+      timestamp(12),
+      timestamp(11),
+      timestamp(10),
+      timestamp(9),
+      timestamp(13),
+      timestamp(8),
+      timestamp(7),
+    );
+    await addBuild({ id: "running", hour: 12, status: "RUNNING" });
+    const worktrees = () =>
+      queryActionCenterIndex(prisma, {
+        first: 10,
+        cursor: null,
+        resourceKinds: ["WORKTREE"],
+      });
+    const page = await worktrees();
+    expect(page.rows.map((row) => row.key)).toEqual([
+      "WORKTREE:staged",
+      "WORKTREE:unstaged",
+      "WORKTREE:both",
+    ]);
+    expect(page).toMatchObject({
+      totalCount: 3,
+      needsAttentionCount: 3,
+      activeCount: 0,
+    });
+    await prisma.$executeRawUnsafe(
+      "UPDATE Worktree SET hasStagedChanges = 0, hasUnstagedChanges = 0",
+    );
+    await expect(worktrees()).resolves.toMatchObject({
+      rows: [],
+      needsAttentionCount: 0,
+      totalCount: 0,
+    });
+  });
+
+  test("keeps the dirty worktree cursor stable across scans and ahead of active work", async () => {
+    await prisma.$executeRawUnsafe(
+      "INSERT INTO ActionCenterSettings (id, showDirtyWorktreesInActionCenter) VALUES ('default', 1)",
+    );
+    await prisma.$executeRawUnsafe(
+      `INSERT INTO Worktree (id, availability, hasUnstagedChanges, createdAt, updatedAt)
+       VALUES ('b', 'AVAILABLE', 1, ?, ?), ('a', 'AVAILABLE', 1, ?, ?)`,
+      timestamp(9),
+      timestamp(10),
+      timestamp(9),
+      timestamp(11),
+    );
+    await addBuild({ id: "running", hour: 14, status: "RUNNING" });
+    const page = await queryActionCenterIndex(prisma, {
+      first: 1,
+      cursor: null,
+    });
+    expect(page).toMatchObject({
+      totalCount: 3,
+      needsAttentionCount: 2,
+      activeCount: 1,
+    });
+    const first = page.rows[0]!;
+    expect(first).toMatchObject({
+      key: "WORKTREE:a",
+      resourceId: "a",
+      resourceKind: "WORKTREE",
+      reason: "DIRTY_WORKTREE",
+      updatedAt: timestamp(9),
+    });
+    expect(Number(first.priority)).toBe(6);
+    await prisma.$executeRawUnsafe(
+      "UPDATE Worktree SET updatedAt = ? WHERE id = 'b'",
+      timestamp(15),
+    );
+    const next = await queryActionCenterIndex(prisma, {
+      first: 2,
+      cursor: {
+        key: first.key,
+        priority: Number(first.priority),
+        updatedAt: first.updatedAt,
+      },
+    });
+    expect(next.rows.map((row) => [row.key, Number(row.priority)])).toEqual([
+      ["WORKTREE:b", 6],
+      ["BUILD:running", 7],
+    ]);
   });
 
   test("shows worktree-queued agent runs as active", async () => {

@@ -13,24 +13,19 @@ import {
 } from "../builtin-tools";
 import {
   ActionCenterPageSchema,
+  ActionCenterResourceKindSchema as ResourceKind,
   AgentCliHealthSchema,
   InstallationStatusSchema,
   SearchResultsSchema,
 } from "./discovery-schemas";
 
 const Id = z.string().trim().min(1).max(256);
-const ResourceKind = z.enum([
-  "PLAN",
-  "SESSION",
-  "BUILD",
-  "WORKFLOW",
-  "PULL_REQUEST",
-  "MERGE_REQUEST",
-]);
 const ActionSettings = z.object({
   maximumRequestAgeDays: z.number().int().min(0),
   showMyRequestsInSidebar: z.boolean(),
   showReviewRequestsInSidebar: z.boolean(),
+  showDirtyWorktreesInActionCenter: z.boolean().optional(),
+  showDirtyWorktreesInSidebar: z.boolean().optional(),
 });
 const AppInput = z.object({
   name: z.string().trim().min(1).max(120),
@@ -78,12 +73,15 @@ export function createActionCenterToolGroup(
         name: "get_action_center",
         title: "Get action center",
         description:
-          "List active work, pending questions, blocked or failed runs, builds awaiting action, and pull/merge requests, with cursor pagination.",
+          "List active work, pending questions, blocked or failed runs, builds awaiting action, dirty worktrees, and pull/merge requests, with cursor pagination.",
         inputSchema: z.object({
           first: z.number().int().min(1).max(200).default(50),
           after: z.string().max(4096).nullable().optional(),
           surface: z.enum(["FULL", "SIDEBAR"]).optional(),
-          resourceKinds: z.array(ResourceKind).max(6).optional(),
+          resourceKinds: z
+            .array(ResourceKind)
+            .max(ResourceKind.options.length)
+            .optional(),
         }),
         outputSchema: z.object({ page: ActionCenterPageSchema }),
         handler: async (input) => ({ page: await service.list(input) }),
@@ -91,7 +89,8 @@ export function createActionCenterToolGroup(
       defineTool({
         name: "get_action_center_settings",
         title: "Get action center settings",
-        description: "Read shared request discovery and sidebar preferences.",
+        description:
+          "Read shared request, dirty worktree, and sidebar preferences.",
         inputSchema: z.object({}),
         outputSchema: z.object({ settings: ActionSettings }),
         handler: async () => ({ settings: await service.settings() }),
@@ -100,7 +99,7 @@ export function createActionCenterToolGroup(
         name: "save_action_center_settings",
         title: "Save action center settings",
         description:
-          "Replace shared request discovery and sidebar preferences.",
+          "Update shared request, dirty worktree, and sidebar preferences.",
         inputSchema: z.object({ input: ActionSettings }),
         outputSchema: z.object({ settings: ActionSettings }),
         annotations: WRITE_ANNOTATIONS,

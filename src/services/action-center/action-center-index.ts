@@ -14,6 +14,7 @@ export type ActionCenterIndexRow = {
   resourceId: string;
   reason: string;
   key: string;
+  priority: number | bigint;
   updatedAt: string;
 };
 
@@ -159,21 +160,43 @@ const CANDIDATES_SQL = `
         WHERE deployment.buildId = build.id
       )
   ),
-  request_settings AS (
-    SELECT COALESCE((SELECT maximumRequestAgeDays FROM ActionCenterSettings WHERE id = 'default'), 30) AS ageDays,
-      COALESCE((SELECT showMyRequestsInSidebar FROM ActionCenterSettings WHERE id = 'default'), 1) AS showMine,
-      COALESCE((SELECT showReviewRequestsInSidebar FROM ActionCenterSettings WHERE id = 'default'), 1) AS showReviews,
-      COALESCE((SELECT hideUnapprovedRequestsInSidebar FROM ActionCenterSettings WHERE id = 'default'), 1) AS hideUnapproved,
-      COALESCE((SELECT hideRunningPipelineRequestsInSidebar FROM ActionCenterSettings WHERE id = 'default'), 1) AS hideRunning
+  visibility_settings AS (
+    SELECT
+      params.nowJulianDay, params.isSidebar,
+      COALESCE(settings.maximumRequestAgeDays, 30) AS ageDays,
+      COALESCE(settings.showMyRequestsInSidebar, 1) AS showMine,
+      COALESCE(settings.showReviewRequestsInSidebar, 1) AS showReviews,
+      COALESCE(settings.hideUnapprovedRequestsInSidebar, 1) AS hideUnapproved,
+      COALESCE(settings.hideRunningPipelineRequestsInSidebar, 1) AS hideRunning,
+      COALESCE(settings.showDirtyWorktreesInActionCenter, 0) AS showDirtyWorktrees,
+      COALESCE(settings.showDirtyWorktreesInSidebar, 1) AS showDirtyWorktreesInSidebar
+    FROM (SELECT julianday(?) AS nowJulianDay, ? AS isSidebar) AS params
+    LEFT JOIN ActionCenterSettings AS settings ON settings.id = 'default'
+  ),
+  dirty_worktree_candidates AS (
+    SELECT
+      'WORKTREE' AS resourceKind,
+      worktree.id AS resourceId,
+      'WORKTREE:' || worktree.id AS key,
+      'DIRTY_WORKTREE' AS reason,
+      -- Routine inventory scans update updatedAt even when no files changed.
+      strftime('%Y-%m-%dT%H:%M:%fZ', worktree.createdAt) AS updatedAt,
+      NULL AS failureFingerprint
+    FROM visibility_settings AS settings CROSS JOIN Worktree AS worktree
+    WHERE settings.showDirtyWorktrees = 1
+      AND (settings.isSidebar = 0 OR settings.showDirtyWorktreesInSidebar = 1)
+      AND worktree.missingAt IS NULL
+      AND worktree.availability = 'AVAILABLE'
+      AND (worktree.hasStagedChanges OR worktree.hasUnstagedChanges)
   ),
   request_candidates AS (
     SELECT request.resourceKind, request.id AS resourceId, request.resourceKind || ':' || request.id AS key,
       CASE WHEN ${FAILED_REQUEST_PIPELINE_SQL} THEN 'FAILED' ELSE request.reason END AS reason,
       strftime('%Y-%m-%dT%H:%M:%fZ', request.updatedAt) AS updatedAt, NULL AS failureFingerprint
-    FROM ActionCenterRequest AS request CROSS JOIN request_settings AS settings
+    FROM ActionCenterRequest AS request CROSS JOIN visibility_settings AS settings
     WHERE (request.isMine = 1 OR request.requiresMyApproval = 1)
-      AND (settings.ageDays = 0 OR julianday(request.createdAt) >= julianday(?) - settings.ageDays)
-      AND (CASE WHEN ? = 0 THEN 1 ELSE
+      AND (settings.ageDays = 0 OR julianday(request.createdAt) >= settings.nowJulianDay - settings.ageDays)
+      AND (CASE WHEN settings.isSidebar = 0 THEN 1 ELSE
         ((settings.showMine = 1 AND request.isMine = 1) OR (settings.showReviews = 1 AND request.requiresMyApproval = 1))
         AND (
           ${FAILED_REQUEST_PIPELINE_SQL}
@@ -193,6 +216,8 @@ const CANDIDATES_SQL = `
     SELECT * FROM unrun_build_candidates
     UNION ALL
     SELECT * FROM request_candidates
+    UNION ALL
+    SELECT * FROM dirty_worktree_candidates
   ),
   visible AS (
     SELECT
@@ -204,7 +229,8 @@ const CANDIDATES_SQL = `
         WHEN 'UNRUN_BUILD' THEN 3
         WHEN 'REVIEW_REQUIRED' THEN 4
         WHEN 'READY_TO_MERGE' THEN 5
-        ELSE 6
+        WHEN 'DIRTY_WORKTREE' THEN 6
+        ELSE 7
       END AS priority
     FROM candidates AS candidate
     WHERE candidate.failureFingerprint IS NULL
@@ -241,7 +267,7 @@ export async function queryActionCenterIndex(
   const [rows, countRows] = await Promise.all([
     prisma.$queryRawUnsafe<ActionCenterIndexRow[]>(
       `${CANDIDATES_SQL}
-       SELECT resourceKind, resourceId, reason, key, updatedAt
+       SELECT resourceKind, resourceId, reason, key, priority, updatedAt
        FROM visible
        WHERE ( ? = 0
          OR priority > ?

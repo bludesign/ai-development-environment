@@ -20,6 +20,7 @@ import { getSessionValue } from "@/lib/workflows/session";
 import {
   queryActionCenterIndex,
   type ActionCenterIndexCursor,
+  type ActionCenterIndexRow,
 } from "./action-center-index";
 import { FAILED_REQUEST_PIPELINE_STATUSES } from "./request-pipeline-status";
 
@@ -28,6 +29,7 @@ const RESOURCE_KINDS = [
   "SESSION",
   "BUILD",
   "WORKFLOW",
+  "WORKTREE",
   "PULL_REQUEST",
   "MERGE_REQUEST",
 ] as const;
@@ -40,6 +42,7 @@ export type ActionCenterReason =
   | "UNRUN_BUILD"
   | "REVIEW_REQUIRED"
   | "READY_TO_MERGE"
+  | "DIRTY_WORKTREE"
   | "ACTIVE";
 
 export type ActionCenterQuestionBatchView = {
@@ -83,6 +86,8 @@ export type ActionCenterItemView = {
     id: string;
     folder: string;
     branch: string | null;
+    headSha?: string | null;
+    codebaseRepositoryId?: string;
     highlightColor: string | null;
   } | null;
   questionBatches: ActionCenterQuestionBatchView[];
@@ -160,31 +165,12 @@ function unrunBuildFingerprint(id: string): string {
   return `BUILD:${id}:UNRUN_BUILD`;
 }
 
-function priority(reason: ActionCenterReason): number {
-  switch (reason) {
-    case "QUESTION":
-      return 0;
-    case "BLOCKED":
-      return 1;
-    case "FAILED":
-      return 2;
-    case "UNRUN_BUILD":
-      return 3;
-    case "REVIEW_REQUIRED":
-      return 4;
-    case "READY_TO_MERGE":
-      return 5;
-    case "ACTIVE":
-      return 6;
-  }
-}
-
-function encodeCursor(item: ActionCenterItemView, scope: string): string {
+function encodeCursor(row: ActionCenterIndexRow, scope: string): string {
   return Buffer.from(
     JSON.stringify({
-      priority: priority(item.reason),
-      updatedAt: item.updatedAt,
-      key: item.key,
+      priority: Number(row.priority),
+      updatedAt: row.updatedAt,
+      key: row.key,
       scope,
     } satisfies ActionCenterIndexCursor),
   ).toString("base64url");
@@ -279,6 +265,8 @@ export class ActionCenterService {
     confirmClearAllNotifications?: boolean | null;
     showIntegrationCountsInSidebar?: boolean | null;
     showWorktreeCountsInSidebar?: boolean | null;
+    showDirtyWorktreesInActionCenter?: boolean | null;
+    showDirtyWorktreesInSidebar?: boolean | null;
   }) {
     if (
       !Number.isInteger(input.maximumRequestAgeDays) ||
@@ -298,6 +286,10 @@ export class ActionCenterService {
         input.showIntegrationCountsInSidebar ?? undefined,
       showWorktreeCountsInSidebar:
         input.showWorktreeCountsInSidebar ?? undefined,
+      showDirtyWorktreesInActionCenter:
+        input.showDirtyWorktreesInActionCenter ?? undefined,
+      showDirtyWorktreesInSidebar:
+        input.showDirtyWorktreesInSidebar ?? undefined,
     };
     const result = await prisma.actionCenterSettings.upsert({
       where: { id: "default" },
@@ -402,35 +394,81 @@ export class ActionCenterService {
         : Promise.resolve([]),
     ]);
 
-    const workflowWorktreeIds = [
-      ...new Set(
-        workflowRuns.flatMap((run) =>
-          workflowWorktreeId(run.sessionDataJson)
-            ? [workflowWorktreeId(run.sessionDataJson)!]
-            : [],
-        ),
-      ),
-    ];
-    const workflowWorktrees = workflowWorktreeIds.length
+    const dirtyWorktreeIds = selectedRows.flatMap((row) =>
+      row.resourceKind === "WORKTREE" ? [row.resourceId] : [],
+    );
+    const worktreeIds = new Set(dirtyWorktreeIds);
+    for (const run of workflowRuns) {
+      const id = workflowWorktreeId(run.sessionDataJson);
+      if (id) worktreeIds.add(id);
+    }
+    const worktrees = worktreeIds.size
       ? await prisma.worktree.findMany({
-          where: { id: { in: workflowWorktreeIds } },
+          where: { id: { in: [...worktreeIds] } },
           select: {
             id: true,
             folder: true,
             branch: true,
             highlightColor: true,
-            ...worktreeInclude,
+            headSha: true,
+            availability: true,
+            missingAt: true,
+            hasStagedChanges: true,
+            hasUnstagedChanges: true,
+            createdAt: true,
+            updatedAt: true,
+            codebase: {
+              select: {
+                ...worktreeInclude.codebase.select,
+                repository: { select: { name: true } },
+              },
+            },
           },
         })
       : [];
-    const workflowWorktreeById = new Map(
-      workflowWorktrees.map((worktree) => [worktree.id, worktree]),
+    const worktreeById = new Map(
+      worktrees.map((worktree) => [worktree.id, worktree]),
     );
 
     const indexedReasons = new Map(
       selectedRows.map((row) => [row.key, row.reason as ActionCenterReason]),
     );
     const hydratedItems: ActionCenterItemView[] = [];
+    for (const id of dirtyWorktreeIds) {
+      const worktree = worktreeById.get(id);
+      // A scan can change the checkout between the index read and hydration.
+      if (
+        !worktree ||
+        worktree.missingAt ||
+        worktree.availability !== "AVAILABLE" ||
+        !(worktree.hasStagedChanges || worktree.hasUnstagedChanges)
+      )
+        continue;
+      hydratedItems.push({
+        key: `WORKTREE:${id}`,
+        resourceKind: "WORKTREE",
+        resourceId: id,
+        reason: "DIRTY_WORKTREE",
+        href: `/dashboard/worktrees/${encodeURIComponent(id)}`,
+        displayNumber: null,
+        label: worktree.codebase.repository.name,
+        summary: null,
+        status: "DIRTY",
+        phase: null,
+        error: null,
+        createdAt: iso(worktree.createdAt),
+        updatedAt: iso(worktree.updatedAt),
+        worktree: {
+          ...worktree,
+          codebaseRepositoryId: worktree.codebase.repositoryId,
+        },
+        questionBatches: [],
+        buildRun: null,
+        failureFingerprint: null,
+        dismissalFingerprint: null,
+      });
+    }
+
     const requestIds = selectedRows
       .filter(
         (row) =>
@@ -588,9 +626,7 @@ export class ActionCenterService {
         error: run.blockedReason ?? run.error,
         createdAt: iso(run.createdAt),
         updatedAt: iso(run.updatedAt),
-        worktree: worktreeId
-          ? (workflowWorktreeById.get(worktreeId) ?? null)
-          : null,
+        worktree: worktreeId ? (worktreeById.get(worktreeId) ?? null) : null,
         questionBatches: reason === "QUESTION" ? questions : [],
         buildRun: null,
         failureFingerprint: fingerprint,
@@ -655,8 +691,8 @@ export class ActionCenterService {
       items,
       warnings: this.requests?.getWarnings() ?? [],
       nextCursor:
-        index.rows.length > first && items.length
-          ? encodeCursor(items[items.length - 1]!, scope)
+        index.rows.length > first
+          ? encodeCursor(selectedRows[selectedRows.length - 1]!, scope)
           : null,
       totalCount: index.totalCount,
       needsAttentionCount: index.needsAttentionCount,

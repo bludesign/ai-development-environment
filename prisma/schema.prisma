@@ -2415,6 +2415,8 @@ model ActionCenterSettings {
   confirmClearAllNotifications         Boolean  @default(true)
   showIntegrationCountsInSidebar       Boolean  @default(true)
   showWorktreeCountsInSidebar          Boolean  @default(true)
+  showDirtyWorktreesInActionCenter     Boolean  @default(false)
+  showDirtyWorktreesInSidebar          Boolean  @default(true)
   hideUnapprovedRequestsInSidebar      Boolean  @default(true)
   hideRunningPipelineRequestsInSidebar Boolean  @default(true)
   updatedAt                            DateTime @updatedAt

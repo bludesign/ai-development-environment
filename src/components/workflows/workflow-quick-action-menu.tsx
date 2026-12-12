@@ -24,7 +24,7 @@ import {
 
 import type { WorkflowTriggerChoice } from "./workflow-choice-menu";
 
-type QuickActionKind = "FAILING_PIPELINE" | "GITHUB_ACTIONS";
+type QuickActionKind = "STANDARD" | "FAILING_PIPELINE" | "GITHUB_ACTIONS";
 type ResourceKind = "WORKTREE" | "GITHUB_PIPELINE" | "GITHUB_JOB";
 
 type QuickAction = {
