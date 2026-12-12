@@ -555,6 +555,200 @@ describe("Action Center requests", () => {
     expect(attention.getByText("Not approved").className).toContain("amber");
     expect(attention.queryByRole("button", { name: "Merge" })).toBeNull();
   });
+
+  const failedRequest = {
+    ...pr,
+    reason: "FAILED",
+    worktree: { ...pr.worktree, branch: pr.request.branch },
+    request: {
+      ...pr.request,
+      canMerge: false,
+      pipelineStatus: "FAILURE",
+      codebaseRepositoryId: "local-repo",
+    },
+  };
+  const diagnose = {
+    id: "diagnose",
+    name: "Diagnose CI",
+    quickActionIconKey: "search",
+    hasPlainTrigger: true,
+    triggerChoices: [],
+  };
+  const menuName = /Failed pipeline quick actions for/;
+
+  test.each(["GITHUB", "GITLAB"])(
+    "starts a configured worktree workflow from a failed %s request and removes the menu when CI recovers",
+    async (provider) => {
+      const github = provider === "GITHUB";
+      const pipeline = {
+        provider,
+        id: "27",
+        headSha: "sha",
+        url: null,
+        status: github ? "TIMED_OUT" : "FAILED",
+        ...(github
+          ? { repositoryGithubId: "repo", workflowRunId: "123" }
+          : { projectId: "repo" }),
+      };
+      const item = {
+        ...failedRequest,
+        resourceKind: github ? "PULL_REQUEST" : "MERGE_REQUEST",
+        request: {
+          ...failedRequest.request,
+          provider,
+          pipelineStatus: github ? "FAILURE" : "FAILED",
+          failingPipelines: [
+            {
+              repositoryGithubId: null,
+              projectId: null,
+              workflowRunId: null,
+              ...pipeline,
+            },
+          ],
+        },
+      };
+      const started = Promise.withResolvers<void>();
+      const recovered = {
+        ...item,
+        reason: "ACTIVE",
+        request: {
+          ...item.request,
+          pipelineStatus: "SUCCESS",
+          codebaseRepositoryId: null,
+          failingPipelines: [],
+        },
+      };
+      let current: typeof item | typeof recovered = item;
+      request.mockImplementation(async (query) => {
+        if (query.includes("query ActionCenter")) {
+          return both({ ...page, items: [current] }) as never;
+        }
+        if (query.includes("workflowQuickActions")) {
+          const workflow = github
+            ? diagnose
+            : {
+                ...diagnose,
+                hasPlainTrigger: false,
+                triggerChoices: [{ key: "logs", label: "Inspect logs" }],
+              };
+          return { workflowQuickActions: [workflow] } as never;
+        }
+        if (query.includes("triggerWorkflow")) {
+          await started.promise;
+          current = recovered;
+          return { triggerWorkflow: { id: "run-1" } } as never;
+        }
+        throw new Error(`Unexpected operation: ${query}`);
+      });
+      if (github) renderPage();
+      else render(<MiniActionCenter />);
+
+      const button = await screen.findByRole("button", { name: menuName });
+      expect(button.getAttribute("aria-label")).toContain(
+        github ? "#42" : "!42",
+      );
+      expect(button.getAttribute("data-size")).toBe(
+        github ? "icon-sm" : "icon-xs",
+      );
+      expect(request).toHaveBeenCalledWith(
+        expect.stringContaining("workflowQuickActions"),
+        {
+          kind: "FAILING_PIPELINE",
+          resourceKind: "WORKTREE",
+          repositoryId: "local-repo",
+        },
+        expect.objectContaining({ signal: expect.any(AbortSignal) }),
+      );
+      fireEvent.keyDown(button, { key: "Enter" });
+      const action = await screen.findByRole("menuitem", {
+        name: diagnose.name,
+      });
+      expect(screen.getAllByRole("menuitem")).toHaveLength(1);
+      expect(
+        request.mock.calls.some(([query]) => query.includes("triggerWorkflow")),
+      ).toBe(false);
+      fireEvent.click(action);
+      if (!github) {
+        fireEvent.click(
+          await screen.findByRole("menuitem", { name: "Inspect logs" }),
+        );
+      }
+      expect(button.getAttribute("aria-busy")).toBe("true");
+      fireEvent.keyDown(button, { key: "Enter" });
+      expect(
+        (
+          await screen.findByRole("menuitem", { name: /Diagnose CI/ })
+        ).getAttribute("aria-disabled"),
+      ).toBe("true");
+      fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+      expect(request).toHaveBeenCalledWith(
+        expect.stringContaining("triggerWorkflow"),
+        {
+          input: {
+            workflowId: diagnose.id,
+            resourceKind: "WORKTREE",
+            resourceId: "worktree-1",
+            subjectKey: "WORKTREE:worktree-1",
+            choice: github ? null : "logs",
+            sessionData: { worktree: { failingPipelines: [pipeline] } },
+          },
+        },
+      );
+      started.resolve();
+      await screen.findByRole("link", { name: "Success" });
+      expect(screen.queryByRole("button", { name: menuName })).toBeNull();
+    },
+  );
+
+  test("keeps the failure link without an empty quick actions menu", async () => {
+    request.mockImplementation(async (query) => {
+      if (query.includes("workflowQuickActions"))
+        return { workflowQuickActions: [] } as never;
+      return both({
+        ...page,
+        items: [
+          failedRequest,
+          { ...failedRequest, key: "unlinked", worktree: null },
+          {
+            ...failedRequest,
+            key: "stale",
+            request: { ...failedRequest.request, codebaseRepositoryId: null },
+          },
+        ],
+      }) as never;
+    });
+    renderPage();
+    expect(
+      await screen.findAllByRole("link", { name: "Failure" }),
+    ).toHaveLength(3);
+    await waitFor(() =>
+      expect(request).toHaveBeenCalledWith(
+        expect.stringContaining("workflowQuickActions"),
+        expect.objectContaining({ repositoryId: "local-repo" }),
+        expect.anything(),
+      ),
+    );
+    expect(screen.queryByRole("button", { name: menuName })).toBeNull();
+  });
+
+  test("reports a quick action launch error and allows another attempt", async () => {
+    request.mockImplementation(async (query) => {
+      if (query.includes("workflowQuickActions"))
+        return { workflowQuickActions: [diagnose] } as never;
+      if (query.includes("triggerWorkflow"))
+        throw new Error("Workflow failed to start");
+      return both({ ...page, items: [failedRequest] }) as never;
+    });
+    renderPage();
+    const button = await screen.findByRole("button", { name: menuName });
+    fireEvent.keyDown(button, { key: "Enter" });
+    fireEvent.click(
+      await screen.findByRole("menuitem", { name: diagnose.name }),
+    );
+    expect(await screen.findByText("Workflow failed to start")).toBeDefined();
+    expect(button.getAttribute("aria-busy")).toBe("false");
+  });
+
   test("does not offer a green merge action for blocked or draft requests", async () => {
     request.mockResolvedValue(
       both({

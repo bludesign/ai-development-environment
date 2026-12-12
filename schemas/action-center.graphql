@@ -234,8 +234,32 @@ enum ActionCenterSurface {
   SIDEBAR
 }
 
+"A failed pipeline on the source commit of a pull or merge request."
+type ActionCenterFailingPipeline {
+  "Source control provider that reported the failure."
+  provider: SourceControlProvider!
+  "Provider identifier of the pipeline or check."
+  id: ID!
+  "Failure status reported by the provider."
+  status: String!
+  "Link to the pipeline or check, when available."
+  url: String
+  "Commit that failed."
+  headSha: String!
+  "GitHub repository identifier for a GitHub failure."
+  repositoryGithubId: ID
+  "GitLab project identifier for a GitLab failure."
+  projectId: ID
+  "GitHub Actions run identifier, when available."
+  workflowRunId: ID
+}
+
 "A provider-qualified request and its current status."
 type ActionCenterRequest {
+  "Local repository for quick actions when an available worktree matches the failing request's branch and commit."
+  codebaseRepositoryId: ID
+  "Failed pipelines for the request head. A failing status may have no individual checks available."
+  failingPipelines: [ActionCenterFailingPipeline!]!
   "Commits missing from the current target branch, or null when unavailable."
   behindCount: Int
   "Whether the provider requires updating the source branch before merging."

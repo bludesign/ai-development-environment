@@ -15,6 +15,7 @@ describe("public auth configuration", () => {
       registration: { enabled: false, setupRequired: false },
       provider: null,
       nearbySignInEnabled: true,
+      appIntentsVersion: 1,
     });
   });
 });

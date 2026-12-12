@@ -1677,20 +1677,62 @@ export class JiraService {
     return ticket;
   }
 
-  async assignableUsers(issueKey: string, query = ""): Promise<JiraPerson[]> {
+  // Confirmation only needs the live revision. Reading full ticket details
+  // would also paginate comments and observe workflow events during preview.
+  async ticketActionState(issueKey: string) {
+    const key = normalizeIssueKey(issueKey);
+    const fields = ["status", "updated", "assignee"];
+    const result = await this.cachedCall<RawIssue>({
+      operation: "ISSUE",
+      params: { issueKey: key, fields },
+      requestSummary: `Issue ${key} status for confirmation`,
+      force: true,
+      allowStaleOnError: false,
+      fetcher: async () => {
+        const { cloud } = await this.getClients();
+        return cloud.issues.getIssue({
+          issueIdOrKey: key,
+          fields,
+          updateHistory: false,
+        });
+      },
+    });
+    if (result.stale) throw new Error("Cannot verify Jira issue");
+    const item = result.value;
+    const status = asRecord(item.fields?.status);
+    return {
+      id: item.id,
+      key: item.key,
+      statusId: asString(status.id),
+      status: asString(status.name),
+      updatedAt: asString(item.fields?.updated),
+      assigneeAccountId: asString(asRecord(item.fields?.assignee).accountId),
+    };
+  }
+
+  async assignableUsers(
+    issueKey: string,
+    query = "",
+    exactAccountId?: string,
+  ): Promise<JiraPerson[]> {
     const key = normalizeIssueKey(issueKey);
     const normalizedQuery = query.trim().slice(0, 100);
+    const selector = exactAccountId
+      ? { accountId: exactAccountId }
+      : { query: normalizedQuery };
     const result = await this.cachedCall({
       operation: "ASSIGNABLE_USERS",
-      params: { issueKey: key, query: normalizedQuery, maxResults: 50 },
+      force: Boolean(exactAccountId),
+      allowStaleOnError: !exactAccountId,
+      params: { issueKey: key, ...selector, maxResults: 50 },
       requestSummary: `Assignable users for ${key}`,
       fetcher: async () => {
         const { cloud } = await this.getClients();
         return cloud.userSearch.findAssignableUsers({
           issueKey: key,
-          query: normalizedQuery,
+          ...selector,
           maxResults: 50,
-          recommend: true,
+          recommend: !exactAccountId,
         });
       },
       itemCount: (value) => asArray(value).length,
@@ -1701,10 +1743,15 @@ export class JiraService {
       .filter((value): value is JiraPerson => value !== null);
   }
 
-  async ticketTransitions(issueKey: string): Promise<JiraTransition[]> {
+  async ticketTransitions(
+    issueKey: string,
+    force = false,
+  ): Promise<JiraTransition[]> {
     const key = normalizeIssueKey(issueKey);
     const result = await this.cachedCall({
       operation: "ISSUE_TRANSITIONS",
+      force,
+      allowStaleOnError: !force,
       params: { issueKey: key, expand: "transitions.fields" },
       requestSummary: `Available transitions for ${key}`,
       fetcher: async () => {
@@ -1717,6 +1764,8 @@ export class JiraService {
       itemCount: (value) => asArray(asRecord(value).transitions).length,
     });
     await this.linkCacheEntryToIssue(key, result.entryId);
+    if (force && result.stale)
+      throw new Error("Cannot verify Jira transitions");
     const transitions = asArray(asRecord(result.value).transitions)
       .map(asRecord)
       .filter((transition) => transition.isAvailable !== false)

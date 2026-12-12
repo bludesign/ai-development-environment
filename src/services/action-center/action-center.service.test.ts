@@ -281,6 +281,99 @@ describe("ActionCenterService", () => {
     vi.clearAllMocks();
   });
 
+  const gitlab = { provider: "GITLAB", pipelineStatus: "FAILED" };
+  const failure = {
+    provider: "GITLAB",
+    id: "7",
+    status: "FAILED",
+    headSha: "sha",
+    projectId: "2",
+    url: null,
+  };
+  test.each([
+    ["legacy GitHub failure", {}, {}, "local-repo"],
+    [
+      "GitLab failure",
+      { ...gitlab, failingPipelines: [failure] },
+      {},
+      "local-repo",
+    ],
+    ["GitLab without a current failure", gitlab, {}, null],
+    ["healthy", { pipelineStatus: "SUCCESS" }, {}, null],
+    ["pending", { pipelineStatus: "PENDING" }, {}, null],
+    ["running", { ...gitlab, pipelineStatus: "RUNNING" }, {}, null],
+    ["different commit", {}, { headSha: "other" }, null],
+    ["different branch", {}, { branch: "other" }, null],
+    ["missing", {}, { missingAt: at(9) }, null],
+    ["unavailable", {}, { availability: "UNKNOWN" }, null],
+    ["unlinked", {}, null, null],
+  ] as const)(
+    "scopes failed pipeline actions to a matching worktree (%s)",
+    async (_label, changes, checkout, repositoryId) => {
+      const request = {
+        provider: "GITHUB",
+        repositoryId: "provider-repo",
+        repositoryName: "org/app",
+        number: 7,
+        branch: worktree.branch,
+        headSha: "sha",
+        pipelineStatus: "FAILURE",
+        ...changes,
+      };
+      const resourceKind =
+        request.provider === "GITLAB" ? "MERGE_REQUEST" : "PULL_REQUEST";
+      const reason = ["FAILURE", "FAILED"].includes(request.pipelineStatus)
+        ? "FAILED"
+        : "ACTIVE";
+      const record = {
+        id: "request",
+        resourceKind,
+        reason,
+        createdAt: at(8),
+        updatedAt: at(9),
+        payloadJson: JSON.stringify({
+          label: "request",
+          worktreeId: checkout ? worktree.id : null,
+          request,
+        }),
+      };
+      const target = {
+        ...worktree,
+        headSha: "sha",
+        missingAt: null,
+        availability: "AVAILABLE",
+        codebase: { repositoryId: "local-repo" },
+        ...checkout,
+      };
+      getPrismaClient.mockResolvedValue(
+        prisma({
+          $queryRawUnsafe: vi
+            .fn()
+            .mockResolvedValueOnce([
+              {
+                resourceId: record.id,
+                resourceKind,
+                reason,
+                key: `${resourceKind}:${record.id}`,
+              },
+            ])
+            .mockResolvedValueOnce([{ totalCount: 1, needsAttentionCount: 1 }]),
+          actionCenterRequest: {
+            findMany: vi.fn().mockResolvedValue([record]),
+          },
+          worktree: { findMany: vi.fn().mockResolvedValue([target]) },
+        }),
+      );
+
+      const { items } = await new ActionCenterService().list();
+      expect(items[0]?.request).toMatchObject({
+        codebaseRepositoryId: repositoryId,
+        failingPipelines:
+          "failingPipelines" in changes ? changes.failingPipelines : [],
+      });
+    },
+  );
+
   test("prioritizes questions, blockers, failures, unrun builds, and active work", async () => {
     getPrismaClient.mockResolvedValue(prisma());
 

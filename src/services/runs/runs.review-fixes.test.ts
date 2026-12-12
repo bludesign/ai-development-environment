@@ -105,6 +105,34 @@ describe("run review regressions", () => {
     });
   });
 
+  test("a confirmed pause cannot supersede a question that arrived after preview", async () => {
+    const run = {
+      id: "run-1",
+      agentId: "agent-1",
+      origin: "MANAGED",
+      status: "IN_PROGRESS",
+      phase: "WORKING",
+      updatedAt: new Date(),
+    };
+    const transaction = {
+      agentRun: { findUnique: vi.fn().mockResolvedValue(run) },
+      runQuestionBatch: {
+        count: vi.fn().mockResolvedValue(1),
+        updateMany: vi.fn(),
+      },
+    };
+    mocks.getPrismaClient.mockResolvedValue({
+      $transaction: vi.fn(
+        async (callback: (value: typeof transaction) => unknown) =>
+          callback(transaction),
+      ),
+    });
+    await expect(
+      new RunsService().lifecycle(run.id, "PAUSE", run),
+    ).rejects.toThrow("Run changed after confirmation");
+    expect(transaction.runQuestionBatch.updateMany).not.toHaveBeenCalled();
+  });
+
   test("supersedes pending questions as soon as a pause is requested", async () => {
     const run = {
       id: "run-1",

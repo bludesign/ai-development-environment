@@ -3,6 +3,10 @@ import "server-only";
 import { createHash } from "node:crypto";
 import { getPrismaClient } from "@/data/prisma-client";
 import {
+  failingGitHubPipelines,
+  failingGitLabPipelines,
+} from "@/lib/worktree-failing-pipelines";
+import {
   agentEventBus,
   ACTION_CENTER_CHANGED_TOPIC,
   INTEGRATION_CONFIGURATION_CHANGED_TOPIC,
@@ -17,10 +21,13 @@ import { gitLabMergeBlocker } from "@/services/gitlab/gitlab-merge.service";
 import { mapIntegrationRequests } from "@/services/integration-request";
 import type { PollingService } from "@/services/polling";
 import type { NotificationsService } from "@/services/notifications";
+import type { FailingPipeline } from "@/services/worktrees/pipeline-repair";
 
 import { FAILED_REQUEST_PIPELINE_STATUSES } from "./request-pipeline-status";
 
 export type ActionCenterRequestView = {
+  codebaseRepositoryId?: string | null;
+  failingPipelines?: FailingPipeline[];
   behindCount?: number | null;
   needsRebase?: boolean;
   provider: "GITHUB" | "GITLAB";
@@ -308,6 +315,7 @@ export class ActionCenterRequests {
       )
         continue;
       request.pipelineStatus = change.snapshot.pipelineStatus;
+      request.failingPipelines = failingGitHubPipelines(change.snapshot);
       request.pipelineUrl =
         change.snapshot.pipelines[0]?.url ?? request.pipelineUrl;
       candidate.providerCanMerge ??= request.canMerge;
@@ -695,6 +703,10 @@ export class ActionCenterRequests {
                 draft: pr.isDraft,
                 pipelineStatus: pr.pipelineStatus,
                 pipelineUrl: pr.pipelines[0]?.url ?? null,
+                failingPipelines: failingGitHubPipelines({
+                  ...pr,
+                  headSha: pr.headRefOid,
+                }),
                 approvalStatus: state.approvalStatus ?? pr.reviewDecision,
                 behindCount: state.behindCount ?? null,
                 needsRebase: state.needsRebase ?? false,
@@ -797,6 +809,19 @@ export class ActionCenterRequests {
                     draft: mr.draft,
                     pipelineStatus: headPipeline?.status ?? "NONE",
                     pipelineUrl: headPipeline?.webUrl ?? null,
+                    failingPipelines:
+                      sameHead && headPipeline?.status === "FAILED"
+                        ? failingGitLabPipelines([headPipeline], {
+                            branch: mr.sourceBranch,
+                            headSha: mr.sha,
+                            sourceControlRequest: {
+                              provider: "GITLAB",
+                              projectId: mr.projectId,
+                              number: mr.iid,
+                              headRefName: mr.sourceBranch,
+                            },
+                          })
+                        : [],
                     approvalStatus,
                     behindCount: state.mr.behindCount ?? null,
                     needsRebase: state.mr.detailedMergeStatus === "need_rebase",

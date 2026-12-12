@@ -74,6 +74,34 @@ docker run --name ai-development-environment \
 
 Full instructions, including enrolling a control agent, are in the [Quickstart](https://ai-development-environment.mintlify.app/quickstart).
 
+## Handoff and universal links for iPhone and iPad
+
+The server publishes the official AI Dev app's [Apple association file](https://developer.apple.com/documentation/xcode/supporting-associated-domains)
+at `/.well-known/apple-app-site-association`. To enable website-to-app Handoff
+and universal links on a deployment you control, include its exact HTTPS base
+URL in the iOS build's comma-separated `AIDE_ASSOCIATED_BASE_URLS` before
+generating the Xcode project. The signed app must include both `applinks`
+and `activitycontinuation` for that host. Changing the server in the app
+doesn't change the signed domains.
+
+Allow **public, unauthenticated GET and HEAD** requests to this exact path on
+each associated host, including through any reverse proxy or access gateway.
+Keep dashboard authentication in place. For a deployment under a path prefix,
+serve the file at the **host root** and prepend the deployment prefix to each
+path pattern in `applinks.details[].components` at the proxy. Merge the rules
+with any existing associations on a shared host.
+
+```sh
+curl -i https://control.example.com/.well-known/apple-app-site-association
+```
+
+Check for a direct HTTP 200 response with `application/json`, no redirects,
+and the signed application identifier `B88BRQ88KH.com.bludesign.aidevelopmentenvironment`.
+After Apple's CDN refreshes, test a localized build link from Messages and
+resume a Safari page on a second signed-in device. Sign-in on the receiving
+device uses its own session. Enrollment, new and edit forms, and unsupported
+detail pages stay in the browser.
+
 ## Local Ruby and Fastlane tools
 
 `.tool-versions` pins Node.js and Ruby 4.0.9. `Gemfile` and `Gemfile.lock` pin
@@ -99,3 +127,55 @@ lockfile. Commit the version files together.
 ## License
 
 MIT. See [`LICENSE.md`](LICENSE.md).
+
+## App Intents for iPhone and iPad
+
+Deploy the control plane before enabling the updated iOS app. Back up the
+configured SQLite database, regenerate the Prisma client during the build,
+then run the normal production migrations against that database before
+starting the new server. The additive `20261212000000_ios_intent_receipts`
+migration stores one confirmation receipt per user and request ID.
+
+```sh
+npm run generate:prisma
+npm run db:deploy
+```
+
+Verify that `GET /api/auth/config` advertises `appIntentsVersion: 1`.
+Keep the intent endpoints behind normal user-session authentication.
+They accept a signed-in user's bearer token or same-origin session cookie.
+API keys, agent credentials and anonymous requests cannot execute intents.
+
+- `GET /api/ios/intents` returns the contract version and supported actions.
+- `POST /api/ios/intents/entities` resolves up to 100 saved keys in request
+  order, omitting missing records. Searches accept `query`, `limit` and
+  comma-separated `kind` and `status` filters. The response contains display
+  metadata and relative links. It omits prompts, comments, commands, logs
+  and credentials. Request GitHub threads or GitLab discussions explicitly
+  to query those providers. Build configurations, crash reports, dSYMs, SSE
+  endpoints, enrolled devices, signing assets and operations, installed skills
+  and Actions cache entries require an explicit kind or key. Simulator UDIDs
+  are excluded. Use `optionsFor` with `target` to look up Jira
+  assignees, transitions or eligible worktree reviewers.
+- `POST /api/ios/intents` with `phase` set to `preview` checks one action
+  against the current target. The client sends the same request ID and
+  inputs with the returned token and `phase` set to `commit`. It shows the
+  effect and outgoing values for confirmation before committing changes
+  other than immediate single-notification dismissal. Previews expire after
+  five minutes. A change of session, target revision or inputs requires a
+  new preview. Receipts store digests, outcome and an optional result ID.
+  Subsequent previews prune receipts older than 30 days.
+
+Retrying a commit with the same token and request ID cannot dispatch it
+twice. A submitted action can still be running. For a partial or uncertain
+result, check the item and its provider in AI Dev before starting another
+request. A cancelled workflow can also stop linked runs and commands.
+Dismissing a sidebar notification affects everyone and preserves history.
+Assigning reviewers can update Jira. Build retry requires a failed saved
+build or test, a clean checkout and a compatible agent. Builds with
+additional scripts or automatic export require review in the app.
+
+Run the endpoint tests against an isolated database with
+`npx vitest run src/app/api/auth/config/route.test.ts src/app/api/ios/intents/route.test.ts`.
+They cover authentication, privacy, migration, confirmation expiry,
+stale targets, concurrent commits and uncertain provider results.

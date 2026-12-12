@@ -1,10 +1,9 @@
 "use client";
 
-import { CirclePlay, Workflow } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { Workflow } from "lucide-react";
+import { useCallback, useState } from "react";
 import { useTranslations } from "next-intl";
 
-import { ConfigurationIcon } from "@/components/builds/configuration-icon";
 import {
   Dialog,
   DialogContent,
@@ -16,28 +15,14 @@ import {
   DropdownMenuItem,
   DropdownMenuLabel,
   DropdownMenuSeparator,
-  DropdownMenuSub,
-  DropdownMenuSubContent,
-  DropdownMenuSubTrigger,
 } from "@/components/ui/dropdown-menu";
-import { Spinner } from "@/components/ui/spinner";
+import { controlPlaneRequest } from "@/lib/control-plane-client";
+
 import {
-  controlPlaneRequest,
-  controlPlaneSubscriptions,
-  onControlPlaneRecovery,
-} from "@/lib/control-plane-client";
-
+  useWorkflowQuickActions,
+  WorkflowQuickActionMenuItems,
+} from "./workflow-quick-action-menu";
 import { WorkflowResourcePanel } from "./workflow-resource-panel";
-import type { WorkflowTriggerChoice } from "./workflow-choice-menu";
-
-type GitHubQuickAction = {
-  id: string;
-  name: string;
-  description: string;
-  quickActionIconKey: string;
-  triggerChoices: WorkflowTriggerChoice[];
-  hasPlainTrigger: boolean;
-};
 
 export type WorkflowMenuResource = {
   kind: "GITHUB_PIPELINE" | "GITHUB_JOB";
@@ -45,113 +30,6 @@ export type WorkflowMenuResource = {
   repositoryId: string | null;
   sessionData: Record<string, unknown>;
 };
-
-const quickActionCache = new Map<string, Promise<GitHubQuickAction[]>>();
-const cacheListeners = new Set<() => void>();
-let disposeCacheSubscription: (() => void) | null = null;
-
-function cacheKey(
-  kind: WorkflowMenuResource["kind"],
-  repositoryId: string | null,
-) {
-  return `${repositoryId ?? "all"}:${kind}`;
-}
-
-function loadQuickActions(
-  kind: WorkflowMenuResource["kind"],
-  repositoryId: string | null,
-) {
-  const key = cacheKey(kind, repositoryId);
-  const existing = quickActionCache.get(key);
-  if (existing) return existing;
-  const request = controlPlaneRequest<{
-    workflowQuickActions: GitHubQuickAction[];
-  }>(
-    `query GitHubWorkflowQuickActions(
-      $resourceKind: String!
-      $repositoryId: ID
-    ) {
-      workflowQuickActions(
-        kind: GITHUB_ACTIONS
-        resourceKind: $resourceKind
-        repositoryId: $repositoryId
-      ) {
-        id name description quickActionIconKey
-        hasPlainTrigger(resourceKind: $resourceKind)
-        triggerChoices(resourceKind: $resourceKind) { key label description }
-      }
-    }`,
-    {
-      resourceKind: kind,
-      repositoryId,
-    },
-  ).then(({ workflowQuickActions }) => workflowQuickActions);
-  quickActionCache.set(key, request);
-  void request.catch(() => {
-    if (quickActionCache.get(key) === request) quickActionCache.delete(key);
-  });
-  return request;
-}
-
-function ensureCacheInvalidation() {
-  if (disposeCacheSubscription || typeof window === "undefined") return;
-  const invalidate = () => {
-    quickActionCache.clear();
-    for (const listener of cacheListeners) listener();
-  };
-  const dispose = controlPlaneSubscriptions().subscribe<{
-    workflowChanges: { definitionsChanged: boolean };
-  }>(
-    {
-      query:
-        "subscription QuickActionChanges { workflowChanges { definitionsChanged } }",
-    },
-    {
-      next: (result) => {
-        if (result.data?.workflowChanges.definitionsChanged) invalidate();
-      },
-      error: () => undefined,
-      complete: () => undefined,
-    },
-  );
-  const recover = onControlPlaneRecovery(invalidate);
-  disposeCacheSubscription = () => {
-    dispose();
-    recover();
-  };
-}
-
-function useGitHubQuickActions(resource: WorkflowMenuResource) {
-  const [workflows, setWorkflows] = useState<GitHubQuickAction[]>([]);
-  const [revision, setRevision] = useState(0);
-  useEffect(() => {
-    ensureCacheInvalidation();
-    const invalidate = () => setRevision((current) => current + 1);
-    cacheListeners.add(invalidate);
-    return () => {
-      cacheListeners.delete(invalidate);
-      if (!cacheListeners.size) {
-        disposeCacheSubscription?.();
-        disposeCacheSubscription = null;
-        quickActionCache.clear();
-      }
-    };
-  }, []);
-  useEffect(() => {
-    let cancelled = false;
-    void loadQuickActions(resource.kind, resource.repositoryId)
-      .then((value) => {
-        if (!cancelled) setWorkflows(value);
-      })
-      .catch(() => {
-        if (!cancelled) setWorkflows([]);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [resource.kind, resource.repositoryId, revision]);
-  return workflows;
-}
 
 export function WorkflowResourceMenuItems({
   resource,
@@ -163,7 +41,11 @@ export function WorkflowResourceMenuItems({
   onOpenLinked: () => void;
 }) {
   const t = useTranslations("workflows");
-  const workflows = useGitHubQuickActions(resource);
+  const workflows = useWorkflowQuickActions(
+    "GITHUB_ACTIONS",
+    resource.kind,
+    resource.repositoryId,
+  );
   const [triggering, setTriggering] = useState<string | null>(null);
 
   const trigger = useCallback(
@@ -201,58 +83,11 @@ export function WorkflowResourceMenuItems({
         <>
           <DropdownMenuSeparator />
           <DropdownMenuLabel>{t("quickActions")}</DropdownMenuLabel>
-          {workflows.map((workflow) => {
-            const choices = workflow.triggerChoices ?? [];
-            if (choices.length) {
-              return (
-                <DropdownMenuSub key={workflow.id}>
-                  <DropdownMenuSubTrigger disabled={triggering !== null}>
-                    {triggering === workflow.id ? (
-                      <Spinner />
-                    ) : (
-                      <ConfigurationIcon
-                        iconKey={workflow.quickActionIconKey}
-                      />
-                    )}
-                    {workflow.name}
-                  </DropdownMenuSubTrigger>
-                  <DropdownMenuSubContent>
-                    {workflow.hasPlainTrigger ? (
-                      <DropdownMenuItem
-                        onSelect={() => void trigger(workflow.id, null)}
-                      >
-                        <CirclePlay /> {t("run")}
-                      </DropdownMenuItem>
-                    ) : null}
-                    {choices.map((choice) => (
-                      <DropdownMenuItem
-                        key={choice.key}
-                        onSelect={() => void trigger(workflow.id, choice.key)}
-                        title={choice.description || undefined}
-                      >
-                        <CirclePlay /> {choice.label}
-                      </DropdownMenuItem>
-                    ))}
-                  </DropdownMenuSubContent>
-                </DropdownMenuSub>
-              );
-            }
-            return (
-              <DropdownMenuItem
-                disabled={triggering !== null || !workflow.hasPlainTrigger}
-                key={workflow.id}
-                onSelect={() => void trigger(workflow.id, null)}
-                title={workflow.description || undefined}
-              >
-                {triggering === workflow.id ? (
-                  <Spinner />
-                ) : (
-                  <ConfigurationIcon iconKey={workflow.quickActionIconKey} />
-                )}
-                {workflow.name}
-              </DropdownMenuItem>
-            );
-          })}
+          <WorkflowQuickActionMenuItems
+            workflows={workflows}
+            triggering={triggering}
+            onRun={trigger}
+          />
         </>
       ) : null}
       <DropdownMenuSeparator />
