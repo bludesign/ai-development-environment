@@ -14,6 +14,7 @@ import {
 import type { LucideIcon } from "lucide-react";
 import { useTranslations } from "next-intl";
 
+import { RequestPipelineActions } from "./request-pipeline-actions";
 import { RequestMergeAction, RequestStatus } from "./request-status";
 import { DateTime } from "@/components/common/date-time";
 import { RunBuildControls } from "@/components/builds/run-build-controls";
@@ -168,6 +169,18 @@ export function ActionCenterItem({
       )}
     >
       {item.request && <RequestMergeAction item={item} compact={compact} />}
+      {item.reason === "FAILED" &&
+        item.request?.codebaseRepositoryId &&
+        item.worktree && (
+          <RequestPipelineActions
+            key={`${item.worktree.id}:${item.request.headSha}`}
+            compact={compact}
+            name={title}
+            repositoryId={item.request.codebaseRepositoryId}
+            worktreeId={item.worktree.id}
+            failingPipelines={item.request.failingPipelines ?? []}
+          />
+        )}
       {item.buildRun && (
         <RunBuildControls
           buildId={item.buildRun.buildId}

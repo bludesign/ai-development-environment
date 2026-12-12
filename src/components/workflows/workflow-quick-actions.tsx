@@ -50,6 +50,50 @@ export function WorkflowQuickActions(props: WorkflowQuickActionsProps) {
   return <WorkflowQuickActionButtons {...props} />;
 }
 
+export function useWorktreeQuickAction({
+  worktreeId,
+  sessionData,
+  onError,
+  refresh,
+}: {
+  worktreeId: string;
+  sessionData: Record<string, unknown>;
+  onError: (error: string | null) => void;
+  refresh: () => Promise<void>;
+}) {
+  const [triggering, setTriggering] = useState<string | null>(null);
+
+  const trigger = async (workflowId: string, choice: string | null) => {
+    setTriggering(workflowId);
+    onError(null);
+    try {
+      await controlPlaneRequest<{
+        triggerWorkflow: { id: string };
+      }>(
+        `mutation RunWorktreeQuickAction($input: TriggerWorkflowInput!) {
+          triggerWorkflow(input: $input) { id }
+        }`,
+        {
+          input: {
+            workflowId,
+            sessionData,
+            resourceKind: "WORKTREE",
+            resourceId: worktreeId,
+            subjectKey: `WORKTREE:${worktreeId}`,
+            choice,
+          },
+        },
+      );
+      await refresh();
+    } catch (value) {
+      onError(value instanceof Error ? value.message : String(value));
+    } finally {
+      setTriggering(null);
+    }
+  };
+  return { triggering, trigger };
+}
+
 function WorkflowQuickActionButtons({
   worktreeId,
   sessionData,
@@ -63,44 +107,17 @@ function WorkflowQuickActionButtons({
     resourceKind: "WORKTREE",
     resourceId: worktreeId,
   });
-  const [triggering, setTriggering] = useState<string | null>(null);
   const [managingRun, setManagingRun] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const { triggering, trigger } = useWorktreeQuickAction({
+    worktreeId,
+    sessionData,
+    onError: setError,
+    refresh: summary.refresh,
+  });
   const active: Record<string, typeof summary.activeRuns> = {};
   for (const run of summary.activeRuns)
     (active[run.workflowId] ??= []).push(run);
-
-  const trigger = async (
-    workflow: QuickActionWorkflow,
-    choice: string | null,
-  ) => {
-    setTriggering(workflow.id);
-    setError(null);
-    try {
-      await controlPlaneRequest<{
-        triggerWorkflow: { id: string };
-      }>(
-        `mutation RunWorktreeQuickAction($input: TriggerWorkflowInput!) {
-          triggerWorkflow(input: $input) { id }
-        }`,
-        {
-          input: {
-            workflowId: workflow.id,
-            sessionData,
-            resourceKind: "WORKTREE",
-            resourceId: worktreeId,
-            subjectKey: `WORKTREE:${worktreeId}`,
-            choice,
-          },
-        },
-      );
-      await summary.refresh();
-    } catch (value) {
-      setError(value instanceof Error ? value.message : String(value));
-    } finally {
-      setTriggering(null);
-    }
-  };
 
   const lifecycle = async (runId: string, action: "pause" | "cancel") => {
     setManagingRun(runId);
@@ -222,7 +239,7 @@ function WorkflowQuickActionButtons({
                   }
                   choices={workflow.triggerChoices ?? []}
                   hasPlainTrigger={workflow.hasPlainTrigger ?? false}
-                  onRun={(choice) => void trigger(workflow, choice)}
+                  onRun={(choice) => void trigger(workflow.id, choice)}
                 />
               )}
             </div>

@@ -21,6 +21,7 @@ import {
   queryActionCenterIndex,
   type ActionCenterIndexCursor,
 } from "./action-center-index";
+import { FAILED_REQUEST_PIPELINE_STATUSES } from "./request-pipeline-status";
 
 const RESOURCE_KINDS = [
   "PLAN",
@@ -115,7 +116,10 @@ const questionInclude = {
 
 const worktreeInclude = {
   codebase: {
-    select: { agent: { select: { baseRepoDirectory: true } } },
+    select: {
+      repositoryId: true,
+      agent: { select: { baseRepoDirectory: true } },
+    },
   },
 } as const;
 
@@ -457,6 +461,23 @@ export class ActionCenterService {
         : [];
       for (const { record, data } of parsed) {
         const request = data.request;
+        const worktree =
+          worktrees.find((worktree) => worktree.id === data.worktreeId) ?? null;
+        // Provider links match a source branch, but the checkout can move between scans.
+        request.failingPipelines ??= [];
+        request.codebaseRepositoryId =
+          worktree?.availability === "AVAILABLE" &&
+          worktree.missingAt === null &&
+          worktree.branch &&
+          worktree.branch === request.branch &&
+          worktree.headSha &&
+          worktree.headSha === request.headSha &&
+          FAILED_REQUEST_PIPELINE_STATUSES.includes(
+            request.pipelineStatus.toUpperCase(),
+          ) &&
+          (request.provider === "GITHUB" || request.failingPipelines.length > 0)
+            ? worktree.codebase.repositoryId
+            : null;
         if (
           this.requests
             ?.getWarnings()
@@ -486,9 +507,7 @@ export class ActionCenterService {
           error: null,
           createdAt: record.createdAt.toISOString(),
           updatedAt: record.updatedAt.toISOString(),
-          worktree:
-            worktrees.find((worktree) => worktree.id === data.worktreeId) ??
-            null,
+          worktree,
           questionBatches: [],
           buildRun: null,
           failureFingerprint: null,

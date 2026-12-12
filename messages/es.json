@@ -210,6 +210,7 @@
     "noDecision": "Sin decisión",
     "changesRequested": "Cambios solicitados",
     "approvalUnknown": "Aprobación desconocida",
+    "failedPipelineActionsNamed": "Acciones rápidas para el pipeline fallido de {name}",
     "merge": "Fusionar",
     "settingsTitle": "Centro de acciones",
     "settingsDescription": "Gestiona las preferencias de solicitudes, la confirmación de notificaciones y los contadores de la barra lateral.",

@@ -210,6 +210,7 @@
     "noDecision": "Keine Entscheidung",
     "changesRequested": "Änderungen angefordert",
     "approvalUnknown": "Genehmigungsstatus unbekannt",
+    "failedPipelineActionsNamed": "Schnellaktionen für die fehlgeschlagene Pipeline von {name}",
     "merge": "Zusammenführen",
     "settingsTitle": "Aktionszentrale",
     "settingsDescription": "Gemeinsame Anfrageeinstellungen, Benachrichtigungsbestätigung und Seitenleistenzähler verwalten.",
