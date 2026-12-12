@@ -208,6 +208,7 @@ export function reviewerAssignmentView(
   return {
     worktreeId,
     requestId: request.id,
+    requestHeadSha: request.headSha,
     requestUrl: request.url,
     provider: discovery.provider,
     requestOpen: request.open,
@@ -805,6 +806,7 @@ export class ReviewersService {
   async assignWorktreeReviewers(input: {
     worktreeId: string;
     requestId: string;
+    reviewedHeadSha?: string;
     reviewerIds: string[];
     removeReviewerIds?: string[] | null;
     includeAllReviewers?: boolean | null;
@@ -838,6 +840,11 @@ export class ReviewersService {
           additional,
         );
         this.requireRequest(assignment, input.requestId);
+        if (
+          input.reviewedHeadSha &&
+          input.reviewedHeadSha !== assignment.requestHeadSha
+        )
+          throw new Error("The review revision changed after confirmation");
 
         const candidates = new Set(
           assignment.requirements.flatMap((rule) => rule.candidateReviewerIds),

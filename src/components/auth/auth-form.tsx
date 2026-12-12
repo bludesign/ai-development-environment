@@ -16,6 +16,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Link } from "@/i18n/navigation";
+import { localReturnPath } from "@/lib/auth-return";
 import { authClient } from "@/services/auth/auth-client";
 import type { AuthMode } from "@/services/auth/auth-config";
 
@@ -26,15 +27,7 @@ type PublicAuthConfig = {
 };
 
 export function safeReturnTo(value: string | undefined): string {
-  if (!value || !value.startsWith("/")) return "/dashboard/action-center";
-  try {
-    const base = new URL("https://aide.invalid");
-    const destination = new URL(value, base);
-    if (destination.origin !== base.origin) return "/dashboard/action-center";
-    return `${destination.pathname}${destination.search}${destination.hash}`;
-  } catch {
-    return "/dashboard/action-center";
-  }
+  return localReturnPath(value) ?? "/dashboard/action-center";
 }
 
 export function AuthForm({

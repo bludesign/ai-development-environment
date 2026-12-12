@@ -2,6 +2,7 @@ import { cookies, headers } from "next/headers";
 import { redirect } from "next/navigation";
 
 import { AppShell } from "@/components/app-shell";
+import { returnPathHeader, signInPath } from "@/lib/auth-return";
 import { getAuth } from "@/services/auth";
 import { LEFT_SIDEBAR_COOKIE, RIGHT_SIDEBAR_COOKIE } from "@/lib/sidebar-state";
 
@@ -19,7 +20,8 @@ export default async function DashboardLayout({
     getAuth(),
   ]);
   const session = await auth.api.getSession({ headers: requestHeaders });
-  if (!session) redirect(`/${locale}/sign-in`);
+  if (!session)
+    redirect(signInPath(locale, requestHeaders.get(returnPathHeader)));
 
   return (
     <AppShell

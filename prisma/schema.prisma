@@ -17,6 +17,7 @@ datasource db {
 }
 
 model User {
+  iosIntentReceipts IosIntentReceipt[]
   iosStatusSubscriptions IosStatusSubscription[]
   mcpAuthorizations McpAuthorization[]
 
@@ -4616,4 +4617,21 @@ model ReviewerDirectorySnapshot {
   fetchedAt    DateTime
 
   @@index([provider, fetchedAt])
+}
+
+// A confirmation binds the authenticated session, exact action inputs and reviewed
+// revision. Only digests and a safe status are persisted, never the input body.
+model IosIntentReceipt {
+  userId        String
+  requestId     String
+  inputDigest   String
+  stateDigest   String
+  tokenDigest   String
+  status        String   @default("ready")
+  resultId      String?
+  createdAt     DateTime @default(now())
+  user          User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([userId, requestId])
+  @@index([createdAt])
 }
