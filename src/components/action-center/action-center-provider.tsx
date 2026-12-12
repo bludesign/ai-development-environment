@@ -102,7 +102,6 @@ const PAGE_FIELDS = `items { ${ACTION_CENTER_ITEM_FIELDS} }
  * single item, which still returns the totals the shell shows everywhere.
  */
 const ACTION_CENTER_QUERY = `query ActionCenter($sidebarFirst: Int!, $fullFirst: Int!) {
-      actionCenterSettings { showDirtyWorktreesInActionCenter }
       sidebar: actionCenter(first: $sidebarFirst, surface: SIDEBAR) {
         ${PAGE_FIELDS}
       }
@@ -235,7 +234,6 @@ export function ActionCenterProvider({ children }: { children: ReactNode }) {
   );
 
   useEffect(() => {
-    let unsubscribeWorktrees: (() => void) | undefined;
     const updates = createRefreshCoalescer(async (signal) => {
       const generation = ++pageGeneration.current;
       for (const surface of SURFACES) {
@@ -254,7 +252,6 @@ export function ActionCenterProvider({ children }: { children: ReactNode }) {
           : 1;
       try {
         const data = await controlPlaneRequest<{
-          actionCenterSettings: { showDirtyWorktreesInActionCenter: boolean };
           sidebar: ActionCenterPageView;
           full: ActionCenterPageView;
         }>(
@@ -269,15 +266,6 @@ export function ActionCenterProvider({ children }: { children: ReactNode }) {
           throw new Error("Action Center data is unavailable");
         }
         if (signal.aborted || generation !== pageGeneration.current) return;
-        // Worktree scans have their own change stream, including when no tree is dirty yet.
-        if (data.actionCenterSettings?.showDirtyWorktreesInActionCenter) {
-          unsubscribeWorktrees ??= subscribe(
-            "subscription ActionCenterWorktreesChanged { worktreeOverviewChanged { worktreeId } }",
-          );
-        } else {
-          unsubscribeWorktrees?.();
-          unsubscribeWorktrees = undefined;
-        }
         const first = { FULL: data.full, SIDEBAR: data.sidebar };
         // Only a list longer than one page needs further requests.
         const pages = await Promise.all(
@@ -325,17 +313,13 @@ export function ActionCenterProvider({ children }: { children: ReactNode }) {
       () => void updates.refresh().catch(() => undefined),
       0,
     );
-    const subscribe = (query: string) =>
-      controlPlaneSubscriptions().subscribe(
-        { query },
-        {
-          next: () => live.invalidate(),
-          error: () => undefined,
-          complete: () => undefined,
-        },
-      );
-    const unsubscribe = subscribe(
-      "subscription ActionCenterChanged { actionCenterChanged }",
+    const unsubscribe = controlPlaneSubscriptions().subscribe(
+      { query: "subscription ActionCenterChanged { actionCenterChanged }" },
+      {
+        next: () => live.invalidate(),
+        error: () => undefined,
+        complete: () => undefined,
+      },
     );
     const reconnect = onControlPlaneRecovery(
       (event) => {
@@ -349,7 +333,6 @@ export function ActionCenterProvider({ children }: { children: ReactNode }) {
     return () => {
       window.clearTimeout(initial);
       unsubscribe();
-      unsubscribeWorktrees?.();
       reconnect();
       live.dispose();
       updates.dispose();

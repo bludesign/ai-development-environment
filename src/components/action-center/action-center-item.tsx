@@ -117,8 +117,12 @@ export function ActionCenterItem({
   const worktreePath = item.worktree
     ? (item.worktree.relativePath ?? worktreeName(item.worktree.folder))
     : null;
+  const worktreeLocation =
+    dirtyWorktree && item.summary
+      ? `${item.summary} · ${worktreePath}`
+      : worktreePath;
   const worktreeLabel = item.worktree
-    ? `${worktreePath}${item.worktree.branch ? ` · ${item.worktree.branch}` : ""}`
+    ? `${worktreeLocation}${item.worktree.branch ? ` · ${item.worktree.branch}` : ""}`
     : null;
   const branch =
     item.request?.branch ??
@@ -278,9 +282,9 @@ export function ActionCenterItem({
             <p className="text-xs font-medium">{item.request.repositoryName}</p>
           )}
           <p className="font-mono text-xs break-all">{branch}</p>
-          {worktreePath && (
+          {worktreeLocation && (
             <p className="font-mono text-xs break-all text-muted-foreground">
-              {worktreePath}
+              {worktreeLocation}
             </p>
           )}
         </HoverCardContent>
@@ -291,7 +295,7 @@ export function ActionCenterItem({
 
   if (compact) {
     const question = item.questionBatches[0]?.questions[0];
-    const description = dirtyWorktree ? worktreePath : item.label;
+    const description = dirtyWorktree ? worktreeLocation : item.label;
     return (
       <div
         className={cn(
@@ -408,7 +412,7 @@ export function ActionCenterItem({
               {item.request ? (
                 item.request.repositoryName
               ) : dirtyWorktree ? (
-                worktreePath
+                worktreeLocation
               ) : rawWorktreeSummary && item.worktree ? (
                 <Link
                   className="block max-w-full truncate font-mono hover:text-foreground hover:underline"

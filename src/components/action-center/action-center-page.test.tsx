@@ -186,7 +186,6 @@ const page = {
 
 /** The shell reads both surfaces in one request; paging reads one. */
 const both = <T,>(view: T) => ({
-  actionCenterSettings: { showDirtyWorktreesInActionCenter: false },
   full: view,
   sidebar: view,
   actionCenter: view,
@@ -480,7 +479,7 @@ describe("Action Center dirty worktrees", () => {
     href: "/dashboard/worktrees/worktree-1",
     displayNumber: null,
     label: "Example repository",
-    summary: null,
+    summary: "Studio Mac",
     status: "DIRTY",
     phase: null,
     worktree,
@@ -492,76 +491,52 @@ describe("Action Center dirty worktrees", () => {
     needsAttentionCount: 1,
     activeCount: 0,
   };
-  const menuName = /Quick actions for projects\/feature-aide/;
+  const menuName = /Quick actions for Studio Mac · projects\/feature-aide/;
 
-  test("watches worktree scans only while enabled and removes clean cards automatically", async () => {
+  test("adds and removes dirty cards through the shared Action Center subscription", async () => {
     vi.useFakeTimers();
     try {
-      const listeners = new Map<string, () => void>();
-      subscriptions.mockReturnValue({
-        subscribe: (
-          { query }: { query: string },
-          sink: { next: () => void },
-        ) => {
-          const event = query.includes("worktreeOverviewChanged")
-            ? "worktree"
-            : "center";
-          listeners.set(event, sink.next);
-          return () => listeners.delete(event);
-        },
-      } as never);
-      let enabled = false;
-      let changed = false;
-      request.mockImplementation(
-        async () =>
-          ({
-            ...both(
-              enabled && changed
-                ? dirtyPage
-                : {
-                    ...dirtyPage,
-                    items: [],
-                    totalCount: 0,
-                    needsAttentionCount: 0,
-                  },
-            ),
-            actionCenterSettings: { showDirtyWorktreesInActionCenter: enabled },
-          }) as never,
+      const subscribe = vi.fn(
+        (_operation: { query: string }, _sink: { next: () => void }) => vi.fn(),
       );
-
-      const notify = async (event: string) => {
+      subscriptions.mockReturnValue({ subscribe } as never);
+      const cleanPage = {
+        ...dirtyPage,
+        items: [],
+        totalCount: 0,
+        needsAttentionCount: 0,
+      };
+      request.mockResolvedValue(both(cleanPage) as never);
+      render(<MiniActionCenter />);
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      const [operation, sink] = subscribe.mock.calls[0]!;
+      expect(operation.query).toContain("actionCenterChanged");
+      const notify = async () => {
         await act(async () => {
-          listeners.get(event)!();
+          sink.next();
           await vi.advanceTimersByTimeAsync(5_000);
         });
       };
-      render(<MiniActionCenter />);
-      await act(() => vi.advanceTimersByTimeAsync(0));
-      expect(listeners.has("worktree")).toBe(false);
-      enabled = true;
-      await notify("center");
-      expect(listeners.has("worktree")).toBe(true);
-      changed = true;
-      await notify("worktree");
+      request.mockResolvedValue(both(dirtyPage) as never);
+      await notify();
       expect(screen.getByText("Dirty")).toBeDefined();
-      changed = false;
-      await notify("worktree");
+      request.mockResolvedValue(both(cleanPage) as never);
+      await notify();
       expect(screen.queryByText("Dirty")).toBeNull();
-      enabled = false;
-      await notify("center");
-      expect(listeners.has("worktree")).toBe(false);
+      expect(subscribe).toHaveBeenCalledTimes(1);
     } finally {
       vi.useRealTimers();
     }
   });
 
   test.each([
-    { branch: worktree.branch, choice: null },
-    { branch: null, choice: "review" },
+    { branch: worktree.branch, headSha: worktree.headSha, choice: null },
+    { branch: null, headSha: worktree.headSha, choice: "review" },
+    { branch: worktree.branch, headSha: null, choice: null },
   ])(
-    "launches a standard workflow on the dirty checkout with branch $branch",
-    async ({ branch, choice }) => {
-      const item = { ...dirty, worktree: { ...worktree, branch } };
+    "launches a standard workflow with the displayed checkout ($branch, $headSha)",
+    async ({ branch, headSha, choice }) => {
+      const item = { ...dirty, worktree: { ...worktree, branch, headSha } };
       const workflow = {
         id: "review-changes",
         name: "Check changes",
@@ -602,7 +577,9 @@ describe("Action Center dirty worktrees", () => {
         "bg-blue-500/10",
       );
       expect(attention.getByText("Dirty")).toBeDefined();
-      expect(attention.getByText(worktree.relativePath)).toBeDefined();
+      expect(
+        attention.getByText("Studio Mac · projects/feature-aide"),
+      ).toBeDefined();
       expect(
         attention
           .getByRole("link", { name: branch ?? "Detached HEAD" })
@@ -634,9 +611,7 @@ describe("Action Center dirty worktrees", () => {
             resourceKind: "WORKTREE",
             resourceId: worktree.id,
             subjectKey: dirty.key,
-            ...(branch && {
-              expectedWorktree: { branch, headSha: worktree.headSha },
-            }),
+            expectedWorktree: { branch, headSha },
             choice,
             sessionData: {},
           },
@@ -645,6 +620,49 @@ describe("Action Center dirty worktrees", () => {
       await waitFor(() => expect(screen.queryByText("Dirty")).toBeNull());
     },
   );
+
+  test("distinguishes matching checkouts on different agents in cards and quick actions", async () => {
+    const second = {
+      ...dirty,
+      key: "WORKTREE:worktree-2",
+      resourceId: "worktree-2",
+      href: "/dashboard/worktrees/worktree-2",
+      summary: "Build Mac",
+      worktree: { ...worktree, id: "worktree-2" },
+    };
+    request.mockImplementation(
+      async (query) =>
+        (query.includes("workflowQuickActions")
+          ? {
+              workflowQuickActions: [
+                {
+                  id: "review",
+                  name: "Review",
+                  hasPlainTrigger: true,
+                  triggerChoices: [],
+                },
+              ],
+            }
+          : both({
+              ...dirtyPage,
+              items: [dirty, second],
+              totalCount: 2,
+              needsAttentionCount: 2,
+            })) as never,
+    );
+    renderPage();
+    for (const item of [dirty, second]) {
+      const location = `${item.summary} · ${worktree.relativePath}`;
+      const button = await screen.findByRole("button", {
+        name: `Quick actions for ${location} · ${worktree.branch}`,
+      });
+      const card = within(button.closest<HTMLElement>('[data-slot="card"]')!);
+      expect(card.getByText(location)).toBeDefined();
+      expect(
+        card.getByRole("link", { name: item.label }).getAttribute("href"),
+      ).toBe(item.href);
+    }
+  });
 
   test("keeps the worktree link without an empty quick action menu", async () => {
     request.mockImplementation(
@@ -674,7 +692,9 @@ describe("Action Center dirty worktrees", () => {
     expect(
       screen.getByRole("link", { name: dirty.label }).getAttribute("href"),
     ).toBe(dirty.href);
-    expect(screen.getByText(worktree.relativePath)).toBeDefined();
+    expect(
+      screen.getByText("Studio Mac · projects/feature-aide"),
+    ).toBeDefined();
     expect(screen.getByText(worktree.branch)).toBeDefined();
     expect(screen.queryByRole("button", { name: menuName })).toBeNull();
     expect(

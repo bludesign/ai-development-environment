@@ -191,10 +191,17 @@ describe("workflow quick actions", () => {
     missingAt: null,
   };
 
-  function launchRepair(
-    current: Record<string, unknown> | null,
-    hydrated: Record<string, unknown> = checkout,
-  ) {
+  function launchWorktreeAction({
+    current,
+    expected = checkout,
+    hydrated = expected,
+    sessionData = {},
+  }: {
+    current: Record<string, unknown> | null;
+    expected?: { id: string; branch: string | null; headSha: string | null };
+    hydrated?: Record<string, unknown>;
+    sessionData?: Record<string, unknown>;
+  }) {
     prisma.workflow.findUnique.mockResolvedValueOnce({
       id: "workflow-1",
       enabled: true,
@@ -229,8 +236,19 @@ describe("workflow quick actions", () => {
     return service.trigger({
       workflowId: "workflow-1",
       resourceKind: "WORKTREE",
-      resourceId: checkout.id,
-      expectedWorktree: { branch: checkout.branch, headSha: checkout.headSha },
+      resourceId: expected.id,
+      expectedWorktree: { branch: expected.branch, headSha: expected.headSha },
+      sessionData,
+    });
+  }
+
+  function launchRepair(
+    current: Record<string, unknown> | null,
+    hydrated: Record<string, unknown> = checkout,
+  ) {
+    return launchWorktreeAction({
+      current,
+      hydrated,
       sessionData: { worktree: { failingPipelines: [] } },
     });
   }
@@ -269,6 +287,42 @@ describe("workflow quick actions", () => {
       data: expect.objectContaining({ worktreeId: checkout.id }),
     });
   });
+
+  const detached = { ...checkout, branch: null };
+  const otherWorktree = { ...detached, id: "other-worktree" };
+
+  test.each([
+    ["switched to a branch", checkout, detached],
+    ["changed commits", { ...detached, headSha: "other-head" }, detached],
+    ["went missing", { ...detached, missingAt: new Date() }, detached],
+    ["was deleted", null, detached],
+    ["became unavailable", { ...detached, availability: "UNKNOWN" }, detached],
+    ["was hydrated with the wrong ID", otherWorktree, otherWorktree],
+    ["was hydrated on another branch", detached, checkout],
+  ] as const)(
+    "rejects an action when the detached checkout %s",
+    async (_case, current, hydrated) => {
+      await expect(
+        launchWorktreeAction({ current, expected: detached, hydrated }),
+      ).rejects.toThrow("worktree changed or is unavailable");
+      expect(prisma.workflowRun.create).not.toHaveBeenCalled();
+      expect(prisma.workflowRun.update).not.toHaveBeenCalled();
+    },
+  );
+
+  test.each([detached, { ...checkout, headSha: null }])(
+    "queues a matching checkout with branch $branch and commit $headSha",
+    async (current) => {
+      prisma.workflowRunNumberSequence.upsert.mockResolvedValueOnce({
+        nextValue: 2,
+      });
+      prisma.workflowRun.create.mockResolvedValueOnce({ id: "run-1" });
+      await launchWorktreeAction({ current, expected: current });
+      expect(prisma.workflowRun.create).toHaveBeenCalledWith({
+        data: expect.objectContaining({ worktreeId: current.id }),
+      });
+    },
+  );
 
   test("returns enabled worktree actions inherited from the repository", async () => {
     const accepted = emptyWorkflowDefinition("Accepted");

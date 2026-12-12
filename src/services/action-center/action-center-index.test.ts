@@ -62,6 +62,7 @@ const TABLES = [
     availability TEXT NOT NULL,
     hasStagedChanges BOOLEAN DEFAULT 0,
     hasUnstagedChanges BOOLEAN DEFAULT 0,
+    dirtySince DATETIME,
     createdAt DATETIME,
     updatedAt DATETIME
   )`,
@@ -280,10 +281,12 @@ describe("Action Center index", () => {
       "INSERT INTO ActionCenterSettings (id, showDirtyWorktreesInActionCenter) VALUES ('default', 1)",
     );
     await prisma.$executeRawUnsafe(
-      `INSERT INTO Worktree (id, availability, hasUnstagedChanges, createdAt, updatedAt)
-       VALUES ('b', 'AVAILABLE', 1, ?, ?), ('a', 'AVAILABLE', 1, ?, ?)`,
+      `INSERT INTO Worktree (id, availability, hasUnstagedChanges, createdAt, dirtySince, updatedAt)
+       VALUES ('b', 'AVAILABLE', 1, ?, ?, ?), ('a', 'AVAILABLE', 1, ?, ?, ?)`,
+      timestamp(8),
       timestamp(9),
       timestamp(10),
+      timestamp(7),
       timestamp(9),
       timestamp(11),
     );

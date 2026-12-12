@@ -456,7 +456,7 @@ describe("ActionCenterService", () => {
       createdAt: at(6),
       updatedAt: at(15),
       codebase: {
-        agent: { baseRepoDirectory: "/repos" },
+        agent: { baseRepoDirectory: "/repos", name: "Studio Mac" },
         repositoryId: "local-repo",
         repository: { name: "Demo" },
       },
@@ -467,7 +467,7 @@ describe("ActionCenterService", () => {
       resourceId: checkout.id,
       reason: "DIRTY_WORKTREE",
       priority: BigInt(6),
-      updatedAt: checkout.createdAt.toISOString(),
+      updatedAt: at(9).toISOString(),
     };
     const database = prisma({
       $queryRawUnsafe: vi
@@ -503,8 +503,9 @@ describe("ActionCenterService", () => {
         reason: "DIRTY_WORKTREE",
         href: "/dashboard/worktrees/worktree-1",
         label: "Demo",
+        summary: "Studio Mac",
         status: "DIRTY",
-        updatedAt: checkout.updatedAt.toISOString(),
+        updatedAt: row.updatedAt,
         worktree: {
           ...worktree,
           codebaseRepositoryId: "local-repo",

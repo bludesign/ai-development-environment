@@ -179,8 +179,7 @@ const CANDIDATES_SQL = `
       worktree.id AS resourceId,
       'WORKTREE:' || worktree.id AS key,
       'DIRTY_WORKTREE' AS reason,
-      -- Routine inventory scans update updatedAt even when no files changed.
-      strftime('%Y-%m-%dT%H:%M:%fZ', worktree.createdAt) AS updatedAt,
+      strftime('%Y-%m-%dT%H:%M:%fZ', COALESCE(worktree.dirtySince, worktree.createdAt)) AS updatedAt,
       NULL AS failureFingerprint
     FROM visibility_settings AS settings CROSS JOIN Worktree AS worktree
     WHERE settings.showDirtyWorktrees = 1

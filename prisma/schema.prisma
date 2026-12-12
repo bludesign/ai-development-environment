@@ -643,6 +643,8 @@ model Worktree {
   baseBehind               Int?
   hasStagedChanges         Boolean                      @default(false)
   hasUnstagedChanges       Boolean                      @default(false)
+  /// First observation of the current dirty interval, maintained by SQLite triggers.
+  dirtySince               DateTime?
   cleanForAutoBuild        Boolean                      @default(false)
   rebaseInProgress         Boolean                      @default(false)
   hasConflicts             Boolean                      @default(false)

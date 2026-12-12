@@ -16,7 +16,7 @@ export class AsyncEventBus {
   }
 
   iterate<T>(
-    topic: string,
+    topic: string | readonly string[],
     predicate?: EventPredicate<T>,
   ): AsyncIterableIterator<T> {
     const queue: T[] = [];
@@ -32,15 +32,22 @@ export class AsyncEventBus {
       },
     };
 
-    const subscribers = this.subscribers.get(topic) ?? new Set();
-    subscribers.add(subscriber as Subscriber<unknown>);
-    this.subscribers.set(topic, subscribers);
+    // One queue preserves publication order across all subscribed topics.
+    const topics = typeof topic === "string" ? [topic] : [...topic];
+    for (const name of topics) {
+      const subscribers = this.subscribers.get(name) ?? new Set();
+      subscribers.add(subscriber as Subscriber<unknown>);
+      this.subscribers.set(name, subscribers);
+    }
 
     const close = () => {
       if (!active) return;
       active = false;
-      subscribers.delete(subscriber as Subscriber<unknown>);
-      if (subscribers.size === 0) this.subscribers.delete(topic);
+      for (const name of topics) {
+        const subscribers = this.subscribers.get(name);
+        subscribers?.delete(subscriber as Subscriber<unknown>);
+        if (subscribers?.size === 0) this.subscribers.delete(name);
+      }
       for (const waiter of waiters.splice(0)) {
         waiter({ value: undefined as T, done: true });
       }

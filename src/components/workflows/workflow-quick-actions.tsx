@@ -58,7 +58,7 @@ export function useWorktreeQuickAction({
   refresh,
 }: {
   worktreeId: string;
-  expectedWorktree?: { branch: string; headSha: string };
+  expectedWorktree?: { branch: string | null; headSha: string | null };
   sessionData: Record<string, unknown>;
   onError: (error: string | null) => void;
   refresh: () => Promise<void>;

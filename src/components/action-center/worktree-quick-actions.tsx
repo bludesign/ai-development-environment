@@ -72,7 +72,7 @@ export function WorktreeQuickActions(props: WorktreeQuickActionsProps) {
   );
   const { triggering, trigger } = useWorktreeQuickAction({
     worktreeId,
-    expectedWorktree: branch && headSha ? { branch, headSha } : undefined,
+    expectedWorktree: { branch, headSha },
     onError: reportError,
     refresh,
     // The server hydrates the current worktree context from its ID.

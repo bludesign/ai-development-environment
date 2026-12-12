@@ -9,11 +9,13 @@ import {
 import { randomUUID } from "node:crypto";
 
 import { getPrismaClient } from "@/data/prisma-client";
+import { filterAsyncIterator } from "@/lib/filter-async-iterator";
 import {
   agentEventBus,
   ACTION_CENTER_CHANGED_TOPIC,
   ACTION_CENTER_SETTINGS_CHANGED_TOPIC,
   SIDEBAR_STATUS_CHANGED_TOPIC,
+  WORKTREE_CHANGED_TOPIC,
 } from "@/services/agent-control";
 import { getSessionValue } from "@/lib/workflows/session";
 
@@ -123,7 +125,7 @@ const worktreeInclude = {
   codebase: {
     select: {
       repositoryId: true,
-      agent: { select: { baseRepoDirectory: true } },
+      agent: { select: { baseRepoDirectory: true, name: true } },
     },
   },
 } as const;
@@ -394,10 +396,10 @@ export class ActionCenterService {
         : Promise.resolve([]),
     ]);
 
-    const dirtyWorktreeIds = selectedRows.flatMap((row) =>
-      row.resourceKind === "WORKTREE" ? [row.resourceId] : [],
+    const dirtyWorktrees = selectedRows.filter(
+      (row) => row.resourceKind === "WORKTREE",
     );
-    const worktreeIds = new Set(dirtyWorktreeIds);
+    const worktreeIds = new Set(dirtyWorktrees.map((row) => row.resourceId));
     for (const run of workflowRuns) {
       const id = workflowWorktreeId(run.sessionDataJson);
       if (id) worktreeIds.add(id);
@@ -416,7 +418,6 @@ export class ActionCenterService {
             hasStagedChanges: true,
             hasUnstagedChanges: true,
             createdAt: true,
-            updatedAt: true,
             codebase: {
               select: {
                 ...worktreeInclude.codebase.select,
@@ -434,7 +435,7 @@ export class ActionCenterService {
       selectedRows.map((row) => [row.key, row.reason as ActionCenterReason]),
     );
     const hydratedItems: ActionCenterItemView[] = [];
-    for (const id of dirtyWorktreeIds) {
+    for (const { resourceId: id, key, updatedAt } of dirtyWorktrees) {
       const worktree = worktreeById.get(id);
       // A scan can change the checkout between the index read and hydration.
       if (
@@ -445,19 +446,19 @@ export class ActionCenterService {
       )
         continue;
       hydratedItems.push({
-        key: `WORKTREE:${id}`,
+        key,
         resourceKind: "WORKTREE",
         resourceId: id,
         reason: "DIRTY_WORKTREE",
         href: `/dashboard/worktrees/${encodeURIComponent(id)}`,
         displayNumber: null,
         label: worktree.codebase.repository.name,
-        summary: null,
+        summary: worktree.codebase.agent.name,
         status: "DIRTY",
         phase: null,
         error: null,
         createdAt: iso(worktree.createdAt),
-        updatedAt: iso(worktree.updatedAt),
+        updatedAt,
         worktree: {
           ...worktree,
           codebaseRepositoryId: worktree.codebase.repositoryId,
@@ -855,7 +856,46 @@ export class ActionCenterService {
   }
 
   subscribe() {
-    return agentEventBus.iterate(ACTION_CENTER_CHANGED_TOPIC);
+    const events = agentEventBus.iterate<
+      | { actionCenterChanged: boolean }
+      | {
+          actionCenterSettingsChanged: {
+            showDirtyWorktreesInActionCenter: boolean;
+          };
+        }
+      | { worktreeOverviewChanged: unknown }
+    >([
+      ACTION_CENTER_CHANGED_TOPIC,
+      ACTION_CENTER_SETTINGS_CHANGED_TOPIC,
+      WORKTREE_CHANGED_TOPIC,
+    ]);
+    let showDirtyWorktrees: boolean | undefined;
+    const changes = filterAsyncIterator(events, async (event) => {
+      if ("actionCenterChanged" in event) return true;
+      if ("actionCenterSettingsChanged" in event) {
+        // saveSettings also sends the ordinary Action Center change signal.
+        showDirtyWorktrees =
+          event.actionCenterSettingsChanged.showDirtyWorktreesInActionCenter;
+        return false;
+      }
+      // The same overview event can add a dirty card or remove a clean one.
+      if (showDirtyWorktrees === undefined) {
+        // A transient read failure should not end the subscription. The index
+        // still enforces visibility, so invalidate and retry on the next scan.
+        const settings = await this.settings().catch(() => null);
+        showDirtyWorktrees = settings?.showDirtyWorktreesInActionCenter;
+      }
+      return showDirtyWorktrees ?? true;
+    });
+    return {
+      ...changes,
+      async next() {
+        const result = await changes.next();
+        return result.done
+          ? result
+          : { done: false as const, value: { actionCenterChanged: true } };
+      },
+    };
   }
 
   subscribeSettings() {

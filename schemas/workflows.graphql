@@ -661,12 +661,12 @@ input SaveWorkflowDraftInput {
   blocksGitOperations: Boolean
 }
 
-"Checkout that must still be available when a worktree workflow starts."
+"Checkout that must still be available when a worktree workflow starts. Supply both fields, including explicit nulls."
 input ExpectedWorkflowWorktreeInput {
-  "Branch displayed when the action was offered."
-  branch: String!
-  "Commit displayed when the action was offered."
-  headSha: String!
+  "Branch when the action was offered. Pass null for a detached HEAD."
+  branch: String
+  "Commit when the action was offered. Pass null if no commit was recorded."
+  headSha: String
 }
 
 "Values used to trigger a workflow."

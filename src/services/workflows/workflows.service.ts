@@ -306,7 +306,7 @@ export type TriggerWorkflowInput = {
   sessionData?: Record<string, unknown> | null;
   resourceKind?: string | null;
   resourceId?: string | null;
-  expectedWorktree?: { branch: string; headSha: string } | null;
+  expectedWorktree?: { branch: string | null; headSha: string | null } | null;
   subjectKey?: string | null;
   /** Key of the option picked on a choice trigger; null runs the plain one. */
   choice?: string | null;
