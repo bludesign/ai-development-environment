@@ -245,6 +245,9 @@ function prisma(
   });
   const allBuilds = [activeBuild, failedBuild, newestUnrun, olderUnrun];
   return {
+    $transaction<T>(read: (transaction: unknown) => Promise<T>) {
+      return read(this);
+    },
     $queryRawUnsafe: actionCenterIndex(acknowledgedResourceIds),
     agentRun: {
       findMany: vi
@@ -362,7 +365,12 @@ describe("ActionCenterService", () => {
                 key: `${resourceKind}:${record.id}`,
               },
             ])
-            .mockResolvedValueOnce([{ totalCount: 1, needsAttentionCount: 1 }]),
+            .mockResolvedValueOnce([
+              {
+                totalCount: 1,
+                needsAttentionCount: reason === "ACTIVE" ? 0 : 1,
+              },
+            ]),
           actionCenterRequest: {
             findMany: vi.fn().mockResolvedValue([record]),
           },
@@ -371,6 +379,7 @@ describe("ActionCenterService", () => {
       );
 
       const { items } = await new ActionCenterService().list();
+      expect(items[0]?.reason).toBe(reason);
       expect(items[0]?.request).toMatchObject({
         codebaseRepositoryId: repositoryId,
         failingPipelines:

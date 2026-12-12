@@ -44,11 +44,16 @@ type QueryInput<T> = {
   normalizedQuery: string;
   variables: Record<string, unknown>;
   force?: boolean;
+  /** Forced reads must start after any fetch already running for this key. */
+  serializeRefreshes?: boolean;
   allowStaleOnError?: boolean;
   fetcher: () => Promise<LiveResult<T>>;
 };
 
-type MutationInput<T> = Omit<QueryInput<T>, "force" | "allowStaleOnError">;
+type MutationInput<T> = Omit<
+  QueryInput<T>,
+  "force" | "serializeRefreshes" | "allowStaleOnError"
+>;
 
 type CachedResult<T> = {
   data: T;
@@ -184,13 +189,17 @@ export class GitHubCache {
 
   private inFlightKey(
     cacheKey: string,
-    input: Pick<QueryInput<unknown>, "force" | "allowStaleOnError">,
+    input: QueryInput<unknown>,
     generation: number,
   ): string {
     return [
       generation,
       cacheKey,
-      input.force === true ? "force" : "normal",
+      input.serializeRefreshes
+        ? "serialized"
+        : input.force
+          ? "force"
+          : "normal",
       input.allowStaleOnError === false ? "strict" : "stale",
     ].join(":");
   }
@@ -230,10 +239,20 @@ export class GitHubCache {
 
   async query<T>(input: QueryInput<T>): Promise<CachedResult<T>> {
     const generation = this.cacheGeneration;
-    const prisma = await getPrismaClient();
     const key = this.cacheKey(input);
     const pendingKey = this.inFlightKey(key, input, generation);
     const startedAt = Date.now();
+    // Only wait for a fetch that predates this call. Callers waiting on the
+    // same fetch can still share the next live request through inFlight below.
+    if (input.serializeRefreshes && input.force) {
+      const previous = this.inFlight.get(pendingKey);
+      if (previous) {
+        await previous.catch(() => undefined);
+        if (generation !== this.cacheGeneration)
+          throw new Error("GitHub cache invalidated during queued refresh.");
+      }
+    }
+    const prisma = await getPrismaClient();
     const [existing, ttlSeconds, rateLimit] = await Promise.all([
       prisma.gitHubGraphqlCacheEntry.findUnique({ where: { cacheKey: key } }),
       this.effectiveTtlSeconds(input.operation),

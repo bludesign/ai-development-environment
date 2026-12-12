@@ -1,6 +1,10 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import {
+  agentEventBus,
+  GITHUB_PULL_REQUEST_OBSERVED_TOPIC,
+} from "@/services/agent-control";
+import {
   clearGitHubRestRateLimitPause,
   type GitHubRateLimitMetadata,
 } from "./github-rate-limit";
@@ -1137,6 +1141,45 @@ describe("GitHub service", () => {
     expect(second.hasNextPage).toBe(true);
     expect(second.endCursor).not.toBe(first.endCursor);
     expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  test("keeps the original discovery and readiness fetch times without publishing Action Center reads", async () => {
+    const publish = vi.spyOn(agentEventBus, "publish");
+    const service = new GitHubService();
+    const pr = {
+      ...rawPullRequest("pr", "Review this"),
+      headRefOid: "head",
+      isDraft: false,
+    };
+    const discovery = new Date("2026-07-15T01:00:00Z");
+    const readiness = new Date("2026-07-15T01:01:00Z");
+    cacheClient.query
+      .mockResolvedValueOnce({
+        fetchedAt: discovery,
+        data: {
+          search: {
+            nodes: [pr],
+            pageInfo: { hasNextPage: false, endCursor: null },
+          },
+        },
+      })
+      .mockResolvedValueOnce({
+        fetchedAt: readiness,
+        data: { nodes: [{ ...pr, reviews: { nodes: [] } }] },
+      });
+    const page = await service.pullRequests("REVIEW_REQUESTED", null, {
+      requestSource: "ACTION_CENTER_REQUESTS",
+    });
+    const states = await service.actionCenterRequestStates(page.items, "alice");
+    expect(page.items[0]?.headFetchedAt).toBe(discovery.getTime());
+    expect(states.get(pr.id)?.fetchedAt).toBe(readiness.getTime());
+    expect(cacheClient.query).toHaveBeenLastCalledWith(
+      expect.objectContaining({ serializeRefreshes: true }),
+    );
+    expect(publish).not.toHaveBeenCalledWith(
+      GITHUB_PULL_REQUEST_OBSERVED_TOPIC,
+      expect.anything(),
+    );
   });
 
   test("batches Action Center states once per twenty-five unique PRs", async () => {
@@ -3183,6 +3226,7 @@ describe("GitHub service", () => {
   });
 
   test("discovers open pull requests through exact refs and deduplicates branches", async () => {
+    const publish = vi.spyOn(agentEventBus, "publish");
     const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body)) as {
         query: string;
@@ -3222,6 +3266,55 @@ describe("GitHub service", () => {
     expect(result.get("feature/app-42")).toMatchObject({
       id: "pull-request-1",
       headRefName: "feature/app-42",
+    });
+    expect(publish).toHaveBeenCalledWith(
+      GITHUB_PULL_REQUEST_OBSERVED_TOPIC,
+      expect.objectContaining({ id: "pull-request-1" }),
+    );
+  });
+
+  test("publishes cached worktree heads with their original fetch time and canonical pipeline status", async () => {
+    const publish = vi.spyOn(agentEventBus, "publish");
+    const service = new GitHubService();
+    const fetchedAt = new Date("2026-07-15T01:00:00Z");
+    const pr = {
+      ...rawPullRequest("pr", "Run CI again", { pipeline: "SUCCESS" }),
+      headRefOid: "new-head",
+      isDraft: false,
+    };
+    cacheClient.query.mockResolvedValueOnce({
+      fetchedAt,
+      data: { nodes: [pr] },
+    });
+    const snapshot = {
+      repositoryGithubId: pr.repository.id,
+      repositoryNameWithOwner: pr.repository.nameWithOwner,
+      repositoryUrl: pr.repository.url,
+      headSha: pr.headRefOid,
+      pipelineStatus: "PENDING" as const,
+      pipelines: [],
+      revision: 8,
+      updatedAt: "2026-07-15T01:02:00Z",
+    };
+    vi.spyOn(service.pipelineStatus, "observeSnapshot").mockResolvedValueOnce({
+      snapshot,
+      changedPipeline: null,
+    });
+
+    const statuses = await service.pullRequestLiveStatuses([pr.id]);
+    expect(statuses.get(pr.id)).toMatchObject({
+      headFetchedAt: fetchedAt.getTime(),
+      pipelineStatus: "PENDING",
+      pipelineRevision: 8,
+    });
+    expect(publish).toHaveBeenCalledWith(GITHUB_PULL_REQUEST_OBSERVED_TOPIC, {
+      id: pr.id,
+      fetchedAt: fetchedAt.getTime(),
+      updatedAt: pr.updatedAt,
+      snapshot,
+      reviewDecision: "NONE",
+      isDraft: false,
+      state: "OPEN",
     });
   });
 
@@ -3619,6 +3712,7 @@ describe("GitHub service", () => {
     };
     const service = new GitHubService();
 
+    const publish = vi.spyOn(agentEventBus, "publish");
     await expect(
       service.pullRequest("acme", "widgets", 17),
     ).resolves.toMatchObject({
@@ -3633,6 +3727,10 @@ describe("GitHub service", () => {
         },
       ],
     });
+    expect(publish).toHaveBeenCalledWith(
+      GITHUB_PULL_REQUEST_OBSERVED_TOPIC,
+      expect.objectContaining({ id: "pull-request-1" }),
+    );
     expect(state.codebaseRepositoryOrigins).toEqual([
       "github.com/acme/widgets",
       "github.com/forkowner/mixedrepo",

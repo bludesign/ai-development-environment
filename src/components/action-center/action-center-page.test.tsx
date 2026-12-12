@@ -743,6 +743,79 @@ describe("Action Center requests", () => {
     ).toContain("/actions");
     expect(screen.getByRole("button", { name: "Merge" })).toBeDefined();
   });
+  test.each([true, false])(
+    "removes merge readiness on both surfaces when a new head is pending (hide running in sidebar: %s)",
+    async (hideRunning) => {
+      const subscribe = vi.fn(
+        (_operation: { query: string }, _sink: { next: () => void }) => vi.fn(),
+      );
+      subscriptions.mockReturnValue({ subscribe } as never);
+      const readyRequest = { ...pr.request, approvalStatus: "NONE" };
+      const ready = {
+        items: [{ ...pr, request: readyRequest }],
+        nextCursor: null,
+        totalCount: 1,
+        needsAttentionCount: 1,
+        activeCount: 0,
+      };
+      request.mockResolvedValue(both(ready) as never);
+      render(
+        <ActionCenterProvider>
+          <ActionCenterPage />
+          <MiniActionCenter />
+        </ActionCenterProvider>,
+      );
+      expect(await screen.findAllByText("Ready to merge")).toHaveLength(2);
+      expect(screen.getAllByText("Success")).toHaveLength(2);
+      expect(screen.getAllByRole("button", { name: "Merge" })).toHaveLength(2);
+
+      const pending = {
+        ...ready,
+        items: [
+          {
+            ...pr,
+            reason: "ACTIVE",
+            request: {
+              ...readyRequest,
+              headSha: "new-head",
+              pipelineStatus: "PENDING",
+              canMerge: false,
+            },
+          },
+        ],
+        needsAttentionCount: 0,
+        activeCount: 1,
+      };
+      request.mockResolvedValue({
+        full: pending,
+        sidebar: hideRunning
+          ? { ...pending, items: [], totalCount: 0, activeCount: 0 }
+          : pending,
+      } as never);
+      const [, sink] = subscribe.mock.calls[0]!;
+      await act(async () => sink.next());
+
+      const activeSection = within(
+        screen.getByRole("region", { name: "Active" }),
+      );
+      const attention = within(
+        screen.getByRole("region", { name: "Needs attention" }),
+      );
+      expect(activeSection.getByText("Pending")).toBeDefined();
+      expect(activeSection.getByText("1")).toBeDefined();
+      expect(attention.getByText("0")).toBeDefined();
+      const sidebar = within(
+        screen.getByRole("region", { name: "Mini Action Center" }),
+      );
+      expect(sidebar.getByText(hideRunning ? "0" : "1")).toBeDefined();
+      expect(
+        sidebar.getByText(hideRunning ? "Nothing needs action." : "Pending"),
+      ).toBeDefined();
+      expect(screen.queryByText("Success")).toBeNull();
+      expect(screen.queryByText("Ready to merge")).toBeNull();
+      expect(screen.queryByRole("button", { name: "Merge" })).toBeNull();
+    },
+  );
   test.each([
     ["GITHUB", "PULL_REQUEST", "NONE"],
     ["GITLAB", "MERGE_REQUEST", "NOT_REQUIRED"],

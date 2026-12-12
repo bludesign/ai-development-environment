@@ -248,7 +248,7 @@ function countValue(value: number | bigint | undefined): number {
 }
 
 export async function queryActionCenterIndex(
-  prisma: PrismaClient,
+  prisma: Pick<PrismaClient, "$queryRawUnsafe">,
   input: {
     first: number;
     cursor: ActionCenterIndexCursor | null;

@@ -3,6 +3,7 @@ import "server-only";
 import { randomUUID } from "node:crypto";
 
 import { getPrismaClient } from "@/data/prisma-client";
+import type { Prisma } from "@/generated/prisma/client";
 import {
   agentEventBus,
   GITHUB_PIPELINE_STATUS_CHANGED_TOPIC,
@@ -275,8 +276,9 @@ export class GitHubPipelineStatusService {
 
   async snapshot(
     key: GitHubPipelineStatusKeyInput,
+    transaction?: Prisma.TransactionClient,
   ): Promise<GitHubPipelineStatusSnapshotView | null> {
-    const prisma = await getPrismaClient();
+    const prisma = transaction ?? (await getPrismaClient());
     const row = await prisma.gitHubPipelineSnapshot.findUnique({
       where: {
         repositoryGithubId_headSha: {
