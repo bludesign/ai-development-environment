@@ -2927,6 +2927,7 @@ export class GitHubService {
     force = false,
   ) {
     type State = {
+      headMatches: boolean;
       approvalStatus?: string;
       behindCount?: number | null;
       needsRebase?: boolean;
@@ -3020,7 +3021,9 @@ export class GitHubService {
             }
           }
         }
+        const headMatches = node.headRefOid === pr.headRefOid;
         result.set(pr.id, {
+          headMatches,
           approvalStatus:
             node.reviewDecision === undefined
               ? undefined
@@ -3029,7 +3032,7 @@ export class GitHubService {
           needsRebase: node.mergeStateStatus === "BEHIND",
           viewerHasApproved: review === "APPROVED",
           viewerReviewState: review,
-          canMerge: blockedReason === null && node.headRefOid === pr.headRefOid,
+          canMerge: blockedReason === null && headMatches,
           mergeBlockedReason: blockedReason,
         });
       });
@@ -3839,6 +3842,29 @@ export class GitHubService {
       page += 1;
     } while (jobs.length < totalCount);
     return jobs;
+  }
+
+  /** Bind a confirmed retry/cancellation to a live attempt, not a cached list row. */
+  async currentWorkflowRun(repositoryId: string, workflowRunId: string) {
+    const target = await this.actionsTargetByIdentifier(repositoryId);
+    const run = await this.restRequest<RawActionsWorkflowRun>(
+      `${GITHUB_API_BASE_URL}/repos/${encodeURIComponent(target.owner)}/${encodeURIComponent(target.name)}/actions/runs/${encodeURIComponent(workflowRunId)}`,
+      GITHUB_REST_OPERATIONS.actions.getWorkflowRun,
+      await this.requireToken(),
+      "ACTIONS_PAGE",
+      { force: true },
+    );
+    return {
+      id: String(run.id),
+      runAttempt: run.run_attempt ?? 1,
+      codebaseRepositoryId: target.id,
+      repositoryGithubId: run.repository.node_id,
+      checkSuiteId: run.check_suite_node_id,
+      headSha: run.head_sha,
+      status: pipelineState(run.status, run.conclusion),
+      repository: target.nameWithOwner,
+      runNumber: run.run_number,
+    };
   }
 
   async actionsWorkflowRunAttempt(
@@ -5638,6 +5664,45 @@ export class GitHubService {
     };
   }
 
+  // Resolve specific threads without loading unrelated repositories or comment bodies.
+  async reviewThreadStates(ids: string[]) {
+    type Thread = {
+      id: string;
+      isResolved: boolean;
+      viewerCanReply: boolean;
+      viewerCanResolve: boolean;
+      viewerCanUnresolve: boolean;
+      pullRequest: {
+        id: string;
+        number: number;
+        state: string;
+        headRefOid: string;
+        repository: { nameWithOwner: string };
+      };
+      comments: {
+        totalCount: number;
+        nodes: Array<{ id: string; updatedAt: string }>;
+      };
+    };
+    const data = await this.request<{ nodes: Array<Thread | null> }>(
+      `query GitHubReviewThreadStates($ids: [ID!]!) {
+        nodes(ids: $ids) {
+          ... on PullRequestReviewThread {
+            id isResolved viewerCanReply viewerCanResolve viewerCanUnresolve
+            pullRequest { id number state headRefOid repository { nameWithOwner } }
+            comments(last: 1) { totalCount nodes { id updatedAt } }
+          }
+        }
+      }`,
+      { ids },
+      await this.requireToken(),
+      { requestSource: "COMMENTS_PAGE", force: true, allowStaleOnError: false },
+    );
+    return data.nodes.filter(
+      (row): row is Thread => !!row?.id && ids.includes(row.id),
+    );
+  }
+
   async reviewThreads(): Promise<GitHubReviewThreadPage> {
     const token = await this.requireToken();
     const prisma = await getPrismaClient();
@@ -5878,6 +5943,7 @@ export class GitHubService {
     nameValue: string,
     number: number,
     requestSource: GitHubRequestSource = "PULL_REQUEST_DETAILS",
+    force = false,
   ): Promise<GitHubPullRequestDetail | null> {
     const { owner, name } = normalizeGitHubRepositoryName(
       `${ownerValue}/${nameValue}`,
@@ -5920,7 +5986,7 @@ export class GitHubService {
       ${PULL_REQUEST_DETAIL_FRAGMENT}`,
       { owner, name, number },
       token,
-      { requestSource },
+      { requestSource, force, allowStaleOnError: !force },
     );
     const pullRequest = data.repository?.pullRequest;
     if (!pullRequest) return null;
@@ -7436,7 +7502,11 @@ export class GitHubService {
         }
       }`,
       { owner, name, number: input.number },
-      { requestSource: "WORKFLOW_AUTOMATION" },
+      {
+        requestSource: "WORKFLOW_AUTOMATION",
+        force: true,
+        allowStaleOnError: false,
+      },
     );
     const pullRequest = loaded.data.repository?.pullRequest;
     if (!pullRequest) throw new Error("Pull request was not found");

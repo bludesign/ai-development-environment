@@ -2,13 +2,20 @@ import type { ActionCenterRequestView } from "@/services/action-center/action-ce
 import type { BuildDestination } from "@/components/builds/types";
 
 export type ActionCenterResourceKind =
-  "PLAN" | "SESSION" | "BUILD" | "WORKFLOW" | "PULL_REQUEST" | "MERGE_REQUEST";
+  | "PLAN"
+  | "SESSION"
+  | "BUILD"
+  | "WORKFLOW"
+  | "WORKTREE"
+  | "PULL_REQUEST"
+  | "MERGE_REQUEST";
 
 export type ActionCenterReason =
   | "QUESTION"
   | "BLOCKED"
   | "FAILED"
   | "UNRUN_BUILD"
+  | "DIRTY_WORKTREE"
   | "REVIEW_REQUIRED"
   | "READY_TO_MERGE"
   | "ACTIVE";
@@ -52,6 +59,8 @@ export type ActionCenterItem = {
   updatedAt: string;
   worktree: {
     id: string;
+    codebaseRepositoryId: string | null;
+    headSha: string | null;
     folder: string;
     relativePath: string;
     branch: string | null;
@@ -79,8 +88,13 @@ export type ActionCenterPageView = {
 export const ACTION_CENTER_ITEM_FIELDS = `
   key resourceKind reason resourceId href displayNumber label summary status phase error
   createdAt updatedAt failureFingerprint dismissalFingerprint
-  request { provider repositoryId repositoryName number branch headSha url draft pipelineStatus pipelineUrl approvalStatus isMine requiresMyApproval canMerge mergeBlockedReason behindCount needsRebase }
-  worktree { id folder relativePath branch highlightColor }
+  request {
+    provider repositoryId repositoryName number branch headSha url draft
+    pipelineStatus pipelineUrl approvalStatus isMine requiresMyApproval canMerge mergeBlockedReason behindCount needsRebase
+    codebaseRepositoryId
+    failingPipelines { provider id status url headSha repositoryGithubId projectId workflowRunId }
+  }
+  worktree { id folder relativePath branch highlightColor codebaseRepositoryId headSha }
   questionBatches {
     id sourceKind createdAt
     questions {

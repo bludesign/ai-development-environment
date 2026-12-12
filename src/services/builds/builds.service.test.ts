@@ -11,6 +11,7 @@ import {
   ANDROID_DEPLOY_JOB_KIND,
   ANDROID_RUN_DESTINATIONS_JOB_KIND,
   BUILD_ENDPOINT_PATHS,
+  CLEAN_WORKTREE_BUILD_CAPABILITY,
   IOS_AGENT_RUN_DESTINATIONS_JOB_KIND,
   IOS_ARTIFACT_TRANSFER_UPLOAD_JOB_KIND,
   IOS_BUILD_JOB_KIND,
@@ -38,6 +39,9 @@ import {
 } from "@/services/agent-control";
 
 import { BuildsService } from "./builds.service";
+import { prepareAction } from "@/services/ios-intents/actions";
+import { digest } from "@/services/ios-intents/confirmation";
+import type { ServerServices } from "@/services/server-services";
 import type { TelemetryService } from "@/services/telemetry";
 
 const destination: BuildDestination = {
@@ -598,6 +602,194 @@ describe("BuildsService", () => {
       exportWhenComplete: false,
       requestId: "rebuild-request",
       serverUrlKind: "PROXY",
+    });
+  });
+
+  test("confirmed cancellation leaves a newer or completed build untouched", async () => {
+    const current = {
+      id: "build",
+      jobId: "job",
+      status: "RUNNING",
+      updatedAt: new Date(100),
+    };
+    const cancelJob = vi.fn().mockResolvedValue({ status: "SUCCEEDED" });
+    const updateManyAndReturn = vi.fn().mockResolvedValue([]);
+    const findUnique = vi.fn().mockResolvedValue(current);
+    getPrismaClient.mockResolvedValue({
+      build: { findUnique, updateManyAndReturn },
+    });
+    const service = new BuildsService(control(vi.fn(), cancelJob));
+    await service.cancelBuild(current.id, new Date(0));
+    expect(cancelJob).not.toHaveBeenCalled();
+    await service.cancelBuild(current.id, current.updatedAt);
+    expect(cancelJob).toHaveBeenCalledWith(current.jobId);
+    expect(updateManyAndReturn).not.toHaveBeenCalled();
+    cancelJob.mockResolvedValue({ status: "CANCELLING" });
+    findUnique
+      .mockResolvedValueOnce(current)
+      .mockResolvedValue({ ...current, status: "SUCCEEDED" });
+    expect(
+      (await service.cancelBuild(current.id, current.updatedAt))?.status,
+    ).toBe("SUCCEEDED");
+    expect(updateManyAndReturn.mock.calls[0][0].where.status.in).not.toContain(
+      "SUCCEEDED",
+    );
+  });
+
+  test.each(["IOS", "ANDROID"])(
+    "a confirmed %s retry never claims an earlier build as a new submission",
+    async (platform) => {
+      const android = platform === "ANDROID";
+      const checkout = { ...worktree(), cleanForAutoBuild: true };
+      checkout.codebase.agent.capabilitiesJson = JSON.stringify([
+        CLEAN_WORKTREE_BUILD_CAPABILITY,
+        android ? ANDROID_BUILD_JOB_KIND : IOS_BUILD_JOB_KIND,
+      ]);
+      const failed = {
+        id: "original",
+        status: "FAILED",
+        updatedAt: new Date(),
+        worktreeId: checkout.id,
+        worktree: checkout,
+        configurationId: android ? null : "saved",
+        androidConfigurationId: android ? "saved" : null,
+        action: "BUILD",
+        destinationType: android ? "HOST" : "SIMULATOR",
+        destinationJson: JSON.stringify(
+          android ? ANDROID_BUILD_DESTINATION : destination,
+        ),
+        snapshotJson: JSON.stringify({
+          platform,
+          configuration: android
+            ? {
+                projectPath: ".",
+                module: ":app",
+                variant: "debug",
+                apkPath: null,
+              }
+            : {
+                source: { kind: "PROJECT", relativePath: "App.xcodeproj" },
+                scheme: "App",
+                buildConfiguration: "Debug",
+              },
+          scripts: [],
+        }),
+      };
+      const oldRetry = {
+        id: "earlier-build",
+        status: "SUCCEEDED",
+        snapshotJson: JSON.stringify({ worktree: { headSha: "previous" } }),
+      };
+      const requestId = "ios-retry:" + digest(failed.id);
+      const requestKey =
+        (android ? "android:" : "") + checkout.id + ":" + requestId;
+      const findFirst = vi
+        .fn()
+        .mockResolvedValueOnce(oldRetry)
+        .mockResolvedValue(null);
+      getPrismaClient.mockResolvedValue({
+        build: {
+          findFirst,
+          findUnique: vi.fn(({ where }) =>
+            where.id === failed.id
+              ? failed
+              : where.requestKey === requestKey
+                ? oldRetry
+                : null,
+          ),
+        },
+      });
+      const createJob = vi.fn();
+      const services = {
+        buildsService: new BuildsService(control(createJob)),
+      } as ServerServices;
+      const preview = () =>
+        prepareAction(
+          {
+            action: "retryBuild",
+            target: "build:original",
+            phase: "preview",
+            requestId: "test",
+          },
+          services,
+          null,
+        );
+      await expect(preview()).rejects.toThrow("already retried");
+      expect(findFirst).toHaveBeenCalledWith({
+        where: { worktreeId: checkout.id, requestId },
+        select: { id: true },
+      });
+      // Another device can claim the successor after the preview check.
+      const plan = await preview();
+      expect(await plan.perform()).toEqual({
+        status: "unchanged",
+        resultId: oldRetry.id,
+      });
+      expect(createJob).not.toHaveBeenCalled();
+    },
+  );
+
+  test("a confirmed retry checks branch and HEAD and asks the agent to enforce a clean checkout", async () => {
+    const createJob = vi.fn().mockResolvedValue({ id: "job" });
+    const checkout = { ...worktree(), cleanForAutoBuild: true };
+    checkout.codebase.agent.capabilitiesJson = JSON.stringify([
+      IOS_BUILD_JOB_KIND,
+      CLEAN_WORKTREE_BUILD_CAPABILITY,
+    ]);
+    const capture = {
+      source: { kind: "PROJECT", relativePath: "Original.xcodeproj" },
+      scheme: "Original",
+      buildConfiguration: "Debug",
+    };
+    getPrismaClient.mockResolvedValue({
+      build: {
+        findUnique: vi.fn(({ where }) =>
+          where.id === "original"
+            ? {
+                worktreeId: checkout.id,
+                configurationId: "configuration-1",
+                destinationJson: JSON.stringify(destination),
+                action: "BUILD",
+                snapshotJson: JSON.stringify({
+                  configuration: capture,
+                  scripts: [],
+                }),
+              }
+            : null,
+        ),
+        create: vi.fn(),
+        update: vi.fn(),
+        findUniqueOrThrow: vi.fn().mockResolvedValue({ id: "rebuilt" }),
+      },
+      worktree: { findUnique: vi.fn().mockResolvedValue(checkout) },
+      buildConfiguration: {
+        findUnique: vi.fn().mockResolvedValue(configuration()),
+      },
+      codebaseRepositoryBuildScript: {
+        findMany: vi.fn().mockResolvedValue([]),
+      },
+    });
+    const service = new BuildsService(control(createJob));
+    const retry = (branch: string, headSha: string) =>
+      service.rebuildBuild("original", "confirmed", undefined, {
+        branch,
+        headSha,
+      });
+    await expect(retry("other", checkout.headSha)).rejects.toThrow(
+      "checkout changed",
+    );
+    await expect(retry(checkout.branch, "other")).rejects.toThrow(
+      "checkout changed",
+    );
+    checkout.cleanForAutoBuild = false;
+    await expect(retry(checkout.branch, checkout.headSha)).rejects.toThrow(
+      "checkout changed",
+    );
+    expect(createJob).not.toHaveBeenCalled();
+    checkout.cleanForAutoBuild = true;
+    await retry(checkout.branch, checkout.headSha);
+    expect(createJob.mock.calls[0]?.[0].payload).toMatchObject({
+      requireCleanWorktree: true,
     });
   });
 

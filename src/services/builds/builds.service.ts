@@ -595,6 +595,12 @@ const buildInclude = {
   exports: { orderBy: { createdAt: "desc" as const } },
 } satisfies Prisma.BuildInclude;
 
+type BuildSubmission = Prisma.BuildGetPayload<{
+  include: typeof buildInclude;
+}> & {
+  alreadySubmitted?: true;
+};
+
 export type SaveBuildConfigurationInput = {
   id?: string | null;
   codebaseId: string;
@@ -714,6 +720,8 @@ export const activeAutomaticBuild = {
   status: { in: ACTIVE_BUILD_STATUSES },
 } satisfies Prisma.BuildWhereInput;
 
+type ReviewedCheckout = { headSha: string; branch: string | null };
+
 type AutomaticBuildRevision = {
   generation: string;
   headSha: string;
@@ -751,6 +759,26 @@ function requireAutomaticBuildAgent(
   ) {
     throw new Error("Update the build agent to enable automatic builds");
   }
+}
+
+function verifyReviewedCheckout(
+  worktree: {
+    headSha: string | null;
+    branch: string | null;
+    cleanForAutoBuild: boolean;
+    codebase: { agent: { capabilitiesJson: string } };
+  },
+  reviewed: ReviewedCheckout,
+) {
+  requireAutomaticBuildAgent(worktree.codebase.agent, "resume");
+  if (
+    !worktree.cleanForAutoBuild ||
+    worktree.headSha !== reviewed.headSha ||
+    worktree.branch !== reviewed.branch
+  )
+    throw new Error(
+      "The reviewed checkout changed. Open the build and review it again.",
+    );
 }
 
 function verifyAutomaticBuildRevision(
@@ -2799,13 +2827,14 @@ export class BuildsService {
       StartBuildOptions & {
         worktreeCoverage?: boolean;
         automaticBuild?: AutomaticBuildRevision;
+        reviewedCheckout?: ReviewedCheckout;
         capturedPlatformConfiguration?: {
           source: { kind: BuildSourceKind; relativePath: string };
           scheme: string;
           buildConfiguration: string;
         };
       },
-  ): Promise<Prisma.BuildGetPayload<{ include: typeof buildInclude }>> {
+  ): Promise<BuildSubmission> {
     const requestId = cleanName(input.requestId, "Request ID", 200);
     const requestKey = `${input.worktreeId}:${requestId}`;
     const prisma = await getPrismaClient();
@@ -2814,6 +2843,10 @@ export class BuildsService {
       include: buildInclude,
     });
     if (existing) {
+      // Another confirmation may have claimed the one retry for this build.
+      // Never resume its queued payload under a different reviewed checkout.
+      if (input.reviewedCheckout)
+        return { ...existing, alreadySubmitted: true };
       if (
         ACTIVE_BUILD_STATUSES.includes(existing.status) &&
         !existing.jobId &&
@@ -2843,6 +2876,8 @@ export class BuildsService {
     );
     if (input.automaticBuild)
       verifyAutomaticBuildRevision(worktree, input.automaticBuild);
+    if (input.reviewedCheckout)
+      verifyReviewedCheckout(worktree, input.reviewedCheckout);
     requirePlatformAgent(worktree.codebase.agent, platform);
     await this.diskSpace?.assertWorktreeCanStart(worktree.id);
     if (input.worktreeCoverage) {
@@ -3225,7 +3260,9 @@ export class BuildsService {
     const payload = {
       ...this.identity(worktree),
       buildId,
-      ...(input.automaticBuild && { requireCleanWorktree: true }),
+      ...((input.automaticBuild || input.reviewedCheckout) && {
+        requireCleanWorktree: true,
+      }),
       artifactDirectory,
       derivedDataPath,
       source,
@@ -3340,7 +3377,8 @@ export class BuildsService {
     input: StartAndroidBuildInput,
     capturedSettings?: ReturnType<typeof parseAndroidBuildSettings>,
     automaticBuild?: AutomaticBuildRevision,
-  ): Promise<Prisma.BuildGetPayload<{ include: typeof buildInclude }>> {
+    reviewedCheckout?: ReviewedCheckout,
+  ): Promise<BuildSubmission> {
     const prisma = await getPrismaClient();
     const requestId = cleanName(input.requestId, "Request ID", 200);
     const requestKey = `android:${input.worktreeId}:${requestId}`;
@@ -3349,6 +3387,7 @@ export class BuildsService {
       include: buildInclude,
     });
     if (existing) {
+      if (reviewedCheckout) return { ...existing, alreadySubmitted: true };
       if (
         existing.status === "QUEUED" &&
         !existing.jobId &&
@@ -3375,6 +3414,7 @@ export class BuildsService {
       "Android build tooling is unavailable on this agent. Install the Android SDK command-line tools, Build Tools, and a compatible JDK.",
     );
     if (automaticBuild) verifyAutomaticBuildRevision(worktree, automaticBuild);
+    if (reviewedCheckout) verifyReviewedCheckout(worktree, reviewedCheckout);
     await this.diskSpace?.assertWorktreeCanStart(worktree.id);
     const configuration = await prisma.androidBuildConfiguration.findFirst({
       where: {
@@ -3483,7 +3523,9 @@ export class BuildsService {
     const payload = {
       ...this.identity(worktree),
       buildId,
-      ...(automaticBuild && { requireCleanWorktree: true }),
+      ...((automaticBuild || reviewedCheckout) && {
+        requireCleanWorktree: true,
+      }),
       artifactDirectory,
       gradleCachePath,
       settings,
@@ -3528,7 +3570,12 @@ export class BuildsService {
         }))
       )
         throw error;
-      return this.startAndroidBuild(input, capturedSettings, automaticBuild);
+      return this.startAndroidBuild(
+        input,
+        capturedSettings,
+        automaticBuild,
+        reviewedCheckout,
+      );
     }
     return this.queueBuild({
       id: buildId,
@@ -3632,6 +3679,7 @@ export class BuildsService {
     id: string,
     requestId: string,
     telemetryRequestOrigin?: string | null,
+    reviewedCheckout?: ReviewedCheckout,
   ) {
     const prisma = await getPrismaClient();
     const build = await prisma.build.findUnique({
@@ -3681,6 +3729,8 @@ export class BuildsService {
           telemetryRequestOrigin,
         },
         parseAndroidBuildSettings(snapshotConfiguration),
+        undefined,
+        reviewedCheckout,
       );
     }
     const { source, scheme, buildConfiguration } = snapshotConfiguration;
@@ -3750,6 +3800,7 @@ export class BuildsService {
         return typeof scriptId === "string" ? [scriptId] : [];
       }),
       action: build.action as BuildAction,
+      ...(reviewedCheckout && { reviewedCheckout }),
       advancedSettings: snapshotConfiguration.advancedSettings,
       exportWhenComplete: snapshotConfiguration.autoExport === true,
       ...(Object.hasOwn(snapshotConfiguration, "exportSettings")
@@ -4583,14 +4634,24 @@ export class BuildsService {
     return descending ? chunks.reverse() : chunks;
   }
 
-  async cancelBuild(id: string) {
+  async cancelBuild(id: string, reviewedAt?: Date) {
     const prisma = await getPrismaClient();
     const build = await prisma.build.findUnique({ where: { id } });
     if (!build) throw new Error("Build not found");
-    if (!ACTIVE_BUILD_STATUSES.includes(build.status)) return this.getBuild(id);
-    if (build.jobId) await this.agentControl.cancelJob(build.jobId);
-    const cancelled = await prisma.build.update({
-      where: { id },
+    if (
+      !ACTIVE_BUILD_STATUSES.includes(build.status) ||
+      (reviewedAt && build.updatedAt.getTime() !== reviewedAt.getTime())
+    )
+      return this.getBuild(id);
+    if (build.jobId) {
+      const job = await this.agentControl.cancelJob(build.jobId);
+      if (!["CANCELLING", "CANCELLED"].includes(job.status))
+        return this.getBuild(id);
+    }
+    // Completion can race the cancellation acknowledgement. Never replace a
+    // terminal outcome with a cancellation after its build has finished.
+    const [cancelled] = await prisma.build.updateManyAndReturn({
+      where: { id, status: { in: ACTIVE_BUILD_STATUSES } },
       data: {
         status: "CANCELLED",
         queuePayloadJson: null,
@@ -4598,6 +4659,7 @@ export class BuildsService {
         errorCode: "CANCELLED",
       },
     });
+    if (!cancelled) return this.getBuild(id);
     if (!build.jobId && cancelled.jobId) {
       await this.agentControl.cancelJob(cancelled.jobId);
     }

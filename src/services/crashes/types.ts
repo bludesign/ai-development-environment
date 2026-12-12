@@ -208,7 +208,17 @@ export type DisplaySampledFrame = {
 export type DisplaySampledNode = DisplaySampledFrame &
   Pick<SampledNode, "id" | "parentId">;
 
+// Next bundles the shared service (instrumentation) and POST handler separately.
+// Each gets its own constructor, but both see the same registered symbol.
+const crashParseError = Symbol.for("aide.crashes.CrashParseError");
+
 export class CrashParseError extends Error {
+  readonly [crashParseError] = true;
+
+  static is(error: unknown): error is CrashParseError {
+    return error instanceof Error && crashParseError in error;
+  }
+
   constructor(
     message: string,
     readonly status = 422,

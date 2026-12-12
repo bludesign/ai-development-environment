@@ -198,6 +198,26 @@ describe("crash upload route", () => {
     });
     expect((await crashPost(crashRequest("{}"))).status).toBe(401);
   });
+
+  test("keeps parse errors from the separate Next instrumentation bundle", async () => {
+    vi.resetModules();
+    const { detectAndParse } = await import("@/services/crashes/parsers");
+    const { CrashParseError: ServiceError } =
+      await import("@/services/crashes/types");
+    expect(ServiceError).not.toBe(CrashParseError);
+    for (const [body, status, code] of [
+      ["", 422, "UNPROCESSABLE_CRASH_REPORT"],
+      ["{}", 422, "UNPROCESSABLE_CRASH_REPORT"],
+      ["garbage", 415, "UNSUPPORTED_CRASH_FORMAT"],
+    ] as const) {
+      service.ingestCrashReport.mockImplementationOnce(({ bytes }) =>
+        detectAndParse(bytes),
+      );
+      const response = await crashPost(crashRequest(body));
+      expect(response.status).toBe(status);
+      expect((await response.json()).error.code).toBe(code);
+    }
+  });
 });
 
 describe("dSYM upload routes", () => {

@@ -587,6 +587,13 @@ test("fresh identity, closed requests and removed eligibility reject writes", as
   await expect(service.assignWorktreeReviewers(input)).rejects.toThrow(
     "changed",
   );
+  await expect(
+    service.assignWorktreeReviewers({
+      ...input,
+      requestId: "pull-1",
+      reviewedHeadSha: "changed",
+    }),
+  ).rejects.toThrow("revision changed");
   discovery.requirements[0].eligibleReviewerIds = ["bob"];
   await expect(
     service.assignWorktreeReviewers({ ...input, requestId: "pull-1" }),

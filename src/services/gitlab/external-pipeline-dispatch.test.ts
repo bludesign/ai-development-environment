@@ -99,6 +99,49 @@ test("mixed retry sends failed native work and invokes the script once for all e
     pipeline: { sha: "original" },
   });
 });
+test("a confirmed action carries the reviewed script revision to execution", async () => {
+  const target = job("external", "EXTERNAL", "FAILED");
+  const { service, native, external } = setup([
+    target,
+    job("native", "NATIVE", "FAILED"),
+    job("other", "EXTERNAL", "FAILED"),
+  ]);
+  await service.dispatchPipelineAction(
+    "21",
+    "94",
+    "RETRY",
+    "MANUAL",
+    undefined,
+    {
+      externalJobs: [target],
+      nativeAllowed: false,
+      reviewedExternalRevision: "reviewed",
+    },
+  );
+  expect(native).not.toHaveBeenCalled();
+  expect(external.mock.calls[0][0]).toMatchObject({
+    jobs: [target],
+    reviewedRevision: "reviewed",
+  });
+});
+
+test("a changed external job stops both parts of a confirmed retry", async () => {
+  const target = job("external", "EXTERNAL", "FAILED");
+  const { service, native, external } = setup([
+    { ...target, status: "SUCCESS" },
+    job("native", "NATIVE", "FAILED"),
+  ]);
+  await expect(
+    service.dispatchPipelineAction("21", "94", "RETRY", "MANUAL", undefined, {
+      externalJobs: [target],
+      nativeAllowed: true,
+      reviewedExternalRevision: "reviewed",
+    }),
+  ).rejects.toThrow("jobs changed");
+  expect(native).not.toHaveBeenCalled();
+  expect(external).not.toHaveBeenCalled();
+});
+
 test("successful external work retries without rerunning successful native work", async () => {
   const { service, native, external } = setup([
     job("native-ok", "NATIVE", "SUCCESS"),

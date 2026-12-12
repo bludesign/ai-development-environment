@@ -55,19 +55,22 @@ export const SearchResultsSchema = z.object({
   items: z.array(SearchItemSchema),
 });
 
+export const ActionCenterResourceKindSchema = z.enum([
+  "PLAN",
+  "SESSION",
+  "BUILD",
+  "WORKFLOW",
+  "PULL_REQUEST",
+  "MERGE_REQUEST",
+  "WORKTREE",
+]);
+
 export const ActionCenterPageSchema = z.object({
   warnings: z.array(z.string()).optional(),
   items: z.array(
     z.object({
       key: z.string(),
-      resourceKind: z.enum([
-        "PLAN",
-        "SESSION",
-        "BUILD",
-        "WORKFLOW",
-        "PULL_REQUEST",
-        "MERGE_REQUEST",
-      ]),
+      resourceKind: ActionCenterResourceKindSchema,
       reason: z.enum([
         "QUESTION",
         "BLOCKED",
@@ -75,6 +78,7 @@ export const ActionCenterPageSchema = z.object({
         "UNRUN_BUILD",
         "REVIEW_REQUIRED",
         "READY_TO_MERGE",
+        "DIRTY_WORKTREE",
         "ACTIVE",
       ]),
       request: z

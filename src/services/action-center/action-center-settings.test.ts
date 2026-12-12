@@ -19,12 +19,14 @@ beforeEach(async () => {
   await prisma.$executeRawUnsafe(
     "INSERT INTO ActionCenterSettings VALUES ('default', 15, 0, 1, '2026-10-29T12:00:00Z')",
   );
-  const migration = readFileSync(
+  for (const path of [
     "prisma/migrations/20261030120000_action_center_sidebar_preferences/migration.sql",
-    "utf8",
-  );
-  for (const statement of migration.split(";").filter((sql) => sql.trim()))
-    await prisma.$executeRawUnsafe(statement);
+    "prisma/migrations/20261212120000_action_center_dirty_worktrees/migration.sql",
+  ]) {
+    const migration = readFileSync(path, "utf8");
+    for (const statement of migration.split(";").filter((sql) => sql.trim()))
+      await prisma.$executeRawUnsafe(statement);
+  }
   await prisma.$executeRawUnsafe(
     'ALTER TABLE "ActionCenterSettings" ADD COLUMN "hideUnapprovedRequestsInSidebar" BOOLEAN NOT NULL DEFAULT true',
   );
@@ -37,7 +39,7 @@ afterEach(async () => {
   await prisma.$disconnect();
 });
 
-test("migration enables the preferences and preserves existing request settings", async () => {
+test("migration leaves dirty cards off and preserves existing request settings", async () => {
   expect(await new ActionCenterService().settings()).toMatchObject({
     maximumRequestAgeDays: 15,
     showMyRequestsInSidebar: false,
@@ -45,6 +47,8 @@ test("migration enables the preferences and preserves existing request settings"
     confirmClearAllNotifications: true,
     showIntegrationCountsInSidebar: true,
     showWorktreeCountsInSidebar: true,
+    showDirtyWorktreesInActionCenter: false,
+    showDirtyWorktreesInSidebar: true,
   });
 });
 
@@ -62,6 +66,8 @@ test("persists preferences, streams changes, and preserves them for clients send
       confirmClearAllNotifications: false,
       showIntegrationCountsInSidebar: false,
       showWorktreeCountsInSidebar: false,
+      showDirtyWorktreesInActionCenter: true,
+      showDirtyWorktreesInSidebar: false,
     });
     expect(await events.next()).toMatchObject({
       value: { actionCenterSettingsChanged: saved },
@@ -69,22 +75,27 @@ test("persists preferences, streams changes, and preserves them for clients send
     await service.saveSettings({
       ...input,
       confirmClearAllNotifications: null,
+      showDirtyWorktreesInSidebar: null,
     });
     expect(await service.settings()).toMatchObject({
       confirmClearAllNotifications: false,
       showIntegrationCountsInSidebar: false,
       showWorktreeCountsInSidebar: false,
+      showDirtyWorktreesInActionCenter: true,
+      showDirtyWorktreesInSidebar: false,
     });
   } finally {
     await events.return?.();
   }
 });
 
-test("new installations receive enabled defaults before settings are saved", async () => {
+test("new installations default to counters on and dirty cards off", async () => {
   await prisma.actionCenterSettings.deleteMany();
   expect(await new ActionCenterService().settings()).toMatchObject({
     confirmClearAllNotifications: true,
     showIntegrationCountsInSidebar: true,
     showWorktreeCountsInSidebar: true,
+    showDirtyWorktreesInActionCenter: false,
+    showDirtyWorktreesInSidebar: true,
   });
 });

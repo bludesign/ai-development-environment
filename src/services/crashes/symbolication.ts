@@ -42,6 +42,16 @@ function allFrames(crash: NormalizedCrash): NormalizedFrame[] {
   ];
 }
 
+/** The IPS parser preserves the extension's provenance marker from `asi`. */
+function fromCrashReportExtension(crash: NormalizedCrash): boolean {
+  return (
+    crash.format === "IPS" &&
+    crash.applicationSpecificInformation.includes(
+      "CrashReportExtension: App-generated crash report",
+    )
+  );
+}
+
 function sampledFrame(
   entry: SampledFrame,
   crash: NormalizedCrash,
@@ -221,12 +231,27 @@ export function settledStatus(
   symbolication: CrashSymbolication,
   matched: ReadonlySet<string>,
 ): { status: CrashReportStatus; message: string | null } {
+  const frames = allFrames(crash);
   const candidates = [...symbolicationCandidates(crash).values()];
-  const stillUnnamed = allFrames(crash).filter((frame) =>
+  // Unlike device reports, an extension snapshot can contain only raw system
+  // addresses, which cannot be resolved with the app's dSYMs.
+  if (
+    !candidates.length &&
+    fromCrashReportExtension(crash) &&
+    !frames.some((frame) => frame.symbol)
+  ) {
+    return {
+      status: "FAILED",
+      message: frames.length
+        ? "CrashReportExtension captured no app frames with a usable image UUID and offset."
+        : "CrashReportExtension captured no stack frames to symbolicate.",
+    };
+  }
+  const stillUnnamed = frames.filter((frame) =>
     unnamed(frame, crash.images, symbolication),
   );
   if (!stillUnnamed.length) return { status: "SYMBOLICATED", message: null };
-  const named = allFrames(crash).some((frame) =>
+  const named = frames.some((frame) =>
     Boolean(resolvedFrames(frame, crash.images, symbolication)),
   );
   const errors = candidates
@@ -265,8 +290,10 @@ function representativeFrames(
   crash: NormalizedCrash,
   symbols: CrashSymbolication,
 ): DisplayFrame[] {
+  // An extension can capture every thread without knowing which one failed.
   const thread =
-    crash.threads.find((entry) => entry.crashed) ?? crash.threads[0];
+    crash.threads.find((entry) => entry.crashed) ??
+    (fromCrashReportExtension(crash) ? undefined : crash.threads[0]);
   // The Microstackshots text lists callers first. Match crash report ordering here.
   const frames = crash.diskWrites
     ? crash.diskWrites.heaviestStack.map(({ frame }) => frame).reverse()
@@ -335,6 +362,10 @@ export function crashSignature(
     crash.exceptionReason ? crash.exceptionReason.slice(0, 200) : "",
     ...chosen.map(frameLabel),
   ];
+  if (!chosen.length && fromCrashReportExtension(crash)) {
+    // A Mach exception alone would group unrelated incidents together.
+    parts.push("CrashReportExtension", reportId ?? crash.incidentId ?? "");
+  }
   const signature = createHash("sha256")
     .update(parts.join("\n"))
     .digest("hex")

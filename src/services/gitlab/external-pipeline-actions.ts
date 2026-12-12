@@ -187,7 +187,13 @@ export class ExternalPipelineActionsService {
       throw new Error(
         `Configure and enable the external pipeline ${action.toLowerCase()} script in repository settings before requesting this action`,
       );
-    return { ...match, config, source };
+    const revision = hashActionKey([
+      match.repository.id,
+      match.repository.canonicalOrigin,
+      action,
+      source,
+    ]);
+    return { ...match, config, source, revision };
   }
   async execute(input: {
     projectId: string;
@@ -198,10 +204,20 @@ export class ExternalPipelineActionsService {
     origin: ActionOrigin;
     native?: () => Promise<unknown>;
     baseUrl: string;
+    reviewedRevision?: string;
   }) {
     const { pipeline, action, origin, jobs } = input;
     const match = await this.preflight(input.projectId, action, jobs);
     if (!match) throw new Error("Repository not found for pipeline action");
+    // Verify the very source passed to the runner, before claiming or sending
+    // either part of a combined native and external action.
+    if (
+      input.reviewedRevision !== undefined &&
+      (!("revision" in match) || match.revision !== input.reviewedRevision)
+    )
+      throw new Error(
+        "The external pipeline action changed after confirmation",
+      );
     const prisma = await this.prismaFactory();
     const secrets: Record<string, string> = Object.create(null);
     if ("config" in match)

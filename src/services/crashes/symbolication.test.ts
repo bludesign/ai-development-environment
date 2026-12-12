@@ -11,6 +11,7 @@ import {
   renderCrashText,
   settledStatus,
   symbolicationCandidates,
+  topAppFrame,
 } from "./symbolication";
 import { EMPTY_SYMBOLICATION } from "./types";
 
@@ -129,6 +130,72 @@ describe("crash symbolication", () => {
     expect(crashSignature(crash).title).toBe(
       "EXC_BREAKPOINT · CrashDemo+0xd6c",
     );
+  });
+
+  test("symbolicates unattributed extension stacks without choosing a faulting thread", () => {
+    const snapshot = {
+      ...crash,
+      applicationSpecificInformation: [
+        "CrashReportExtension: App-generated crash report",
+      ],
+      crashedThread: null,
+      threads: crash.threads.map((thread) => ({ ...thread, crashed: false })),
+    };
+    const result = symbolicated({
+      "0xd6c": [frame("Loader.item(at:)", 3)],
+      "0xb18": [frame("handleTap(_:)", 5)],
+      "0x9c8": [frame("main", 6)],
+    });
+    expect(settledStatus(snapshot, result, new Set([APP_UUID])).status).toBe(
+      "SYMBOLICATED",
+    );
+    expect(topAppFrame(snapshot, result)).toBeNull();
+    const first = crashSignature(snapshot, result, "first");
+    expect(first.title).toBe("EXC_BREAKPOINT");
+    expect(first.signature).toBe(
+      crashSignature(snapshot, EMPTY_SYMBOLICATION, "first").signature,
+    );
+    expect(first.signature).not.toBe(
+      crashSignature(snapshot, result, "second").signature,
+    );
+    const ordinary = { ...snapshot, applicationSpecificInformation: [] };
+    expect(crashSignature(ordinary, result)).toEqual(
+      crashSignature(crash, result),
+    );
+    const attributed = {
+      ...crash,
+      applicationSpecificInformation: snapshot.applicationSpecificInformation,
+    };
+    expect(crashSignature(attributed, result)).toEqual(
+      crashSignature(crash, result),
+    );
+  });
+
+  test("explains why an extension's raw system addresses cannot use app dSYMs", () => {
+    const [snapshot] = detectAndParse(
+      Buffer.from(
+        [
+          '{"bug_type":"309"}',
+          JSON.stringify({
+            asi: { CrashReportExtension: ["App-generated crash report"] },
+            usedImages: [
+              {
+                name: "SwiftUI",
+                path: "/System/…",
+                base: 4096,
+                uuid: APP_UUID,
+              },
+            ],
+            threads: [{ frames: [{ imageIndex: 0, imageOffset: 24 }] }],
+          }),
+        ].join("\n"),
+      ),
+    );
+    expect(settledStatus(snapshot!, EMPTY_SYMBOLICATION, new Set())).toEqual({
+      status: "FAILED",
+      message:
+        "CrashReportExtension captured no app frames with a usable image UUID and offset.",
+    });
   });
 
   test("renders Apple's text format with the added symbols", () => {

@@ -4,6 +4,7 @@ import { ListTodo } from "lucide-react";
 import { useEffect, useId, useState } from "react";
 import { useTranslations } from "next-intl";
 import { controlPlaneRequest } from "@/lib/control-plane-client";
+import { cn } from "@/lib/utils";
 import {
   Card,
   CardContent,
@@ -17,18 +18,22 @@ import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 
-const FIELDS =
-  "hideUnapprovedRequestsInSidebar hideRunningPipelineRequestsInSidebar maximumRequestAgeDays showMyRequestsInSidebar showReviewRequestsInSidebar confirmClearAllNotifications showIntegrationCountsInSidebar showWorktreeCountsInSidebar";
-type Settings = {
-  hideUnapprovedRequestsInSidebar: boolean;
-  hideRunningPipelineRequestsInSidebar: boolean;
+const CHECKBOX_FIELDS = [
+  "hideUnapprovedRequestsInSidebar",
+  "hideRunningPipelineRequestsInSidebar",
+  "showMyRequestsInSidebar",
+  "showReviewRequestsInSidebar",
+  "showDirtyWorktreesInActionCenter",
+  "showDirtyWorktreesInSidebar",
+  "confirmClearAllNotifications",
+  "showIntegrationCountsInSidebar",
+  "showWorktreeCountsInSidebar",
+] as const;
+const FIELDS = ["maximumRequestAgeDays", ...CHECKBOX_FIELDS].join(" ");
+type Settings = Record<(typeof CHECKBOX_FIELDS)[number], boolean> & {
   maximumRequestAgeDays: number;
-  showMyRequestsInSidebar: boolean;
-  showReviewRequestsInSidebar: boolean;
-  confirmClearAllNotifications: boolean;
-  showIntegrationCountsInSidebar: boolean;
-  showWorktreeCountsInSidebar: boolean;
 };
+
 export function ActionCenterSettingsCard() {
   const t = useTranslations("actionCenter");
   const id = useId();
@@ -97,22 +102,25 @@ export function ActionCenterSettingsCard() {
           />
           <p className="text-xs text-muted-foreground">{t("maximumAgeHelp")}</p>
         </div>
-        {(
-          [
-            "hideUnapprovedRequestsInSidebar",
-            "hideRunningPipelineRequestsInSidebar",
-            "showMyRequestsInSidebar",
-            "showReviewRequestsInSidebar",
-            "confirmClearAllNotifications",
-            "showIntegrationCountsInSidebar",
-            "showWorktreeCountsInSidebar",
-          ] as const
-        ).map((key) => (
-          <div className="flex items-center gap-2" key={key}>
+        {CHECKBOX_FIELDS.map((key) => (
+          <div
+            key={key}
+            className={cn(
+              "flex items-center gap-2",
+              key === "showDirtyWorktreesInSidebar" && "ms-6",
+            )}
+          >
             <Checkbox
               id={`${id}-${key}`}
-              checked={settings?.[key] ?? true}
-              disabled={!settings || busy}
+              checked={
+                settings?.[key] ?? key !== "showDirtyWorktreesInActionCenter"
+              }
+              disabled={
+                !settings ||
+                busy ||
+                (key === "showDirtyWorktreesInSidebar" &&
+                  !settings.showDirtyWorktreesInActionCenter)
+              }
               onCheckedChange={(checked) =>
                 setSettings(
                   (current) =>
@@ -120,7 +128,7 @@ export function ActionCenterSettingsCard() {
                 )
               }
             />
-            <div className="space-y-1">
+            <div className="space-y-1 peer-disabled:opacity-50">
               <Label htmlFor={`${id}-${key}`}>{t(key)}</Label>
               {key === "showIntegrationCountsInSidebar" && (
                 <p className="text-xs text-muted-foreground">

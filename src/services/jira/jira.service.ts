@@ -5,6 +5,7 @@ import {
 import "server-only";
 
 import { createHash, randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 
 import {
   createAgileClient,
@@ -1677,20 +1678,62 @@ export class JiraService {
     return ticket;
   }
 
-  async assignableUsers(issueKey: string, query = ""): Promise<JiraPerson[]> {
+  // Confirmation only needs the live revision. Reading full ticket details
+  // would also paginate comments and observe workflow events during preview.
+  async ticketActionState(issueKey: string) {
+    const key = normalizeIssueKey(issueKey);
+    const fields = ["status", "updated", "assignee"];
+    const result = await this.cachedCall<RawIssue>({
+      operation: "ISSUE",
+      params: { issueKey: key, fields },
+      requestSummary: `Issue ${key} status for confirmation`,
+      force: true,
+      allowStaleOnError: false,
+      fetcher: async () => {
+        const { cloud } = await this.getClients();
+        return cloud.issues.getIssue({
+          issueIdOrKey: key,
+          fields,
+          updateHistory: false,
+        });
+      },
+    });
+    if (result.stale) throw new Error("Cannot verify Jira issue");
+    const item = result.value;
+    const status = asRecord(item.fields?.status);
+    return {
+      id: item.id,
+      key: item.key,
+      statusId: asString(status.id),
+      status: asString(status.name),
+      updatedAt: asString(item.fields?.updated),
+      assigneeAccountId: asString(asRecord(item.fields?.assignee).accountId),
+    };
+  }
+
+  async assignableUsers(
+    issueKey: string,
+    query = "",
+    exactAccountId?: string,
+  ): Promise<JiraPerson[]> {
     const key = normalizeIssueKey(issueKey);
     const normalizedQuery = query.trim().slice(0, 100);
+    const selector = exactAccountId
+      ? { accountId: exactAccountId }
+      : { query: normalizedQuery };
     const result = await this.cachedCall({
       operation: "ASSIGNABLE_USERS",
-      params: { issueKey: key, query: normalizedQuery, maxResults: 50 },
+      force: Boolean(exactAccountId),
+      allowStaleOnError: !exactAccountId,
+      params: { issueKey: key, ...selector, maxResults: 50 },
       requestSummary: `Assignable users for ${key}`,
       fetcher: async () => {
         const { cloud } = await this.getClients();
         return cloud.userSearch.findAssignableUsers({
           issueKey: key,
-          query: normalizedQuery,
+          ...selector,
           maxResults: 50,
-          recommend: true,
+          recommend: !exactAccountId,
         });
       },
       itemCount: (value) => asArray(value).length,
@@ -1701,10 +1744,15 @@ export class JiraService {
       .filter((value): value is JiraPerson => value !== null);
   }
 
-  async ticketTransitions(issueKey: string): Promise<JiraTransition[]> {
+  async ticketTransitions(
+    issueKey: string,
+    force = false,
+  ): Promise<JiraTransition[]> {
     const key = normalizeIssueKey(issueKey);
     const result = await this.cachedCall({
       operation: "ISSUE_TRANSITIONS",
+      force,
+      allowStaleOnError: !force,
       params: { issueKey: key, expand: "transitions.fields" },
       requestSummary: `Available transitions for ${key}`,
       fetcher: async () => {
@@ -1717,6 +1765,8 @@ export class JiraService {
       itemCount: (value) => asArray(asRecord(value).transitions).length,
     });
     await this.linkCacheEntryToIssue(key, result.entryId);
+    if (force && result.stale)
+      throw new Error("Cannot verify Jira transitions");
     const transitions = asArray(asRecord(result.value).transitions)
       .map(asRecord)
       .filter((transition) => transition.isAvailable !== false)
@@ -1770,13 +1820,14 @@ export class JiraService {
           })
         )?.defaultResolutionId ?? null)
       : null;
-    return transitions.map((transition) => ({
-      ...transition,
-      unresolvedRequiredFields: resolveTransitionFields(
-        transition.fields,
-        resolutionId,
-      ).unresolved,
-    }));
+    return transitions.map((transition) => {
+      const resolved = resolveTransitionFields(transition.fields, resolutionId);
+      return {
+        ...transition,
+        resolvedFields: resolved.values,
+        unresolvedRequiredFields: resolved.unresolved,
+      };
+    });
   }
 
   async ticketEditFields(issueKey: string): Promise<JiraEditField[]> {
@@ -2042,30 +2093,21 @@ export class JiraService {
   async transitionTicket(
     issueKey: string,
     transitionId: string,
+    reviewed?: JiraTransition,
   ): Promise<JiraTicketDetail> {
     const key = normalizeIssueKey(issueKey);
-    const transition = (await this.ticketTransitions(key)).find(
+    const transition = (await this.ticketTransitions(key, !!reviewed)).find(
       (item) => item.id === transitionId,
     );
     if (!transition) throw new Error("The Jira transition is not available");
-    const resolutionId = transition.fields?.some(
-      (field) => field.id === "resolution" && field.required,
-    )
-      ? ((
-          await (
-            await getPrismaClient()
-          ).jiraProject.findUnique({
-            where: { key: key.split("-")[0] },
-            select: { defaultResolutionId: true },
-          })
-        )?.defaultResolutionId ?? null)
-      : null;
-    const resolved = transition.fields
-      ? resolveTransitionFields(transition.fields, resolutionId)
-      : { values: {}, unresolved: transition.requiredFields };
-    if (resolved.unresolved.length > 0) {
+    if (reviewed && !isDeepStrictEqual(reviewed, transition))
+      throw new Error("The Jira transition changed after confirmation");
+    const fields = transition.resolvedFields ?? {};
+    const unresolved =
+      transition.unresolvedRequiredFields ?? transition.requiredFields;
+    if (unresolved.length > 0) {
       throw new Error(
-        `Cannot transition ${key}: required Jira fields need values: ${resolved.unresolved.join(", ")}. Configure a fallback Resolution in project ${key.split("-")[0]} settings, or complete these fields in Jira.`,
+        `Cannot transition ${key}: required Jira fields need values: ${unresolved.join(", ")}. Configure a fallback Resolution in project ${key.split("-")[0]} settings, or complete these fields in Jira.`,
       );
     }
     return this.mutateTicket(key, "TRANSITION_ISSUE", async () => {
@@ -2073,9 +2115,7 @@ export class JiraService {
       await cloud.issues.doTransition({
         issueIdOrKey: key,
         transition: { id: transition.id },
-        ...(Object.keys(resolved.values).length
-          ? { fields: resolved.values }
-          : {}),
+        ...(Object.keys(fields).length ? { fields } : {}),
       });
     });
   }

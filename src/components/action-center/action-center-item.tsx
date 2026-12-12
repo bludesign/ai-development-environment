@@ -4,6 +4,7 @@ import { useState } from "react";
 import {
   CheckCheck,
   ClipboardList,
+  FolderGit2,
   GitBranch,
   GitPullRequest,
   Hammer,
@@ -14,6 +15,7 @@ import {
 import type { LucideIcon } from "lucide-react";
 import { useTranslations } from "next-intl";
 
+import { WorktreeQuickActions } from "./worktree-quick-actions";
 import { RequestMergeAction, RequestStatus } from "./request-status";
 import { DateTime } from "@/components/common/date-time";
 import { RunBuildControls } from "@/components/builds/run-build-controls";
@@ -55,6 +57,7 @@ const KIND_ICONS: Record<ActionCenterResourceKind, LucideIcon> = {
   SESSION: MessagesSquare,
   BUILD: Hammer,
   WORKFLOW: Waypoints,
+  WORKTREE: FolderGit2,
   PULL_REQUEST: GitPullRequest,
   MERGE_REQUEST: GitPullRequest,
 };
@@ -79,7 +82,11 @@ function worktreeName(folder: string): string {
 function reasonClass(
   reason: ActionCenterItemView["reason"],
 ): string | undefined {
-  if (reason === "QUESTION" || reason === "REVIEW_REQUIRED")
+  if (
+    reason === "QUESTION" ||
+    reason === "REVIEW_REQUIRED" ||
+    reason === "DIRTY_WORKTREE"
+  )
     return "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300";
   if (reason === "UNRUN_BUILD")
     return "border-blue-500/40 bg-blue-500/10 text-blue-700 dark:text-blue-300";
@@ -96,6 +103,7 @@ export function ActionCenterItem({
   compact?: boolean;
 }) {
   const t = useTranslations("actionCenter");
+  const worktreesT = useTranslations("worktrees");
   const runLabels = useRunLabels();
   const { acknowledge, dismiss, refresh, reportError } = useActionCenter();
   const [acknowledging, setAcknowledging] = useState(false);
@@ -103,14 +111,23 @@ export function ActionCenterItem({
   const Icon = KIND_ICONS[item.resourceKind];
   const kind = t(`kinds.${item.resourceKind}`);
   const title = itemTitle(item, kind);
+  const dirtyWorktree =
+    item.resourceKind === "WORKTREE" && item.reason === "DIRTY_WORKTREE";
   const color = item.worktree?.highlightColor;
   const worktreePath = item.worktree
     ? (item.worktree.relativePath ?? worktreeName(item.worktree.folder))
     : null;
+  const worktreeLocation =
+    dirtyWorktree && item.summary
+      ? `${item.summary} · ${worktreePath}`
+      : worktreePath;
   const worktreeLabel = item.worktree
-    ? `${worktreePath}${item.worktree.branch ? ` · ${item.worktree.branch}` : ""}`
+    ? `${worktreeLocation}${item.worktree.branch ? ` · ${item.worktree.branch}` : ""}`
     : null;
-  const branch = item.request?.branch ?? item.worktree?.branch;
+  const branch =
+    item.request?.branch ??
+    item.worktree?.branch ??
+    (dirtyWorktree ? worktreesT("detached") : "—");
   const rawWorktreeSummary =
     item.resourceKind === "WORKFLOW" &&
     item.worktree &&
@@ -168,6 +185,32 @@ export function ActionCenterItem({
       )}
     >
       {item.request && <RequestMergeAction item={item} compact={compact} />}
+      {item.reason === "FAILED" &&
+        item.request?.codebaseRepositoryId &&
+        item.worktree && (
+          <WorktreeQuickActions
+            key={`${item.worktree.id}:${item.request.headSha}`}
+            kind="FAILING_PIPELINE"
+            compact={compact}
+            name={title}
+            repositoryId={item.request.codebaseRepositoryId}
+            worktreeId={item.worktree.id}
+            branch={item.request.branch}
+            headSha={item.request.headSha}
+            failingPipelines={item.request.failingPipelines ?? []}
+          />
+        )}
+      {!compact && dirtyWorktree && item.worktree?.codebaseRepositoryId && (
+        <WorktreeQuickActions
+          key={`${item.worktree.id}:${item.worktree.branch}:${item.worktree.headSha}`}
+          kind="STANDARD"
+          name={worktreeLabel ?? title}
+          repositoryId={item.worktree.codebaseRepositoryId}
+          worktreeId={item.worktree.id}
+          branch={item.worktree.branch}
+          headSha={item.worktree.headSha}
+        />
+      )}
       {item.buildRun && (
         <RunBuildControls
           buildId={item.buildRun.buildId}
@@ -222,7 +265,7 @@ export function ActionCenterItem({
     >
       <GitBranch className="size-3 shrink-0" />
       <span className="min-w-0 truncate">
-        {compact ? (branch ?? "—") : worktreeLabel}
+        {compact || dirtyWorktree ? branch : worktreeLabel}
       </span>
     </Link>
   );
@@ -238,10 +281,10 @@ export function ActionCenterItem({
           {item.request && (
             <p className="text-xs font-medium">{item.request.repositoryName}</p>
           )}
-          <p className="font-mono text-xs break-all">{branch ?? "—"}</p>
-          {worktreePath && (
+          <p className="font-mono text-xs break-all">{branch}</p>
+          {worktreeLocation && (
             <p className="font-mono text-xs break-all text-muted-foreground">
-              {worktreePath}
+              {worktreeLocation}
             </p>
           )}
         </HoverCardContent>
@@ -252,6 +295,7 @@ export function ActionCenterItem({
 
   if (compact) {
     const question = item.questionBatches[0]?.questions[0];
+    const description = dirtyWorktree ? worktreeLocation : item.label;
     return (
       <div
         className={cn(
@@ -276,11 +320,13 @@ export function ActionCenterItem({
             >
               {title}
             </Link>
-            {item.resourceKind !== "WORKFLOW" && item.label !== title && (
-              <p className="line-clamp-2 break-words text-xs leading-tight text-muted-foreground">
-                {item.label}
-              </p>
-            )}
+            {item.resourceKind !== "WORKFLOW" &&
+              description &&
+              description !== title && (
+                <p className="line-clamp-2 break-words text-xs leading-tight text-muted-foreground">
+                  {description}
+                </p>
+              )}
           </div>
           {!item.request && reasonBadge}
         </div>
@@ -365,6 +411,8 @@ export function ActionCenterItem({
             >
               {item.request ? (
                 item.request.repositoryName
+              ) : dirtyWorktree ? (
+                worktreeLocation
               ) : rawWorktreeSummary && item.worktree ? (
                 <Link
                   className="block max-w-full truncate font-mono hover:text-foreground hover:underline"
@@ -395,7 +443,7 @@ export function ActionCenterItem({
         ) : (
           <div className="flex flex-wrap items-center gap-2">
             {reasonBadge}
-            <Badge variant="secondary">{statusLabel}</Badge>
+            {!dirtyWorktree && <Badge variant="secondary">{statusLabel}</Badge>}
             {item.phase && item.phase !== item.status && (
               <Badge variant="outline">{phaseLabel}</Badge>
             )}

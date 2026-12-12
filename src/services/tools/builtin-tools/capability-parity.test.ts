@@ -81,6 +81,8 @@ describe("MCP capability parity", () => {
       maximumRequestAgeDays: 30,
       showMyRequestsInSidebar: true,
       showReviewRequestsInSidebar: false,
+      showDirtyWorktreesInActionCenter: true,
+      showDirtyWorktreesInSidebar: false,
     };
     const service = {
       settings: vi.fn().mockResolvedValue({ ...settings, internal: "secret" }),

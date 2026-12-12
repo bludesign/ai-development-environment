@@ -84,7 +84,7 @@ const reasonPriority = {
   BLOCKED: 1,
   FAILED: 2,
   UNRUN_BUILD: 3,
-  ACTIVE: 4,
+  ACTIVE: 7,
 } as const;
 
 function actionCenterIndex(acknowledgedResourceIds: string[] = []) {
@@ -132,7 +132,12 @@ function actionCenterIndex(acknowledgedResourceIds: string[] = []) {
       key: "BUILD:build-active",
       updatedAt: at(8).toISOString(),
     },
-  ].filter(({ resourceId }) => !acknowledged.has(resourceId));
+  ]
+    .filter(({ resourceId }) => !acknowledged.has(resourceId))
+    .map((row) => ({
+      ...row,
+      priority: reasonPriority[row.reason as keyof typeof reasonPriority],
+    }));
 
   return vi.fn().mockImplementation((query: string, ...values: unknown[]) => {
     if (query.includes("COUNT(*)")) {
@@ -151,8 +156,7 @@ function actionCenterIndex(acknowledgedResourceIds: string[] = []) {
     const limit = Number(values[8]);
     const remaining = hasCursor
       ? rows.filter((row) => {
-          const priority =
-            reasonPriority[row.reason as keyof typeof reasonPriority];
+          const { priority } = row;
           return (
             priority > cursorPriority ||
             (priority === cursorPriority &&
@@ -281,6 +285,100 @@ describe("ActionCenterService", () => {
     vi.clearAllMocks();
   });
 
+  const gitlab = { provider: "GITLAB", pipelineStatus: "FAILED" };
+  const failure = {
+    provider: "GITLAB",
+    id: "7",
+    status: "FAILED",
+    headSha: "sha",
+    projectId: "2",
+    url: null,
+  };
+  test.each([
+    ["legacy GitHub failure", {}, {}, "local-repo"],
+    ["superseded GitHub head", { headMatches: false }, {}, null],
+    [
+      "GitLab failure",
+      { ...gitlab, failingPipelines: [failure] },
+      {},
+      "local-repo",
+    ],
+    ["GitLab without a current failure", gitlab, {}, null],
+    ["healthy", { pipelineStatus: "SUCCESS" }, {}, null],
+    ["pending", { pipelineStatus: "PENDING" }, {}, null],
+    ["running", { ...gitlab, pipelineStatus: "RUNNING" }, {}, null],
+    ["different commit", {}, { headSha: "other" }, null],
+    ["different branch", {}, { branch: "other" }, null],
+    ["missing", {}, { missingAt: at(9) }, null],
+    ["unavailable", {}, { availability: "UNKNOWN" }, null],
+    ["unlinked", {}, null, null],
+  ] as const)(
+    "scopes failed pipeline actions to a matching worktree (%s)",
+    async (_label, changes, checkout, repositoryId) => {
+      const request = {
+        provider: "GITHUB",
+        repositoryId: "provider-repo",
+        repositoryName: "org/app",
+        number: 7,
+        branch: worktree.branch,
+        headSha: "sha",
+        pipelineStatus: "FAILURE",
+        ...changes,
+      };
+      const resourceKind =
+        request.provider === "GITLAB" ? "MERGE_REQUEST" : "PULL_REQUEST";
+      const reason = ["FAILURE", "FAILED"].includes(request.pipelineStatus)
+        ? "FAILED"
+        : "ACTIVE";
+      const record = {
+        id: "request",
+        resourceKind,
+        reason,
+        createdAt: at(8),
+        updatedAt: at(9),
+        payloadJson: JSON.stringify({
+          label: "request",
+          worktreeId: checkout ? worktree.id : null,
+          request,
+        }),
+      };
+      const target = {
+        ...worktree,
+        headSha: "sha",
+        missingAt: null,
+        availability: "AVAILABLE",
+        codebase: { repositoryId: "local-repo" },
+        ...checkout,
+      };
+      getPrismaClient.mockResolvedValue(
+        prisma({
+          $queryRawUnsafe: vi
+            .fn()
+            .mockResolvedValueOnce([
+              {
+                resourceId: record.id,
+                resourceKind,
+                reason,
+                key: `${resourceKind}:${record.id}`,
+              },
+            ])
+            .mockResolvedValueOnce([{ totalCount: 1, needsAttentionCount: 1 }]),
+          actionCenterRequest: {
+            findMany: vi.fn().mockResolvedValue([record]),
+          },
+          worktree: { findMany: vi.fn().mockResolvedValue([target]) },
+        }),
+      );
+
+      const { items } = await new ActionCenterService().list();
+      expect(items[0]?.request).toMatchObject({
+        codebaseRepositoryId: repositoryId,
+        failingPipelines:
+          "failingPipelines" in changes ? changes.failingPipelines : [],
+      });
+    },
+  );
+
   test("prioritizes questions, blockers, failures, unrun builds, and active work", async () => {
     getPrismaClient.mockResolvedValue(prisma());
 
@@ -344,6 +442,86 @@ describe("ActionCenterService", () => {
     );
     expect(database.workflowRun.findMany).not.toHaveBeenCalled();
     expect(database.build.findMany).not.toHaveBeenCalled();
+    expect(database.worktree.findMany).not.toHaveBeenCalled();
+  });
+
+  test("hydrates a dirty worktree alongside its workflow and uses the stable index cursor", async () => {
+    const checkout = {
+      ...worktree,
+      availability: "AVAILABLE",
+      missingAt: null,
+      headSha: "current-sha",
+      hasStagedChanges: false,
+      hasUnstagedChanges: true,
+      createdAt: at(6),
+      updatedAt: at(15),
+      codebase: {
+        agent: { baseRepoDirectory: "/repos", name: "Studio Mac" },
+        repositoryId: "local-repo",
+        repository: { name: "Demo" },
+      },
+    };
+    const row = {
+      key: `WORKTREE:${checkout.id}`,
+      resourceKind: "WORKTREE",
+      resourceId: checkout.id,
+      reason: "DIRTY_WORKTREE",
+      priority: BigInt(6),
+      updatedAt: at(9).toISOString(),
+    };
+    const database = prisma({
+      $queryRawUnsafe: vi
+        .fn()
+        .mockResolvedValueOnce([
+          {
+            resourceKind: "WORKFLOW",
+            resourceId: "workflow-blocked",
+            key: "WORKFLOW:workflow-blocked",
+            reason: "BLOCKED",
+          },
+          row,
+          { ...row, resourceId: "other", key: "WORKTREE:other" },
+        ])
+        .mockResolvedValueOnce([{ totalCount: 3, needsAttentionCount: 3 }]),
+      worktree: { findMany: vi.fn().mockResolvedValue([checkout]) },
+    });
+    getPrismaClient.mockResolvedValue(database);
+    const { items, nextCursor } = await new ActionCenterService().list({
+      first: 2,
+    });
+    expect(database.worktree.findMany).toHaveBeenCalledTimes(1);
+    expect(database.worktree.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: { in: [checkout.id] } },
+      }),
+    );
+    expect(items).toMatchObject([
+      { key: "WORKFLOW:workflow-blocked", worktree: { id: checkout.id } },
+      {
+        key: row.key,
+        resourceKind: "WORKTREE",
+        reason: "DIRTY_WORKTREE",
+        href: "/dashboard/worktrees/worktree-1",
+        label: "Demo",
+        summary: "Studio Mac",
+        status: "DIRTY",
+        updatedAt: row.updatedAt,
+        worktree: {
+          ...worktree,
+          codebaseRepositoryId: "local-repo",
+          headSha: "current-sha",
+        },
+        failureFingerprint: null,
+        dismissalFingerprint: null,
+      },
+    ]);
+    expect(
+      JSON.parse(Buffer.from(nextCursor!, "base64url").toString()),
+    ).toMatchObject({
+      priority: 6,
+      key: row.key,
+      updatedAt: row.updatedAt,
+    });
   });
 
   test("hides an acknowledged failure and paginates the mixed feed", async () => {

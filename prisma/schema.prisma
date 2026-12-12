@@ -17,6 +17,7 @@ datasource db {
 }
 
 model User {
+  iosIntentReceipts IosIntentReceipt[]
   iosStatusSubscriptions IosStatusSubscription[]
   mcpAuthorizations McpAuthorization[]
 
@@ -642,6 +643,8 @@ model Worktree {
   baseBehind               Int?
   hasStagedChanges         Boolean                      @default(false)
   hasUnstagedChanges       Boolean                      @default(false)
+  /// First observation of the current dirty interval, maintained by SQLite triggers.
+  dirtySince               DateTime?
   cleanForAutoBuild        Boolean                      @default(false)
   rebaseInProgress         Boolean                      @default(false)
   hasConflicts             Boolean                      @default(false)
@@ -2414,6 +2417,8 @@ model ActionCenterSettings {
   confirmClearAllNotifications         Boolean  @default(true)
   showIntegrationCountsInSidebar       Boolean  @default(true)
   showWorktreeCountsInSidebar          Boolean  @default(true)
+  showDirtyWorktreesInActionCenter     Boolean  @default(false)
+  showDirtyWorktreesInSidebar          Boolean  @default(true)
   hideUnapprovedRequestsInSidebar      Boolean  @default(true)
   hideRunningPipelineRequestsInSidebar Boolean  @default(true)
   updatedAt                            DateTime @updatedAt
@@ -4616,4 +4621,21 @@ model ReviewerDirectorySnapshot {
   fetchedAt    DateTime
 
   @@index([provider, fetchedAt])
+}
+
+// A confirmation binds the authenticated session, exact action inputs and reviewed
+// revision. Only digests and a safe status are persisted, never the input body.
+model IosIntentReceipt {
+  userId        String
+  requestId     String
+  inputDigest   String
+  stateDigest   String
+  tokenDigest   String
+  status        String   @default("ready")
+  resultId      String?
+  createdAt     DateTime @default(now())
+  user          User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([userId, requestId])
+  @@index([createdAt])
 }

@@ -56,6 +56,7 @@ describe("Action Center request discovery", () => {
   let gitlab: ReturnType<typeof gitlabStub>;
   function githubStub() {
     const singleState = vi.fn().mockResolvedValue({
+      headMatches: true,
       viewerHasApproved: false,
       canMerge: true,
       mergeBlockedReason: null,
@@ -121,6 +122,7 @@ describe("Action Center request discovery", () => {
     for (const path of [
       "prisma/migrations/20261027010000_action_center_requests/migration.sql",
       "prisma/migrations/20261030120000_action_center_sidebar_preferences/migration.sql",
+      "prisma/migrations/20261212120000_action_center_dirty_worktrees/migration.sql",
     ]) {
       const migration = await readFile(path, "utf8");
       for (const sql of migration.split(";").filter((sql) => sql.trim()))
@@ -237,8 +239,33 @@ describe("Action Center request discovery", () => {
   });
 
   test("applies pipeline observations locally without scanning either provider", async () => {
+    const failed = {
+      id: "check-2",
+      status: "TIMED_OUT",
+      workflowRunId: "123",
+      url: "https://github.com/acme/app/actions/runs/123",
+    };
+    github.pullRequests.mockImplementation(async (scope) => ({
+      items: [
+        request(scope, {
+          pipelineStatus: "FAILURE",
+          pipelines: [{ id: "check-1", status: "SUCCESS" }, failed],
+        }),
+      ],
+      hasNextPage: false,
+      endCursor: null,
+    }));
     const index = service();
     await index.refresh();
+    const initial = await prisma.actionCenterRequest.findFirstOrThrow();
+    expect(JSON.parse(initial.payloadJson).request.failingPipelines).toEqual([
+      {
+        ...failed,
+        provider: "GITHUB",
+        repositoryGithubId: "repo",
+        headSha: "sha",
+      },
+    ]);
     github.pullRequests.mockClear();
     github.actionCenterRequestStates.mockClear();
     gitlab.mergeRequests.mockClear();
@@ -255,19 +282,79 @@ describe("Action Center request discovery", () => {
       },
     });
     const rows = await prisma.actionCenterRequest.findMany();
-    expect(
-      rows.every(
-        (row) =>
-          JSON.parse(row.payloadJson).request.pipelineStatus === "PENDING",
-      ),
-    ).toBe(true);
-    expect(
-      rows.every((row) => !JSON.parse(row.payloadJson).request.canMerge),
-    ).toBe(true);
+    expect(rows).toHaveLength(2);
+    for (const row of rows) {
+      expect(JSON.parse(row.payloadJson).request).toMatchObject({
+        pipelineStatus: "PENDING",
+        failingPipelines: [],
+        canMerge: false,
+      });
+    }
     expect(github.pullRequests).not.toHaveBeenCalled();
     expect(github.actionCenterRequestStates).not.toHaveBeenCalled();
     expect(gitlab.mergeRequests).not.toHaveBeenCalled();
   });
+
+  test.each(["discovery", "review webhook"])(
+    "disables stale GitHub failures detected during %s until discovery catches up",
+    async (stage) => {
+      const index = service();
+      const updates = index as unknown as {
+        applyGitHubRequest(event: unknown): Promise<void>;
+        applyGitHubPipeline(event: unknown): Promise<void>;
+      };
+      const pipeline = { id: "check", status: "FAILURE", url: null };
+      const pr = request("mine", {
+        pipelineStatus: "FAILURE",
+        worktreeId: "worktree-1",
+        pipelines: [pipeline],
+      });
+      github.pullRequests.mockResolvedValue({
+        items: [pr],
+        hasNextPage: false,
+        endCursor: null,
+      });
+      if (stage === "review webhook") await index.refresh(["GITHUB"]);
+      github.actionCenterRequestState.mockResolvedValueOnce({
+        headMatches: false,
+        viewerHasApproved: false,
+        canMerge: false,
+        mergeBlockedReason: null,
+      });
+      if (stage === "discovery") await index.refresh(["GITHUB"]);
+      else
+        await updates.applyGitHubRequest({
+          repositoryName: pr.repositoryNameWithOwner,
+          number: pr.number,
+          action: "submitted",
+          event: "pull_request_review",
+        });
+      await updates.applyGitHubPipeline({
+        githubPipelineStatusChanged: {
+          snapshot: {
+            repositoryGithubId: pr.repositoryGithubId,
+            headSha: pr.headRefOid,
+            pipelineStatus: "FAILURE",
+            pipelines: [pipeline],
+          },
+        },
+      });
+      const readRequest = async () =>
+        JSON.parse(
+          (await prisma.actionCenterRequest.findFirstOrThrow()).payloadJson,
+        ).request;
+      expect(await readRequest()).toMatchObject({
+        headMatches: false,
+        failingPipelines: [],
+      });
+      pr.headRefOid = "new-head";
+      await index.refresh(["GITHUB"]);
+      expect(await readRequest()).toMatchObject({
+        headMatches: true,
+        failingPipelines: [{ headSha: "new-head" }],
+      });
+    },
+  );
 
   test("moves a GitHub request with optional approval from failed CI to ready when CI recovers", async () => {
     github.pullRequests.mockImplementation(async (scope) => ({
@@ -298,7 +385,7 @@ describe("Action Center request discovery", () => {
             repositoryGithubId: "repo",
             headSha: "sha",
             pipelineStatus,
-            pipelines: [],
+            pipelines: [{ id: "check", status: pipelineStatus, url: null }],
           },
         },
       });
@@ -307,6 +394,18 @@ describe("Action Center request discovery", () => {
       expect(JSON.parse(row.payloadJson).request).toMatchObject({
         approvalStatus: "NONE",
         pipelineStatus,
+        failingPipelines:
+          pipelineStatus === "FAILURE"
+            ? [
+                {
+                  id: "check",
+                  provider: "GITHUB",
+                  status: "FAILURE",
+                  headSha: "sha",
+                  repositoryGithubId: "repo",
+                },
+              ]
+            : [],
         canMerge,
       });
     }
@@ -374,6 +473,7 @@ describe("Action Center request discovery", () => {
         [
           "mine",
           {
+            headMatches: true,
             approvalStatus: "APPROVED",
             viewerHasApproved: true,
             viewerReviewState: "APPROVED",
@@ -720,11 +820,24 @@ describe("Action Center request discovery", () => {
   });
 
   test.each([
-    ["FAILED", "FAILED", false],
-    ["SUCCESS", "READY_TO_MERGE", true],
+    ["FAILED", "sha", "sha", "FAILED", true],
+    ["SUCCESS", "sha", "sha", "READY_TO_MERGE", false],
+    ["FAILED", "stale", "sha", "FAILED", false],
+    ["FAILED", "sha", "other", "FAILED", false],
   ] as const)(
-    "uses the detailed GitLab pipeline when the list omits it (%s)",
-    async (pipelineStatus, reason, canMerge) => {
+    "uses GitLab %s details for quick actions only on the current head (pipeline %s, MR %s)",
+    async (pipelineStatus, pipelineSha, detailSha, reason, hasFailure) => {
+      const pipelineUrl = "https://gitlab.example/x/y/-/pipelines/7";
+      const headPipeline = {
+        id: "7",
+        projectId: "2",
+        sha: pipelineSha,
+        ref: "refs/merge-requests/7/head",
+        source: "merge_request_event",
+        mergeRequests: [],
+        status: pipelineStatus,
+        webUrl: pipelineUrl,
+      };
       gitlab.mergeRequests.mockResolvedValue({
         items: [
           {
@@ -735,6 +848,7 @@ describe("Action Center request discovery", () => {
             state: "OPENED",
             sha: "sha",
             draft: false,
+            headPipeline: detailSha === "sha" ? null : headPipeline,
             sourceBranch: "feature",
             webUrl: "https://gitlab.example/x/y/-/merge_requests/7",
             createdAt: now,
@@ -744,13 +858,12 @@ describe("Action Center request discovery", () => {
         ],
         nextPage: null,
       });
-      const pipelineUrl = "https://gitlab.example/x/y/-/pipelines/7";
       gitlab.mergeReadiness.mockResolvedValue({
         mr: {
           state: "OPENED",
-          sha: "sha",
+          sha: detailSha,
           detailedMergeStatus: "mergeable",
-          headPipeline: { status: pipelineStatus, webUrl: pipelineUrl },
+          headPipeline,
         },
         canMerge: true,
       });
@@ -762,7 +875,19 @@ describe("Action Center request discovery", () => {
         requiresMyApproval: true,
         pipelineStatus,
         pipelineUrl,
-        canMerge,
+        failingPipelines: hasFailure
+          ? [
+              {
+                provider: "GITLAB",
+                id: "7",
+                status: "FAILED",
+                headSha: "sha",
+                projectId: "2",
+                url: pipelineUrl,
+              },
+            ]
+          : [],
+        canMerge: reason === "READY_TO_MERGE",
       });
     },
   );

@@ -160,6 +160,7 @@ export type JiraEditField = {
 };
 
 export type JiraTransition = {
+  resolvedFields?: Record<string, unknown>;
   fields?: Array<{
     id: string;
     name: string;

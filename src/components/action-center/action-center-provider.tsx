@@ -265,6 +265,7 @@ export function ActionCenterProvider({ children }: { children: ReactNode }) {
         if (!data.full || !data.sidebar) {
           throw new Error("Action Center data is unavailable");
         }
+        if (signal.aborted || generation !== pageGeneration.current) return;
         const first = { FULL: data.full, SIDEBAR: data.sidebar };
         // Only a list longer than one page needs further requests.
         const pages = await Promise.all(

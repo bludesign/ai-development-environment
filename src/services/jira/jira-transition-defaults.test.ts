@@ -1,6 +1,5 @@
 import { beforeEach, expect, test, vi } from "vitest";
 import { JiraService } from "./jira.service";
-import type { JiraTransition } from "./types";
 
 const project = vi.hoisted(() => ({ findUnique: vi.fn() }));
 vi.mock("@/data/prisma-client", () => ({
@@ -11,6 +10,8 @@ beforeEach(() =>
 );
 
 type Internals = {
+  cachedCall(input: unknown): Promise<unknown>;
+  linkCacheEntryToIssue(): Promise<void>;
   getClients(): Promise<unknown>;
   mutateTicket(
     key: string,
@@ -31,25 +32,28 @@ function setup(defaultValue?: unknown) {
       return { key: "APP-1" };
     },
   );
-  vi.spyOn(service, "ticketTransitions").mockResolvedValue([
-    {
-      id: "31",
-      name: "Done",
-      requiredFields: ["Resolution"],
-      fields: [
+  vi.spyOn(internal, "linkCacheEntryToIssue").mockResolvedValue(undefined);
+  vi.spyOn(internal, "cachedCall").mockResolvedValue({
+    value: {
+      transitions: [
         {
-          id: "resolution",
-          name: "Resolution",
-          required: true,
-          defaultValue,
-          allowedValues: [
-            { id: "declared", name: "Fixed" },
-            { id: "fallback", name: "Done" },
-          ],
+          id: "31",
+          name: "Done",
+          fields: {
+            resolution: {
+              name: "Resolution",
+              required: true,
+              defaultValue,
+              allowedValues: [
+                { id: "declared", name: "Fixed" },
+                { id: "fallback", name: "Done" },
+              ],
+            },
+          },
         },
       ],
-    } as JiraTransition,
-  ]);
+    },
+  });
   return { service, doTransition };
 }
 test("submits a required Resolution with the transition, preferring Jira's declared default", async () => {
@@ -67,6 +71,16 @@ test("submits the configured project Resolution when Jira declares no default", 
   expect(doTransition).toHaveBeenCalledWith(
     expect.objectContaining({ fields: { resolution: { id: "fallback" } } }),
   );
+});
+test("a confirmed transition cannot use a replacement project resolution", async () => {
+  const { service, doTransition } = setup();
+  const [reviewed] = await service.ticketTransitions("APP-1", true);
+  expect(reviewed.resolvedFields).toEqual({ resolution: { id: "fallback" } });
+  project.findUnique.mockResolvedValue({ defaultResolutionId: "declared" });
+  await expect(
+    service.transitionTicket("APP-1", "31", reviewed),
+  ).rejects.toThrow("changed after confirmation");
+  expect(doTransition).not.toHaveBeenCalled();
 });
 test("rejects a project fallback excluded by the actual transition and explains how to resolve it", async () => {
   project.findUnique.mockResolvedValue({ defaultResolutionId: "removed" });

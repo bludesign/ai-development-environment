@@ -1657,7 +1657,11 @@ export class RunsService {
     return { deletedCount, queuedCount };
   }
 
-  async lifecycle(runId: string, type: "PAUSE" | "CONTINUE" | "CANCEL") {
+  async lifecycle(
+    runId: string,
+    type: "PAUSE" | "CONTINUE" | "CANCEL",
+    reviewed?: { status: string; phase: string; updatedAt: Date },
+  ) {
     const prisma = await getPrismaClient();
     if (type === "CONTINUE") {
       const resumable = await prisma.agentRun.findUnique({
@@ -1675,6 +1679,19 @@ export class RunsService {
       if (!run || !run.agentId) throw new Error("Run not found");
       if (run.origin !== "MANAGED")
         throw new Error("Imported runs are read-only");
+      // A confirmed App Intent must not silently supersede a question
+      // that arrived after the preview. Check inside the command transaction.
+      if (
+        reviewed &&
+        (run.status !== reviewed.status ||
+          run.phase !== reviewed.phase ||
+          run.updatedAt.getTime() !== reviewed.updatedAt.getTime() ||
+          (type !== "CANCEL" &&
+            (await transaction.runQuestionBatch.count({
+              where: { runId, status: "PENDING" },
+            })) > 0))
+      )
+        throw new Error("Run changed after confirmation");
       if (type !== "CONTINUE") {
         await transaction.runQuestionBatch.updateMany({
           where: { runId, status: "PENDING" },

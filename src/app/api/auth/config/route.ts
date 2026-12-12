@@ -11,6 +11,7 @@ export async function GET(): Promise<Response> {
     mode: configuration.mode,
     registration,
     nearbySignInEnabled: true,
+    appIntentsVersion: 1,
     provider: configuration.provider
       ? {
           id: configuration.provider.providerId,

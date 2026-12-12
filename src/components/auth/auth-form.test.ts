@@ -15,6 +15,7 @@ describe("authentication return paths", () => {
     [undefined, "/dashboard/action-center"],
     ["https://evil.example", "/dashboard/action-center"],
     ["//evil.example/path", "/dashboard/action-center"],
+    ["/a/..//evil.example/path", "/dashboard/action-center"],
     ["/\\evil.example/path", "/dashboard/action-center"],
   ])("normalizes %s", (value, expected) => {
     expect(safeReturnTo(value)).toBe(expected);
