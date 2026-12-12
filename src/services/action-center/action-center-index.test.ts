@@ -5,6 +5,10 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { PrismaClient } from "@/generated/prisma/client";
 
 import { queryActionCenterIndex } from "./action-center-index";
+import { ActionCenterService } from "./action-center.service";
+
+const getPrismaClient = vi.hoisted(() => vi.fn());
+vi.mock("@/data/prisma-client", () => ({ getPrismaClient }));
 
 const TABLES = [
   `CREATE TABLE ActionCenterSettings (
@@ -17,7 +21,7 @@ const TABLES = [
     showDirtyWorktreesInActionCenter BOOLEAN DEFAULT 0,
     showDirtyWorktreesInSidebar BOOLEAN DEFAULT 1
   )`,
-  `CREATE TABLE ActionCenterRequest (id TEXT PRIMARY KEY, resourceKind TEXT, reason TEXT, isMine BOOLEAN, requiresMyApproval BOOLEAN, createdAt DATETIME, updatedAt DATETIME, payloadJson TEXT DEFAULT '{"request":{"pipelineStatus":"SUCCESS","approvalStatus":"APPROVED"}}')`,
+  `CREATE TABLE ActionCenterRequest (id TEXT PRIMARY KEY, provider TEXT DEFAULT 'GITHUB', accountKey TEXT DEFAULT 'alice', resourceKind TEXT, reason TEXT, isMine BOOLEAN, requiresMyApproval BOOLEAN, createdAt DATETIME, updatedAt DATETIME, payloadJson TEXT DEFAULT '{"request":{"pipelineStatus":"SUCCESS","approvalStatus":"APPROVED"}}')`,
   `CREATE TABLE AgentRun (
     id TEXT PRIMARY KEY,
     kind TEXT NOT NULL,
@@ -437,6 +441,80 @@ describe("request visibility in the mixed index", () => {
   });
   afterEach(async () => {
     await prisma.$disconnect();
+  });
+  test("keeps request cards, counts and sidebar visibility on the same snapshot during a push", async () => {
+    await prisma.actionCenterRequest.deleteMany({
+      where: { id: { not: "mine" } },
+    });
+    const setHead = (pending: boolean) =>
+      prisma.actionCenterRequest.update({
+        where: { id: "mine" },
+        data: {
+          reason: pending ? "ACTIVE" : "READY_TO_MERGE",
+          payloadJson: JSON.stringify({
+            label: "My PR",
+            request: {
+              provider: "GITHUB",
+              repositoryName: "org/app",
+              number: 7,
+              approvalStatus: "NONE",
+              headSha: pending ? "new" : "old",
+              pipelineStatus: pending ? "PENDING" : "SUCCESS",
+              canMerge: !pending,
+            },
+          }),
+        },
+      });
+    await setHead(false);
+    // Commit the push as soon as the index read releases its transaction.
+    getPrismaClient
+      .mockResolvedValueOnce({
+        $queryRawUnsafe: prisma.$queryRawUnsafe.bind(prisma),
+        actionCenterRequest: prisma.actionCenterRequest,
+        $transaction: vi.fn(async (read) => {
+          const page = await prisma.$transaction(read);
+          await setHead(true);
+          return page;
+        }),
+      })
+      .mockResolvedValue(prisma);
+    const service = new ActionCenterService();
+    await expect(service.list({ surface: "SIDEBAR" })).resolves.toMatchObject({
+      items: [
+        {
+          reason: "READY_TO_MERGE",
+          request: {
+            headSha: "old",
+            pipelineStatus: "SUCCESS",
+            canMerge: true,
+          },
+        },
+      ],
+      totalCount: 1,
+      needsAttentionCount: 1,
+      activeCount: 0,
+    });
+    await expect(service.list({ surface: "FULL" })).resolves.toMatchObject({
+      items: [
+        {
+          reason: "ACTIVE",
+          request: {
+            headSha: "new",
+            pipelineStatus: "PENDING",
+            canMerge: false,
+          },
+        },
+      ],
+      totalCount: 1,
+      needsAttentionCount: 0,
+      activeCount: 1,
+    });
+    await expect(service.list({ surface: "SIDEBAR" })).resolves.toMatchObject({
+      items: [],
+      totalCount: 0,
+      needsAttentionCount: 0,
+      activeCount: 0,
+    });
   });
   test.each([
     [true, true, 3],

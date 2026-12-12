@@ -1377,6 +1377,7 @@ export class GitHubService {
     options: {
       requestSource: GitHubRequestSource;
       force?: boolean;
+      serializeRefreshes?: boolean;
       allowStaleOnError?: boolean;
       allowPartialData?: boolean;
       fetchTimeoutMs?: number;
@@ -2982,6 +2983,8 @@ export class GitHubService {
         {
           requestSource: "ACTION_CENTER_REQUESTS",
           allowStaleOnError: false,
+          // The query key omits the head SHA and the current check revision.
+          serializeRefreshes: true,
           force,
         },
       );

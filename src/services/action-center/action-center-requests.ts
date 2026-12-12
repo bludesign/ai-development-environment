@@ -91,6 +91,9 @@ export function requestReason(request: ActionCenterRequestView) {
 type Candidate = {
   headFetchedAt?: number;
   stateFetchedAt?: number;
+  reviewRequested?: boolean;
+  reviewed?: boolean;
+  viewerReviewState?: string | null;
   pipelineRevision?: number;
   approvalRevision?: number;
   lastKnownApprovalStatus?: string;
@@ -114,6 +117,15 @@ function compareHeads(a: GitHubHead, b: GitHubHead) {
   return delta || (a.headFetchedAt ?? 0) - (b.headFetchedAt ?? 0);
 }
 
+function viewerReviewState(state: {
+  viewerHasApproved: boolean;
+  viewerReviewState: string | null;
+}) {
+  return state.viewerHasApproved
+    ? "APPROVED"
+    : (state.viewerReviewState ?? null);
+}
+
 function applySnapshot(
   candidate: Candidate,
   snapshot: GitHubPipelineStatusSnapshotView,
@@ -132,16 +144,21 @@ function withGitHubSnapshot(
   const request = current.request;
   if (request.repositoryId !== snapshot.repositoryGithubId) return null;
   const next = { ...current, request: { ...request } };
-  if (request.headSha !== snapshot.headSha) {
-    // A workflow event alone cannot associate a different commit with this PR.
-    if (!observation) return null;
-    const head = {
-      updatedAt: observation.updatedAt ?? current.updatedAt,
-      headFetchedAt: observation.fetchedAt,
-    };
-    if (compareHeads(head, current) <= 0) return null;
+  const head = observation && {
+    updatedAt: observation.updatedAt ?? current.updatedAt,
+    headFetchedAt: observation.fetchedAt,
+  };
+  // A force-push can return to the same SHA without changing its CI revision.
+  // Remember that confirmation before considering any delayed head changes.
+  const newerHead = head && compareHeads(head, current) > 0;
+  if (newerHead) {
     next.updatedAt = head.updatedAt;
     next.headFetchedAt = head.headFetchedAt;
+    next.request.draft = observation.isDraft;
+  }
+  if (request.headSha !== snapshot.headSha) {
+    // A workflow event alone cannot associate a different commit with this PR.
+    if (!observation || !newerHead) return null;
     next.stateFetchedAt = observation.fetchedAt;
     next.providerCanMerge = false;
     next.request = {
@@ -158,10 +175,10 @@ function withGitHubSnapshot(
   } else {
     if (
       request.headMatches === false ||
-      (current.pipelineRevision !== undefined &&
-        current.pipelineRevision >= snapshot.revision)
+      (current.pipelineRevision === snapshot.revision &&
+        request.pipelineStatus === snapshot.pipelineStatus)
     )
-      return null;
+      return newerHead ? next : null;
     next.providerCanMerge ??= request.canMerge;
   }
   applySnapshot(next, snapshot);
@@ -187,18 +204,12 @@ function reconcileGitHubScan(
   if ((incoming.stateFetchedAt ?? 0) < (current.stateFetchedAt ?? 0)) {
     incoming.stateFetchedAt = current.stateFetchedAt;
     incoming.providerCanMerge = current.providerCanMerge;
+    incoming.viewerReviewState = current.viewerReviewState;
     request.headMatches = previous.headMatches;
     request.approvalStatus = previous.approvalStatus;
-    request.requiresMyApproval = previous.requiresMyApproval;
     request.mergeBlockedReason = previous.mergeBlockedReason;
     request.behindCount = previous.behindCount;
     request.needsRebase = previous.needsRebase;
-  }
-  if ((incoming.pipelineRevision ?? -1) < (current.pipelineRevision ?? -1)) {
-    incoming.pipelineRevision = current.pipelineRevision;
-    request.pipelineStatus = previous.pipelineStatus;
-    request.pipelineUrl = previous.pipelineUrl;
-    request.failingPipelines = previous.failingPipelines;
   }
   return incoming;
 }
@@ -463,7 +474,10 @@ export class ActionCenterRequests {
     snapshot: GitHubPipelineStatusSnapshotView,
     observation?: GitHubPullRequestObservation,
   ) {
-    const valid = () => this.accountKeys.get("GITHUB") === accountKey;
+    const generation = this.accountGenerations.GITHUB;
+    const valid = () =>
+      this.accountKeys.get("GITHUB") === accountKey &&
+      generation === this.accountGenerations.GITHUB;
     const ids = observation
       ? [observation.id]
       : await this.gitHubRequestsForSnapshot(accountKey, snapshot);
@@ -471,7 +485,8 @@ export class ActionCenterRequests {
     let changed = false;
     let found = false;
     for (const id of ids) {
-      let checkState = false;
+      let switchedHead = false;
+      let wasSuccessful = false;
       const saved = await this.persistCandidate(
         "GITHUB",
         accountKey,
@@ -479,29 +494,29 @@ export class ActionCenterRequests {
           id,
           update(current) {
             found = true;
-            const next = withGitHubSnapshot(current, snapshot, observation);
-            if (!next) return null;
-            // A new head needs its own merge decision. Recheck a blocked
-            // commit as well when its required checks finish successfully.
-            checkState =
-              current.request.headSha !== snapshot.headSha ||
-              (!next.providerCanMerge &&
-                current.request.pipelineStatus !== "SUCCESS" &&
-                snapshot.pipelineStatus === "SUCCESS");
-            return next;
+            switchedHead = current.request.headSha !== snapshot.headSha;
+            wasSuccessful = current.request.pipelineStatus === "SUCCESS";
+            return withGitHubSnapshot(current, snapshot, observation);
           },
         },
         valid,
       );
       if (!saved) continue;
       changed = true;
-      if (checkState) recheck.push(saved);
+      // Use the reconciled status, since the local snapshot may be newer.
+      if (
+        switchedHead ||
+        (!saved.providerCanMerge &&
+          !wasSuccessful &&
+          saved.request.pipelineStatus === "SUCCESS")
+      )
+        recheck.push(saved);
     }
     if (changed)
       agentEventBus.publish(ACTION_CENTER_CHANGED_TOPIC, {
         actionCenterChanged: true,
       });
-    if (recheck.length)
+    if (recheck.length && valid())
       await this.refreshGitHubStates(accountKey, recheck, valid);
     return found;
   }
@@ -557,15 +572,17 @@ export class ActionCenterRequests {
               ...current,
               stateFetchedAt: state.fetchedAt ?? current.stateFetchedAt,
               providerCanMerge: state.canMerge,
+              viewerReviewState: viewerReviewState(state),
+              reviewRequested:
+                current.reviewRequested ?? request.requiresMyApproval,
+              reviewed:
+                current.reviewed || state.viewerReviewState === "DISMISSED",
               request: {
                 ...request,
                 headMatches: state.headMatches,
                 approvalStatus: state.approvalStatus ?? request.approvalStatus,
                 behindCount: state.behindCount ?? null,
                 needsRebase: state.needsRebase ?? false,
-                requiresMyApproval:
-                  state.viewerReviewState === "DISMISSED" ||
-                  (request.requiresMyApproval && !state.viewerHasApproved),
                 mergeBlockedReason: state.mergeBlockedReason,
               },
             };
@@ -731,9 +748,28 @@ export class ActionCenterRequests {
       if (!candidate) return null;
       const request = candidate.request;
       if (provider === "GITHUB") {
-        // A new head's pipeline event may have arrived before a row pointed
-        // to it. Close that gap with the same local snapshot used by Apps.
-        if (request.headSha !== previous?.request.headSha) {
+        // Search scopes and viewer reviews have independent cache lifetimes.
+        // Only legacy rows lack the inputs needed to recompute visibility.
+        if (candidate.reviewRequested !== undefined)
+          request.requiresMyApproval =
+            (candidate.reviewRequested &&
+              candidate.viewerReviewState !== "APPROVED") ||
+            (candidate.reviewed === true &&
+              candidate.viewerReviewState === "DISMISSED");
+
+        // A new head may already have a snapshot. On an existing head a
+        // lower revision can mean either a delayed event or a snapshot that
+        // was pruned and recreated. Resolve both against the local database.
+        const newHead = request.headSha !== previous?.request.headSha;
+        const revision = candidate.pipelineRevision ?? -1;
+        const previousRevision = previous?.pipelineRevision ?? -1;
+        const conflict =
+          !newHead &&
+          (revision < previousRevision ||
+            (revision === previousRevision &&
+              revision >= 0 &&
+              request.pipelineStatus !== previous?.request.pipelineStatus));
+        if (newHead || conflict) {
           const latest = await this.github.pipelineStatus.snapshot(
             {
               repositoryGithubId: request.repositoryId,
@@ -741,8 +777,14 @@ export class ActionCenterRequests {
             },
             transaction,
           );
-          if (latest && latest.revision > (candidate.pipelineRevision ?? -1))
+          if (latest && (conflict || latest.revision > revision))
             applySnapshot(candidate, latest);
+          else if (conflict && previous) {
+            candidate.pipelineRevision = previous.pipelineRevision;
+            request.pipelineStatus = previous.request.pipelineStatus;
+            request.pipelineUrl = previous.request.pipelineUrl;
+            request.failingPipelines = previous.request.failingPipelines;
+          }
         }
         if (request.headMatches === false) request.failingPipelines = [];
         request.canMerge = actionCenterMergeReady(
@@ -923,21 +965,15 @@ export class ActionCenterRequests {
                 pipelineStatus: pr.pipelineStatus,
                 pipelineUrl: pr.pipelines[0]?.url ?? null,
                 headMatches: state.headMatches,
-                failingPipelines: state.headMatches
-                  ? failingGitHubPipelines({
-                      ...pr,
-                      headSha: pr.headRefOid,
-                    })
-                  : [],
+                failingPipelines: failingGitHubPipelines({
+                  ...pr,
+                  headSha: pr.headRefOid,
+                }),
                 approvalStatus: state.approvalStatus ?? pr.reviewDecision,
                 behindCount: state.behindCount ?? null,
                 needsRebase: state.needsRebase ?? false,
                 isMine: scopes.has("MINE"),
-                requiresMyApproval:
-                  (scopes.has("REVIEW_REQUESTED") &&
-                    !state.viewerHasApproved) ||
-                  (scopes.has("REVIEWED") &&
-                    state.viewerReviewState === "DISMISSED"),
+                requiresMyApproval: false,
                 canMerge: false,
                 mergeBlockedReason: state.mergeBlockedReason,
               };
@@ -945,6 +981,9 @@ export class ActionCenterRequests {
                 id: pr.id,
                 headFetchedAt: pr.headFetchedAt,
                 stateFetchedAt: state.fetchedAt,
+                reviewRequested: scopes.has("REVIEW_REQUESTED"),
+                reviewed: scopes.has("REVIEWED"),
+                viewerReviewState: viewerReviewState(state),
                 pipelineRevision: pr.pipelineRevision,
                 label: pr.title,
                 createdAt: pr.createdAt,

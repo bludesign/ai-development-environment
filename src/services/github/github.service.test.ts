@@ -1173,6 +1173,9 @@ describe("GitHub service", () => {
     const states = await service.actionCenterRequestStates(page.items, "alice");
     expect(page.items[0]?.headFetchedAt).toBe(discovery.getTime());
     expect(states.get(pr.id)?.fetchedAt).toBe(readiness.getTime());
+    expect(cacheClient.query).toHaveBeenLastCalledWith(
+      expect.objectContaining({ serializeRefreshes: true }),
+    );
     expect(publish).not.toHaveBeenCalledWith(
       GITHUB_PULL_REQUEST_OBSERVED_TOPIC,
       expect.anything(),

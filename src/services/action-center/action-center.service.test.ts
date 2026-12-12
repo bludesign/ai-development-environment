@@ -245,6 +245,9 @@ function prisma(
   });
   const allBuilds = [activeBuild, failedBuild, newestUnrun, olderUnrun];
   return {
+    $transaction<T>(read: (transaction: unknown) => Promise<T>) {
+      return read(this);
+    },
     $queryRawUnsafe: actionCenterIndex(acknowledgedResourceIds),
     agentRun: {
       findMany: vi
@@ -358,15 +361,16 @@ describe("ActionCenterService", () => {
               {
                 resourceId: record.id,
                 resourceKind,
-                // Simulate a new pending commit between selection and hydration.
-                reason:
-                  request.pipelineStatus === "PENDING"
-                    ? "READY_TO_MERGE"
-                    : reason,
+                reason,
                 key: `${resourceKind}:${record.id}`,
               },
             ])
-            .mockResolvedValueOnce([{ totalCount: 1, needsAttentionCount: 1 }]),
+            .mockResolvedValueOnce([
+              {
+                totalCount: 1,
+                needsAttentionCount: reason === "ACTIVE" ? 0 : 1,
+              },
+            ]),
           actionCenterRequest: {
             findMany: vi.fn().mockResolvedValue([record]),
           },

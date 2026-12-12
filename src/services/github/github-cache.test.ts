@@ -379,6 +379,79 @@ describe("GitHubCache", () => {
     ).toBe(11);
   });
 
+  test.each([
+    { force: true, fails: false },
+    { force: false, fails: false },
+    { force: true, fails: true },
+  ])(
+    "shares a fresh readiness read after the first fetch settles (force: $force, fails: $fails)",
+    async ({ force, fails }) => {
+      const cache = new GitHubCache();
+      const started = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      let value = 0;
+      const fetcher = vi.fn(async () => {
+        const data = { value };
+        started.resolve();
+        await release.promise;
+        if (fails && data.value === 0) throw new Error("offline");
+        return { data, statusCode: 200, pointCost: 1, rateLimit: null };
+      });
+      const query = {
+        ...input("PAT", fetcher),
+        allowStaleOnError: false,
+        serializeRefreshes: true,
+        force: true,
+      };
+      const initial = cache.query({ ...query, force });
+      await started.promise;
+      value = 1;
+      const refresh = cache.query(query);
+      const concurrent = cache.query(query);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(fetcher).toHaveBeenCalledOnce();
+      release.resolve();
+
+      if (fails) await expect(initial).rejects.toThrow("offline");
+      else expect((await initial).data.value).toBe(0);
+      expect((await refresh).data.value).toBe(1);
+      expect((await concurrent).data.value).toBe(1);
+      const cached = await cache.query({ ...query, force: false });
+      expect(cached).toMatchObject({ source: "CACHE", data: { value: 1 } });
+      expect(fetcher).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  test("discards a queued refresh when the credentials change", async () => {
+    const cache = new GitHubCache();
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const fetcher = vi.fn(async () => {
+      started.resolve();
+      await release.promise;
+      return {
+        data: { value: 0 },
+        statusCode: 200,
+        pointCost: 1,
+        rateLimit: null,
+      };
+    });
+    const query = {
+      ...input("PAT", fetcher),
+      serializeRefreshes: true,
+      force: true,
+    };
+    const first = cache.query(query);
+    await started.promise;
+    const queued = cache.query(query);
+    const clearing = cache.clearForCredentialChange("PAT");
+    release.resolve();
+    await expect(queued).rejects.toThrow("invalidated");
+    await Promise.all([first, clearing]);
+    expect(fetcher).toHaveBeenCalledOnce();
+    expect(state.entries).toHaveLength(0);
+  });
+
   test("does not coalesce callers with different refresh and stale policies", async () => {
     const cache = new GitHubCache();
     await cache.query(

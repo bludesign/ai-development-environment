@@ -278,24 +278,19 @@ describe("Action Center request discovery", () => {
       const row = await prisma.actionCenterRequest.findFirstOrThrow();
       return { reason: row.reason, ...JSON.parse(row.payloadJson) };
     };
-    const setup = async () => {
+    const discoverMine = (extra: object) =>
       github.pullRequests.mockImplementation(async (scope) => ({
-        items:
-          scope === "MINE"
-            ? [
-                request("mine", {
-                  headFetchedAt: 100,
-                  pipelineRevision: 12,
-                  reviewDecision: "NONE",
-                  pipelines: [
-                    { url: "https://github.com/acme/app/actions/runs/1" },
-                  ],
-                }),
-              ]
-            : [],
+        items: scope === "MINE" ? [request("mine", extra)] : [],
         hasNextPage: false,
         endCursor: null,
       }));
+    const setup = async () => {
+      discoverMine({
+        headFetchedAt: 100,
+        pipelineRevision: 12,
+        reviewDecision: "NONE",
+        pipelines: [{ url: "https://github.com/acme/app/actions/runs/1" }],
+      });
       github.actionCenterRequestState.mockResolvedValue(ready);
       const index = service();
       await index.refresh(["GITHUB"]);
@@ -394,6 +389,160 @@ describe("Action Center request discovery", () => {
       });
       expect(github.actionCenterRequestStates).toHaveBeenCalledOnce();
     });
+
+    test("discards a delayed readiness response after reconnecting the same login", async () => {
+      const { index, updates } = await setup();
+      const started = deferred<void>();
+      const lookup = deferred<typeof ready & { approvalStatus: string }>();
+      github.actionCenterRequestState.mockImplementationOnce(() => {
+        started.resolve();
+        return lookup.promise;
+      });
+      const event = observation();
+      event.snapshot.pipelineStatus = "SUCCESS";
+      const update = updates.applyGitHubObservation(event);
+      await started.promise;
+
+      index.invalidateAccount("GITHUB");
+      discoverMine({
+        headRefOid: "new",
+        headFetchedAt: 300,
+        pipelineRevision: 1,
+      });
+      github.actionCenterRequestState.mockResolvedValue({
+        ...ready,
+        canMerge: false,
+        approvalStatus: "CHANGES_REQUESTED",
+        fetchedAt: 310,
+      });
+      await index.refresh(["GITHUB"]);
+      expect(index.currentAccountKey("GITHUB")).toBe("alice");
+      lookup.resolve({ ...ready, approvalStatus: "APPROVED", fetchedAt: 400 });
+      await update;
+      expect(await read()).toMatchObject({
+        stateFetchedAt: 310,
+        request: { canMerge: false, approvalStatus: "CHANGES_REQUESTED" },
+      });
+    });
+
+    test("keeps a confirmed return to the original SHA when an intermediate head arrives late", async () => {
+      const { updates } = await setup();
+      const latest = observation("sha", 300);
+      latest.snapshot.revision = 12;
+      latest.snapshot.pipelineStatus = "SUCCESS";
+      await updates.applyGitHubObservation(latest);
+      await updates.applyGitHubObservation(observation("intermediate", 200));
+      expect(await read()).toMatchObject({
+        headFetchedAt: 300,
+        reason: "READY_TO_MERGE",
+        request: { headSha: "sha" },
+      });
+      expect(github.actionCenterRequestStates).toHaveBeenCalledOnce();
+    });
+
+    test.each(["forced scan", "pipeline event"])(
+      "accepts a revision reset during a %s and rejects older events from the new snapshot",
+      async (source) => {
+        const { index, pipeline } = await setup();
+        const snapshot = {
+          ...observation("sha").snapshot,
+          revision: 2,
+          pipelineStatus: "FAILURE",
+        };
+        github.pipelineStatus.snapshot.mockResolvedValue(snapshot);
+        if (source === "forced scan") {
+          discoverMine({
+            headFetchedAt: 200,
+            pipelineRevision: snapshot.revision,
+            pipelineStatus: snapshot.pipelineStatus,
+          });
+          await index.refresh(["GITHUB"], true);
+        } else {
+          await pipeline("sha", snapshot.revision, snapshot.pipelineStatus);
+        }
+        const failure = {
+          pipelineRevision: 2,
+          reason: "FAILED",
+          request: { pipelineStatus: "FAILURE", canMerge: false },
+        };
+        expect(await read()).toMatchObject(failure);
+        await pipeline("sha", 1, "SUCCESS");
+        expect(await read()).toMatchObject(failure);
+      },
+    );
+
+    test.each([false, true])(
+      "uses a new review request with the most recent viewer approval (approved: %s)",
+      async (approved) => {
+        const index = service();
+        let requested = false;
+        github.pullRequests.mockImplementation(async (scope, _, options) => ({
+          items:
+            scope === "REVIEW_REQUESTED" &&
+            (options.reviewedByViewer || requested)
+              ? [request("review", { headFetchedAt: requested ? 300 : 100 })]
+              : [],
+          hasNextPage: false,
+          endCursor: null,
+        }));
+        github.actionCenterRequestState.mockResolvedValueOnce({
+          ...ready,
+          canMerge: approved,
+          viewerHasApproved: approved,
+          viewerReviewState: approved ? "APPROVED" : "CHANGES_REQUESTED",
+          approvalStatus: approved ? "APPROVED" : "CHANGES_REQUESTED",
+          fetchedAt: 200,
+        });
+        await index.refresh(["GITHUB"]);
+        expect((await read()).request.requiresMyApproval).toBe(false);
+
+        requested = true;
+        github.actionCenterRequestState.mockResolvedValue(ready);
+        await index.refresh(["GITHUB"]);
+        expect(await read()).toMatchObject({
+          stateFetchedAt: 200,
+          request: { isMine: false, requiresMyApproval: !approved },
+        });
+      },
+    );
+
+    test.each([13, 14])(
+      "retains failure details at revision %i when only cached readiness reports a head mismatch",
+      async (revision) => {
+        const { index } = await setup();
+        const discover = (pipelineRevision: number) =>
+          discoverMine({
+            headFetchedAt: 150,
+            pipelineRevision,
+            pipelineStatus: "FAILURE",
+            pipelines: [
+              { id: `check-${pipelineRevision}`, status: "FAILURE", url: null },
+            ],
+          });
+        discover(13);
+        github.actionCenterRequestState.mockResolvedValueOnce({
+          ...ready,
+          fetchedAt: 200,
+        });
+        await index.refresh(["GITHUB"]);
+        expect((await read()).request.failingPipelines).toHaveLength(1);
+
+        discover(revision);
+        github.actionCenterRequestState.mockResolvedValueOnce({
+          ...ready,
+          headMatches: false,
+          canMerge: false,
+        });
+        await index.refresh(["GITHUB"]);
+        expect(await read()).toMatchObject({
+          pipelineRevision: revision,
+          request: {
+            headMatches: true,
+            failingPipelines: [{ id: `check-${revision}`, headSha: "sha" }],
+          },
+        });
+      },
+    );
 
     test("keeps the most recent revision during a rerun and an overlapping scan of the same commit", async () => {
       const { index, pipeline } = await setup();

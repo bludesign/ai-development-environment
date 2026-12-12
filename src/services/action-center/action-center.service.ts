@@ -332,13 +332,32 @@ export class ActionCenterService {
       input.surface ?? "FULL",
       [...(input.resourceKinds ?? [])].sort(),
     ]);
-    const index = await queryActionCenterIndex(prisma, {
-      first,
-      surface: input.surface,
-      resourceKinds: input.resourceKinds,
-      cursor: decodeCursor(input.after, scope),
-    });
-    const selectedRows = index.rows.slice(0, first);
+    // Read request data with the index so a concurrent push cannot change
+    // section counts, sidebar visibility or cursor order during hydration.
+    const { index, selectedRows, records } = await prisma.$transaction(
+      async (transaction) => {
+        const index = await queryActionCenterIndex(transaction, {
+          first,
+          surface: input.surface,
+          resourceKinds: input.resourceKinds,
+          cursor: decodeCursor(input.after, scope),
+        });
+        const selectedRows = index.rows.slice(0, first);
+        const requestIds = selectedRows
+          .filter(
+            (row) =>
+              row.resourceKind === "PULL_REQUEST" ||
+              row.resourceKind === "MERGE_REQUEST",
+          )
+          .map((row) => row.resourceId);
+        const records = requestIds.length
+          ? await transaction.actionCenterRequest.findMany({
+              where: { id: { in: requestIds } },
+            })
+          : [];
+        return { index, selectedRows, records };
+      },
+    );
     const runIds = selectedRows.flatMap((row) =>
       row.resourceKind === "PLAN" || row.resourceKind === "SESSION"
         ? [row.resourceId]
@@ -471,17 +490,7 @@ export class ActionCenterService {
       });
     }
 
-    const requestIds = selectedRows
-      .filter(
-        (row) =>
-          row.resourceKind === "PULL_REQUEST" ||
-          row.resourceKind === "MERGE_REQUEST",
-      )
-      .map((row) => row.resourceId);
-    if (requestIds.length) {
-      const records = await prisma.actionCenterRequest.findMany({
-        where: { id: { in: requestIds } },
-      });
+    if (records.length) {
       const parsed = records.map((record) => ({
         record,
         data: JSON.parse(record.payloadJson) as {
@@ -501,8 +510,6 @@ export class ActionCenterService {
         : [];
       for (const { record, data } of parsed) {
         const request = data.request;
-        // A status change can land between index selection and hydration.
-        // Use the same saved request for its classification and check status.
         const reason = requestReason(request);
         const worktree =
           worktrees.find((worktree) => worktree.id === data.worktreeId) ?? null;
