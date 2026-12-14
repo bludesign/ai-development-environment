@@ -85,6 +85,7 @@ import {
   IOS_COVERAGE_REPORT_JOB_KIND,
   IOS_RUN_DESTINATIONS_JOB_KIND,
   IOS_SOURCE_DISCOVER_JOB_KIND,
+  IOS_XCODES_INSPECT_JOB_KIND,
   IOS_SOURCE_PARSE_JOB_KIND,
   parseBuildDeploymentPayload,
   parseBuildDestinationsPayload,
@@ -100,6 +101,8 @@ import {
   parseBuildRemoteDeploymentPayload,
   parseBuildSourceDiscoverPayload,
   parseBuildSourceParsePayload,
+  parseBuildXcodesPayload,
+  type XcodeIdentity,
 } from "@ai-development-environment/agent-contract/builds";
 import {
   ANDROID_BUILD_DATA_CAPABILITY,
@@ -545,6 +548,10 @@ export function validateJob(kind: string, payload: unknown): void {
   }
   if (kind === SIGNING_IDENTITY_DELETE_JOB_KIND) {
     signingIdentityDeletePayload(payload);
+    return;
+  }
+  if (kind === IOS_XCODES_INSPECT_JOB_KIND) {
+    parseBuildXcodesPayload(payload);
     return;
   }
   if (kind === IOS_SOURCE_DISCOVER_JOB_KIND) {
@@ -1557,20 +1564,46 @@ export class AgentControlService {
     return job;
   }
 
-  async claimJob(
-    agentId: string,
-    jobId: string,
+  // Return a permanent rejection to settle the queued job in the claim
+  // transaction. Throw for guards that leave the job available for a retry.
+  private async checkClaimPrerequisites(
+    prisma: Prisma.TransactionClient,
+    queued: AgentJob,
     executionToken?: string | null,
-  ) {
-    const prisma = await getPrismaClient();
-    await prisma.derivedDataCleanupLease.deleteMany({
-      where: { jobId: null, expiresAt: { lte: new Date() } },
-    });
-    const queued = await prisma.agentJob.findUnique({
-      where: { id: jobId },
-    });
-    if (!queued || queued.agentId !== agentId) {
-      throw new Error("Job not found for this agent");
+  ): Promise<string | null> {
+    const { agentId } = queued;
+    // An older agent may reconnect after a job was queued. It would silently
+    // ignore the pin and run the job with the Mac's default Xcode.
+    if (
+      queued.status === "QUEUED" &&
+      (queued.kind === IOS_BUILD_JOB_KIND ||
+        queued.kind === IOS_SOURCE_PARSE_JOB_KIND ||
+        queued.kind === IOS_DESTINATIONS_JOB_KIND ||
+        queued.kind === IOS_EXPORT_JOB_KIND ||
+        queued.kind === IOS_TEST_RESULTS_JOB_KIND ||
+        queued.kind === IOS_COVERAGE_REPORT_JOB_KIND)
+    ) {
+      const payload = JSON.parse(queued.payloadJson) as {
+        xcodeDeveloperDir?: string | null;
+        priorXcode?: XcodeIdentity;
+        advancedSettings?: { xcodeDeveloperDir?: string | null };
+      };
+      if (
+        payload.xcodeDeveloperDir ||
+        payload.advancedSettings?.xcodeDeveloperDir ||
+        (queued.kind === IOS_BUILD_JOB_KIND && payload.priorXcode)
+      ) {
+        const agent = await prisma.agent.findUnique({
+          where: { id: agentId },
+          select: { capabilitiesJson: true },
+        });
+        if (
+          !agentCapabilities(agent?.capabilitiesJson ?? "[]").includes(
+            IOS_XCODES_INSPECT_JOB_KIND,
+          )
+        )
+          return "Update the build agent to use a selected Xcode installation";
+      }
     }
     if (queued.operationResourcesJson && !executionToken)
       throw new Error(
@@ -1715,6 +1748,29 @@ export class AgentControlService {
         }
       }
     }
+    return null;
+  }
+
+  async claimJob(
+    agentId: string,
+    jobId: string,
+    executionToken?: string | null,
+  ) {
+    const prisma = await getPrismaClient();
+    await prisma.derivedDataCleanupLease.deleteMany({
+      where: { jobId: null, expiresAt: { lte: new Date() } },
+    });
+    const queued = await prisma.agentJob.findUnique({
+      where: { id: jobId },
+    });
+    if (!queued || queued.agentId !== agentId) {
+      throw new Error("Job not found for this agent");
+    }
+    const rejection = await this.checkClaimPrerequisites(
+      prisma,
+      queued,
+      executionToken,
+    );
     const token = executionToken ?? queued.executionToken ?? `legacy:${jobId}`;
     const targetError = await prisma.$transaction(async (transaction) => {
       const fresh = await transaction.agentJob.findUnique({
@@ -1723,9 +1779,29 @@ export class AgentControlService {
       if (
         !fresh ||
         fresh.agentId !== agentId ||
-        !["QUEUED", "RUNNING"].includes(fresh.status)
+        !["QUEUED", "RUNNING"].includes(fresh.status) ||
+        (rejection && fresh.status !== "QUEUED")
       )
         throw new Error(`Job cannot be claimed from status ${fresh?.status}`);
+      const rejectClaim = async (reason: string, skipped = false) => {
+        await transaction.agentJob.update({
+          where: { id: jobId, status: "QUEUED" },
+          data: {
+            status: skipped ? "CANCELLED" : "FAILED",
+            ...(skipped && {
+              resultJson: JSON.stringify({
+                errorCode: AUTO_BUILD_CHECKOUT_CHANGED,
+                error: reason,
+              }),
+            }),
+            error: reason,
+            finishedAt: new Date(),
+          },
+        });
+        await releaseOperation("AGENT_JOB", jobId, undefined, transaction);
+        return reason;
+      };
+      if (rejection) return rejectClaim(rejection);
       const stored = await transaction.operationHolder.findUnique({
         where: {
           ownerKind_ownerId: { ownerKind: "AGENT_JOB", ownerId: jobId },
@@ -1832,22 +1908,7 @@ export class AgentControlService {
           const skipped =
             payload.requireCleanWorktree &&
             error instanceof BuildCheckoutChangedError;
-          await transaction.agentJob.update({
-            where: { id: jobId },
-            data: {
-              status: skipped ? "CANCELLED" : "FAILED",
-              ...(skipped && {
-                resultJson: JSON.stringify({
-                  errorCode: AUTO_BUILD_CHECKOUT_CHANGED,
-                  error: reason,
-                }),
-              }),
-              error: reason,
-              finishedAt: new Date(),
-            },
-          });
-          await releaseOperation("AGENT_JOB", jobId, undefined, transaction);
-          return reason;
+          return rejectClaim(reason, skipped);
         }
       }
       await admitOperation(

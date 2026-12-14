@@ -1,4 +1,5 @@
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -82,6 +83,26 @@ afterEach(() => {
 });
 
 describe("ExportSettingsForm", () => {
+  test("does not apply signing results from an editor replaced after switching Xcode", async () => {
+    const pending = Promise.withResolvers<[]>();
+    const onChange = vi.fn();
+    const props = {
+      onChange,
+      onParseSigningRequirements: () => pending.promise,
+      value: { ...DEFAULT_EXPORT_SETTINGS, signingStyle: "MANUAL" as const },
+    };
+    const { rerender } = render(
+      <ExportSettingsForm key="original" {...props} />,
+    );
+    const parse = screen.getByRole<HTMLButtonElement>("button", {
+      name: "Parse project",
+    });
+    await waitFor(() => expect(parse.disabled).toBe(false));
+    fireEvent.click(parse);
+    rerender(<ExportSettingsForm key="new" {...props} />);
+    await act(async () => pending.resolve([]));
+    expect(onChange).not.toHaveBeenCalled();
+  });
   test("searches profiles in a dialog and saves the selected profile UUID", async () => {
     vi.stubGlobal(
       "ResizeObserver",

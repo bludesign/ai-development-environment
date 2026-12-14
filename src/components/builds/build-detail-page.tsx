@@ -1,5 +1,7 @@
 "use client";
 
+import type { XcodeIdentity } from "@ai-development-environment/agent-contract/builds";
+
 import {
   useBreadcrumbLabel,
   useBreadcrumbFallback,
@@ -610,6 +612,7 @@ export function BuildDetailPage({
     ? ["TEST", "TEST_WITHOUT_BUILDING"].includes(build.action)
     : false;
   const snapshot = build?.snapshot ?? {};
+  const xcode = snapshot.xcode as XcodeIdentity | undefined;
   const repository = snapshot.repository as { name?: string } | undefined;
   const worktree = snapshot.worktree as
     | { branch?: string | null; folder?: string; headSha?: string | null }
@@ -1049,6 +1052,20 @@ export function BuildDetailPage({
                       value={configuration?.buildConfiguration ?? "—"}
                       mono
                     />
+                    {build.destinationType !== "HOST" && (
+                      <Detail
+                        label={t("xcode")}
+                        value={
+                          xcode
+                            ? `Xcode ${xcode.version} (${xcode.buildNumber}) · ${xcode.developerDir}`
+                            : typeof configuration?.advancedSettings
+                                  ?.xcodeDeveloperDir === "string"
+                              ? configuration.advancedSettings.xcodeDeveloperDir
+                              : t("xcodeAgentDefault")
+                        }
+                        mono
+                      />
+                    )}
                   </>
                 )}
                 <Detail
@@ -1377,7 +1394,11 @@ function AdvancedSettingsCard({
         ...Object.keys(settings)
           .filter((key) => !known.has(key))
           .sort(),
-      ].filter((key) => advancedSettingHasValue(key, settings[key]))
+      ].filter(
+        (key) =>
+          key !== "xcodeDeveloperDir" &&
+          advancedSettingHasValue(key, settings[key]),
+      )
     : [];
   if (!settings || !keys.length) return null;
   return (

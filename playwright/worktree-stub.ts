@@ -254,6 +254,23 @@ export async function stubWorktreeAgent(page: Page): Promise<void> {
           { module: ":demo", variants: ["debug", "release"] },
         ],
       });
+    if (query.includes("discoverBuildXcodes("))
+      return respond({
+        discoverBuildXcodes: [
+          {
+            version: "27.3",
+            buildNumber: "27C47",
+            developerDir: "/Applications/Xcode-27.3-RC.app/Contents/Developer",
+            isDefault: false,
+          },
+          {
+            version: "27.2",
+            buildNumber: "27B52",
+            developerDir: "/Applications/Xcode.app/Contents/Developer",
+            isDefault: true,
+          },
+        ],
+      });
     if (query.includes("discoverBuildSources("))
       return respond({
         discoverBuildSources: [
@@ -269,7 +286,7 @@ export async function stubWorktreeAgent(page: Page): Promise<void> {
           testPlans: ["AcmeApp"],
           signingRequirements: [],
           headSha: "1a2b3c4d",
-          xcodeVersion: "26.0",
+          xcodeVersion: "27.2",
         },
       });
     if (query.includes("query BuildRunAgents"))

@@ -16,7 +16,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 
 import {
   BUILD_ENDPOINT_PATHS,
@@ -26,8 +26,15 @@ import {
   type BuildProgressReport,
 } from "@ai-development-environment/agent-contract/builds";
 import { normalizeGitOrigin } from "@ai-development-environment/agent-contract/codebases";
+import { plistDocument } from "@ai-development-environment/agent-contract/plist";
 
 import type { ProcessResult } from "../process-runner.js";
+import * as xcodeTrust from "../xcode-trust.js";
+import {
+  activeXcode,
+  installedXcodes,
+  requireSelectedXcode,
+} from "../xcode-installations.js";
 
 import {
   classifyFailure,
@@ -37,10 +44,13 @@ import {
   dependentSigningTargetNamesFromPbxProject,
   deleteIosBuild,
   downloadIosBuildArtifact,
+  exportIosArchive,
   generateIosBuildReport,
   genericBuildDestinations,
   inspectAgentBuildRunDestinations,
   inspectBuildDestinations,
+  inspectInstalledXcodes,
+  parseBuildSourceMetadata,
   physicalDestinations,
   parseXcodeDestinations,
   prepareMacCompatibilityApplication,
@@ -337,6 +347,359 @@ describe("iOS build command construction", () => {
     expect(args).not.toContain("-workspace");
     expect(args).not.toContain("-scheme");
     expect(args).not.toContain("-configuration");
+  });
+});
+
+describe.skipIf(!existsSync("/usr/bin/plutil"))("Xcode selection", () => {
+  const signal = new AbortController().signal;
+  const noLog = async () => undefined;
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+  });
+
+  async function installation(
+    root: string,
+    version: string,
+    id = "com.apple.dt.Xcode",
+  ) {
+    const bundle = join(root, "Applications", `Xcode ${version}.app`);
+    const contents = join(bundle, "Contents");
+    const bin = join(contents, "Developer/usr/bin");
+    await mkdir(bin, { recursive: true });
+    await writeFile(join(bin, "xcodebuild"), "#!/bin/sh\nexit 1\n", {
+      mode: 0o755,
+    });
+    await writeFile(
+      join(contents, "Info.plist"),
+      plistDocument({
+        CFBundleIdentifier: id,
+        CFBundleShortVersionString: version,
+      }),
+    );
+    await writeFile(
+      join(contents, "version.plist"),
+      plistDocument({ ProductBuildVersion: "27C47" }),
+    );
+    return bundle;
+  }
+
+  async function setup() {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "aide-xcodes-")));
+    temporaryDirectories.push(root);
+    const first = await installation(root, "27.2");
+    const second = await installation(root, "27.10");
+    vi.spyOn(xcodeTrust, "signedXcodeBuild").mockResolvedValue(true);
+    vi.spyOn(xcodeTrust, "signedXcodeBundle").mockResolvedValue(true);
+    return { root, first, second };
+  }
+
+  async function useFixtureDefault(root: string, bundle: string) {
+    // The macOS git launcher also uses DEVELOPER_DIR. Keep Git on the host
+    // installation while the build and inspection commands use the fixture.
+    await writeFile(
+      join(root, "git"),
+      '#!/bin/sh\nunset DEVELOPER_DIR\nexec /usr/bin/git "$@"\n',
+      { mode: 0o755 },
+    );
+    vi.stubEnv("PATH", `${root}:${process.env.PATH}`);
+    vi.stubEnv("DEVELOPER_DIR", bundle);
+  }
+
+  test("rejects an unsigned executable even with matching Xcode metadata", async () => {
+    const root = await realpath(
+      await mkdtemp(join(tmpdir(), "aide-unsigned-")),
+    );
+    temporaryDirectories.push(root);
+    const bundle = await installation(root, "27.2");
+    vi.stubEnv("HOME", root);
+    vi.stubEnv("DEVELOPER_DIR", bundle);
+    expect(await activeXcode(10_000, signal)).toBeNull();
+    await expect(requireSelectedXcode(bundle, 10_000, signal)).rejects.toThrow(
+      "signature verification",
+    );
+    expect(await installedXcodes(10_000, signal)).not.toContainEqual(
+      expect.objectContaining({
+        developerDir: join(bundle, "Contents/Developer"),
+      }),
+    );
+  });
+
+  test("rejects a broken bundle seal before using tools from a signed Xcode", async () => {
+    const { root, first } = await setup();
+    vi.mocked(xcodeTrust.signedXcodeBundle).mockResolvedValue(false);
+    const input = await worktree(root, "app");
+    vi.stubEnv("DEVELOPER_DIR", first);
+    expect(await activeXcode(10_000, signal)).toBeNull();
+    vi.unstubAllEnvs();
+    await expect(
+      inspectBuildDestinations(
+        { ...input, xcodeDeveloperDir: first },
+        10_000,
+        signal,
+        noLog,
+      ),
+    ).rejects.toThrow("signature verification");
+    expect(xcodeTrust.signedXcodeBundle).toHaveBeenCalledWith(
+      first,
+      10_000,
+      signal,
+    );
+  });
+
+  test("finds unindexed apps, labels the active symlink target, and skips incomplete or unrelated apps", async () => {
+    const { root, first, second } = await setup();
+    const alias = join(root, "Applications/Xcode.app");
+    await symlink(first, alias);
+    const unrelated = await installation(root, "28", "com.example.Other");
+    const incomplete = await installation(root, "29");
+    await rm(join(incomplete, "Contents/Developer/usr/bin/xcodebuild"));
+    vi.stubEnv("HOME", root);
+    vi.stubEnv("DEVELOPER_DIR", alias);
+    const xcodes = await installedXcodes(10_000, signal);
+    expect(
+      xcodes.filter(({ developerDir }) => developerDir.startsWith(root)),
+    ).toEqual([
+      {
+        version: "27.10",
+        buildNumber: "27C47",
+        developerDir: join(second, "Contents/Developer"),
+        isDefault: false,
+      },
+      {
+        version: "27.2",
+        buildNumber: "27C47",
+        developerDir: join(first, "Contents/Developer"),
+        isDefault: true,
+      },
+    ]);
+    for (const path of [incomplete, unrelated, join(root, "Removed.app")]) {
+      await expect(requireSelectedXcode(path, 10_000, signal)).rejects.toThrow(
+        "unavailable on this agent",
+      );
+    }
+    await expect(
+      requireSelectedXcode(null, 10_000, signal),
+    ).resolves.toBeNull();
+  });
+
+  async function worktree(root: string, name: string) {
+    const folder = join(root, name);
+    await mkdir(join(folder, "App.xcworkspace"), { recursive: true });
+    await execute("git", ["init", "-b", "main", folder]);
+    await execute("git", [
+      "-C",
+      folder,
+      "remote",
+      "add",
+      "origin",
+      "https://github.com/example/app.git",
+    ]);
+    return payload({
+      folder,
+      gitDirectory: join(folder, ".git"),
+      worktreeId: name,
+      buildId: name,
+      artifactDirectory: join(root, "builds", name),
+    });
+  }
+
+  test("resolves the active Xcode and explicit selection without returning inventory flags", async () => {
+    const { root, first, second } = await setup();
+    await useFixtureDefault(root, first);
+    const input = await worktree(root, "app");
+    for (const [selection, bundle, version] of [
+      [null, first, "27.2"],
+      [second, second, "27.10"],
+    ] as const) {
+      const result = await inspectInstalledXcodes(
+        { ...input, xcodeDeveloperDir: selection },
+        10_000,
+        signal,
+        noLog,
+      );
+      expect(result).toHaveProperty("xcode", {
+        developerDir: join(bundle, "Contents/Developer"),
+        version,
+        buildNumber: "27C47",
+      });
+    }
+  });
+
+  test("captures the default Xcode for testing and rejects a replacement before preflight", async () => {
+    const { root, first } = await setup();
+    await useFixtureDefault(root, first);
+    await writeFile(
+      join(root, "xcrun"),
+      `#!/bin/sh
+printf '%s\\n' "$DEVELOPER_DIR" >> selected.txt
+printf '[]'
+`,
+      { mode: 0o755 },
+    );
+    const input = await worktree(root, "app");
+    const result = await runIosBuild(
+      { ...input, action: "BUILD_FOR_TESTING" },
+      30_000,
+      signal,
+      noLog,
+    );
+    const xcode = {
+      developerDir: join(first, "Contents/Developer"),
+      version: "27.2",
+      buildNumber: "27C47",
+    };
+    expect(result.exitCode).toBe(0);
+    expect(result).toHaveProperty("xcode", xcode);
+    const commands = join(input.folder, "selected.txt");
+    const priorInvocations = await readFile(commands, "utf8");
+    expect(priorInvocations).toContain(xcode.developerDir);
+    const priorTestProductsPath = join(
+      input.artifactDirectory,
+      "test-products.xctestproducts",
+    );
+    await mkdir(priorTestProductsPath, { recursive: true });
+    await expect(
+      runIosBuild(
+        {
+          ...input,
+          buildId: "retest",
+          artifactDirectory: join(root, "builds", "retest"),
+          action: "TEST_WITHOUT_BUILDING",
+          priorXcode: { ...xcode, buildNumber: "27C46" },
+          advancedSettings: {
+            priorTestProductsPath,
+            priorBuildForTestingId: input.buildId,
+          },
+        },
+        30_000,
+        signal,
+        noLog,
+      ),
+    ).rejects.toThrow("same Xcode");
+    expect(await readFile(commands, "utf8")).toBe(priorInvocations);
+  });
+
+  test("keeps preflight, compilation, both hooks and artifact inspection isolated across simultaneous builds", async () => {
+    const { root, first, second } = await setup();
+    const inherited = process.env.DEVELOPER_DIR;
+    await writeFile(
+      join(root, "xcrun"),
+      `#!/bin/sh
+printf '%s\\n' "$DEVELOPER_DIR" >> selected.txt
+printf '[]'
+`,
+      { mode: 0o755 },
+    );
+    vi.stubEnv("PATH", `${root}:${process.env.PATH}`);
+    const hook = `import { appendFile } from "node:fs/promises";
+export default () => appendFile("selected.txt", process.env.DEVELOPER_DIR + "\\n");`;
+    await Promise.all(
+      [first, second].map(async (bundle, index) => {
+        const input = await worktree(root, `app-${index}`);
+        const result = await runIosBuild(
+          {
+            ...input,
+            advancedSettings: { xcodeDeveloperDir: bundle },
+            scripts: [
+              {
+                id: "hook",
+                name: "Hook",
+                position: 1,
+                timeoutSeconds: 10,
+                failureBehavior: "FAIL_BUILD",
+                preBuildScript: hook,
+                postBuildScript: hook,
+              },
+            ],
+          },
+          30_000,
+          signal,
+          noLog,
+        );
+        expect(result.exitCode).toBe(0);
+        const developerDir = join(bundle, "Contents/Developer");
+        expect(await readFile(join(input.folder, "selected.txt"), "utf8")).toBe(
+          `${developerDir}\n`.repeat(6),
+        );
+        expect(
+          await readFile(join(input.artifactDirectory, "build.log"), "utf8"),
+        ).toContain(developerDir);
+      }),
+    );
+    expect(process.env.DEVELOPER_DIR).toBe(inherited);
+  });
+
+  test("uses the selected Xcode for metadata, destination inventories and subsequent export and report jobs", async () => {
+    const { root, first } = await setup();
+    const input = {
+      ...(await worktree(root, "app")),
+      xcodeDeveloperDir: first,
+    };
+    const invocations = join(root, "invocations");
+    await writeFile(
+      join(root, "xcrun"),
+      `#!/bin/sh
+printf '%s|%s\\n' "$1" "$DEVELOPER_DIR" >> "$(dirname "$0")/invocations"
+case " $* " in
+  *" -list "*) printf '{"workspace":{"schemes":["App"],"configurations":["Debug"]}}' ;;
+  *" -version "*) printf 'Xcode 27.2' ;;
+  *" -showTestPlans "*) printf '[]' ;;
+  *" simctl "*) printf '{"devices":{}}' ;;
+  *" devicectl "*) for argument do output="$argument"; done; printf '{"result":{"devices":[]}}' > "$output" ;;
+  *" xcresulttool "*) printf '{"testNodes":[]}' ;;
+esac
+`,
+      { mode: 0o755 },
+    );
+    vi.stubEnv("PATH", `${root}:${process.env.PATH}`);
+    await expect(
+      parseBuildSourceMetadata(input, 10_000, signal, noLog),
+    ).resolves.toMatchObject({ xcodeVersion: "Xcode 27.2" });
+    await inspectBuildDestinations(input, 10_000, signal, noLog);
+    await mkdir(join(input.artifactDirectory, "result.xcresult"), {
+      recursive: true,
+    });
+    await mkdir(join(input.artifactDirectory, "archive.xcarchive"));
+    await expect(
+      generateIosBuildReport(
+        { ...input, reportKind: "TEST_RESULTS", source: "MANUAL" },
+        10_000,
+        signal,
+        noLog,
+      ),
+    ).resolves.toMatchObject({ report: { status: "READY" } });
+    await expect(
+      exportIosArchive(
+        {
+          ...input,
+          exportId: "export",
+          archiveRelativePath: "archive.xcarchive",
+          settings: {
+            method: "DEBUGGING",
+            signingStyle: "AUTOMATIC",
+            uploadSymbols: false,
+            manageAppVersionAndBuildNumber: false,
+            testFlightInternalTestingOnly: false,
+          },
+        },
+        10_000,
+        signal,
+        noLog,
+      ),
+    ).resolves.toMatchObject({ exitCode: 0 });
+    const lines = (await readFile(invocations, "utf8")).trim().split("\n");
+    expect(lines.map((line) => line.split("|")[0])).toEqual(
+      expect.arrayContaining([
+        "simctl",
+        "devicectl",
+        "xcresulttool",
+        "xcodebuild",
+      ]),
+    );
+    expect(
+      lines.every((line) => line.endsWith(`|${first}/Contents/Developer`)),
+    ).toBe(true);
   });
 });
 

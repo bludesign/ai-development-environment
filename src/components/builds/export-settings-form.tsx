@@ -9,7 +9,14 @@ import {
 } from "@ai-development-environment/agent-contract/builds";
 import { Plus, RefreshCw, ScanSearch, Trash2 } from "lucide-react";
 import { useLocale, useTranslations } from "next-intl";
-import { useCallback, useEffect, useId, useMemo, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 
 import { SearchableSelect } from "@/components/common/searchable-select";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -171,6 +178,13 @@ export function ExportSettingsForm({
       })),
   );
   const [requirementsParsed, setRequirementsParsed] = useState(false);
+  const active = useRef(true);
+  useEffect(() => {
+    active.current = true;
+    return () => {
+      active.current = false;
+    };
+  }, []);
   const [parsingRequirements, setParsingRequirements] = useState(false);
   const [requirementsError, setRequirementsError] = useState<string | null>(
     null,
@@ -468,6 +482,8 @@ export function ExportSettingsForm({
     setRequirementsError(null);
     try {
       const parsed = await onParseSigningRequirements();
+      // A different platform, source, or Xcode may now own the parent form.
+      if (!active.current) return;
       const parsedBundleIds = new Set(
         parsed.map((requirement) => requirement.bundleId),
       );

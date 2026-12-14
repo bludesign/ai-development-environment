@@ -1,5 +1,6 @@
 "use client";
 
+import { IOS_XCODES_INSPECT_JOB_KIND } from "@ai-development-environment/agent-contract/builds";
 import {
   useBreadcrumbLabel,
   useBreadcrumbFallback,
@@ -28,6 +29,7 @@ import type { PublicOrigin } from "@/lib/public-origin";
 import { ConfigurationIcon } from "./configuration-icon";
 import { AndroidBuildConfigurationDialog } from "./android-project-section";
 import { BuildConfigurationDialog } from "./ios-project-section";
+import { xcodeChoice } from "./xcode-picker";
 import { BuildsPage } from "./builds-page";
 import {
   configurationPlatforms,
@@ -56,6 +58,7 @@ type Checkout = {
   codebaseId: string;
   worktreeId: string;
   label: string;
+  supportsXcodes: boolean;
 };
 
 export function BuildConfigurations() {
@@ -233,6 +236,9 @@ export function BuildConfigurationDetail({
                       {
                         codebaseId: group.codebase.id,
                         worktreeId: tree.id,
+                        supportsXcodes: agent.capabilities.includes(
+                          IOS_XCODES_INSPECT_JOB_KIND,
+                        ),
                         label: `${agent.name} · ${tree.branch ?? tree.folder}`,
                       },
                     ]
@@ -358,6 +364,13 @@ export function BuildConfigurationDetail({
                 {t(`actions.${configuration.defaultAction}`)}
               </div>
               <div>
+                <p className="text-sm text-muted-foreground">{t("xcode")}</p>
+                <p className="break-all text-sm">
+                  {xcodeChoice(configuration.advancedSettings) ??
+                    t("xcodeAgentDefault")}
+                </p>
+              </div>
+              <div>
                 <p className="text-sm text-muted-foreground">
                   {t("parseCheckout")}
                 </p>
@@ -385,24 +398,36 @@ export function BuildConfigurationDetail({
                 <p className="text-sm text-muted-foreground">
                   {t("buildPlatforms")}
                 </p>
-                {configurationPlatforms(configuration).map(({ platform }) => {
-                  const settings = settingsForPlatform(configuration, platform);
-                  return (
-                    <div
-                      className="rounded-lg border p-3 text-sm"
-                      key={platform}
-                    >
-                      <p className="font-medium">{platformLabel(platform)}</p>
-                      <p>
-                        {settings.scheme} · {settings.buildConfiguration} ·{" "}
-                        {t(`actions.${settings.defaultAction}`)}
-                      </p>
-                      <p className="break-all font-mono text-xs text-muted-foreground">
-                        {settings.source.relativePath}
-                      </p>
-                    </div>
-                  );
-                })}
+                {configurationPlatforms(configuration).map(
+                  ({ platform, advancedSettings }) => {
+                    const settings = settingsForPlatform(
+                      configuration,
+                      platform,
+                    );
+                    return (
+                      <div
+                        className="rounded-lg border p-3 text-sm"
+                        key={platform}
+                      >
+                        <p className="font-medium">{platformLabel(platform)}</p>
+                        <p>
+                          {settings.scheme} · {settings.buildConfiguration} ·{" "}
+                          {t(`actions.${settings.defaultAction}`)}
+                        </p>
+                        <p className="break-all font-mono text-xs text-muted-foreground">
+                          {settings.source.relativePath}
+                        </p>
+                        {xcodeChoice(advancedSettings) !== undefined && (
+                          <p className="break-all text-xs text-muted-foreground">
+                            {t("xcode")} ·{" "}
+                            {xcodeChoice(advancedSettings) ??
+                              t("xcodeAgentDefault")}
+                          </p>
+                        )}
+                      </div>
+                    );
+                  },
+                )}
               </div>
               <details className="sm:col-span-2">
                 <summary>{t("advancedSettings")}</summary>
@@ -425,6 +450,7 @@ export function BuildConfigurationDetail({
             <BuildConfigurationDialog
               codebaseId={checkout.codebaseId}
               worktreeId={checkout.worktreeId}
+              supportsXcodes={checkout.supportsXcodes}
               configuration={configuration}
               open={editing}
               onOpenChange={setEditing}

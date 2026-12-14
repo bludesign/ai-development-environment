@@ -21,6 +21,9 @@ import {
   IOS_REMOTE_DEPLOY_JOB_KIND,
   IOS_RUN_DESTINATIONS_JOB_KIND,
   IOS_SOURCE_PARSE_JOB_KIND,
+  IOS_XCODES_INSPECT_JOB_KIND,
+  IOS_EXPORT_JOB_KIND,
+  IOS_COVERAGE_REPORT_JOB_KIND,
   XCODE_MULTIPLATFORM_BUILD_CAPABILITY,
   parseAndroidBuildPayload,
   parseBuildJobPayload,
@@ -140,6 +143,351 @@ function control(
     cancelJob,
   } as unknown as AgentControlService;
 }
+
+describe("Xcode selection", () => {
+  const bundle = "/Applications/Xcode Beta.app";
+  const developerDir = bundle + "/Contents/Developer";
+  const identity = {
+    version: "27.3",
+    buildNumber: "27C47",
+    developerDir,
+  };
+  const xcode = { ...identity, isDefault: false };
+  const request = {
+    worktreeId: "worktree-1",
+    configurationId: "configuration-1",
+    requestId: "req-1",
+  };
+  function setup() {
+    const tree = worktree();
+    tree.codebase.agent.capabilitiesJson = JSON.stringify([
+      IOS_XCODES_INSPECT_JOB_KIND,
+      IOS_SOURCE_PARSE_JOB_KIND,
+      IOS_DESTINATIONS_JOB_KIND,
+      IOS_BUILD_JOB_KIND,
+      IOS_EXPORT_JOB_KIND,
+      IOS_COVERAGE_REPORT_JOB_KIND,
+      XCODE_MULTIPLATFORM_BUILD_CAPABILITY,
+    ]);
+    const saved = {
+      ...configuration(),
+      advancedSettingsJson: JSON.stringify({ xcodeDeveloperDir: developerDir }),
+      platformConfigurationsJson: JSON.stringify([
+        { platform: "IOS" },
+        { platform: "TVOS", advancedSettings: { xcodeDeveloperDir: null } },
+      ]),
+    };
+    const db = {
+      worktree: { findUnique: vi.fn().mockResolvedValue(tree) },
+      buildConfiguration: { findUnique: vi.fn().mockResolvedValue(saved) },
+      agentJob: { deleteMany: vi.fn() },
+      buildSourceObservation: {
+        findUnique: vi.fn().mockResolvedValue(null),
+        upsert: vi.fn(),
+        update: vi.fn(async ({ data }) => data),
+      },
+      build: {
+        findUnique: vi.fn().mockResolvedValue(null),
+        create: vi.fn(),
+        update: vi.fn(),
+        findUniqueOrThrow: vi.fn().mockResolvedValue({ id: "build-1" }),
+      },
+      codebaseRepositoryBuildScript: {
+        findMany: vi.fn().mockResolvedValue([]),
+      },
+    };
+    getPrismaClient.mockResolvedValue(db);
+    const queue = vi.fn().mockResolvedValue({ id: "job-1" });
+    const service = new BuildsService(
+      Object.assign(control(queue), {
+        getJob: vi.fn().mockResolvedValue({
+          status: "SUCCEEDED",
+          resultJson: JSON.stringify({
+            xcodes: [xcode],
+            xcode: identity,
+            schemes: ["App"],
+            configurations: ["Debug"],
+            destinations: [destination],
+          }),
+        }),
+      }),
+    );
+    return { db, saved, tree, service, queue };
+  }
+
+  test("discovers installations on the worktree's agent and removes its system job", async () => {
+    const { service, queue, db } = setup();
+    expect(
+      await service.discoverXcodes(request.worktreeId, request.requestId),
+    ).toEqual([xcode]);
+    expect(queue).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: IOS_XCODES_INSPECT_JOB_KIND,
+        agentId: "agent-1",
+        worktreeId: "worktree-1",
+        visibility: "SYSTEM",
+      }),
+    );
+    expect(db.agentJob.deleteMany).toHaveBeenCalledOnce();
+  });
+
+  test("keeps pinned source observations and destination inspections separate from agent defaults", async () => {
+    const { service, queue, db } = setup();
+    await service.reparse(
+      request.configurationId,
+      request.worktreeId,
+      request.requestId,
+    );
+    expect(
+      db.buildSourceObservation.upsert.mock.calls[0]![0].create.scopeKey,
+    ).toMatch(/^worktree:worktree-1:xcode:/);
+    await service.inspectSource({
+      ...request,
+      sourceKind: "PROJECT",
+      sourcePath: "Demo.xcodeproj",
+      xcodeDeveloperDir: bundle,
+    });
+    await service.destinations(request);
+    await service.destinations({ ...request, xcodeDeveloperDir: null });
+    await service.destinations({ ...request, platform: "TVOS" });
+    expect(
+      queue.mock.calls.map(([job]) => job.payload.xcodeDeveloperDir),
+    ).toEqual([developerDir, developerDir, developerDir, undefined, undefined]);
+    expect(queue.mock.calls[2]![0].idempotencyKey).not.toEqual(
+      queue.mock.calls[3]![0].idempotencyKey,
+    );
+  });
+
+  test("rejects silent fallback on old agents while allowing an explicit reset", async () => {
+    const { service, queue, tree } = setup();
+    tree.codebase.agent.capabilitiesJson =
+      worktree().codebase.agent.capabilitiesJson;
+    await expect(service.discoverXcodes("worktree-1", "req")).rejects.toThrow(
+      "Update the build agent",
+    );
+    await expect(service.destinations(request)).rejects.toThrow(
+      "Update the build agent",
+    );
+    await expect(
+      service.startBuild({ ...request, destination }),
+    ).rejects.toThrow("Update the build agent");
+    expect(queue).not.toHaveBeenCalled();
+    await service.startBuild({
+      ...request,
+      destination,
+      advancedSettings: { xcodeDeveloperDir: null },
+    });
+    expect(
+      queue.mock.calls[0]![0].payload.advancedSettings.xcodeDeveloperDir,
+    ).toBeNull();
+  });
+
+  test("two configurations of the same source each show their own Xcode observation", async () => {
+    const { service, db, tree, saved } = setup();
+    await service.reparse(
+      request.configurationId,
+      request.worktreeId,
+      request.requestId,
+    );
+    const pinned = db.buildSourceObservation.upsert.mock.calls[0]![0].create;
+    const unpinned = {
+      ...pinned,
+      id: "unpinned",
+      scopeKey: "worktree:worktree-1",
+    };
+    const source = { ...saved.source, observations: [unpinned, pinned] };
+    Object.assign(db, {
+      codebase: { findUnique: vi.fn().mockResolvedValue(tree.codebase) },
+      codebaseProject: {
+        findUnique: vi.fn().mockResolvedValue({
+          configurations: [
+            { ...saved, source },
+            { ...configuration(), id: "default", source },
+          ],
+        }),
+      },
+    });
+    const project = await service.project(tree.codebaseId);
+    expect(
+      project?.configurations.map((item) => item.source.observations),
+    ).toEqual([[pinned], [unpinned]]);
+  });
+
+  function setupPriorBuild(recorded?: typeof identity) {
+    const { service, db, queue } = setup();
+    db.build.findUnique.mockResolvedValueOnce(null).mockResolvedValueOnce({
+      id: "prior",
+      status: "SUCCEEDED",
+      action: "BUILD_FOR_TESTING",
+      agentId: "agent-1",
+      worktreeId: request.worktreeId,
+      configurationId: request.configurationId,
+      destinationType: destination.type,
+      destinationJson: JSON.stringify(destination),
+      artifacts: [],
+      artifactDirectory: "/agent/builds/prior",
+      snapshotJson: JSON.stringify({
+        xcode: recorded,
+        configuration: { advancedSettings: { xcodeDeveloperDir: null } },
+      }),
+    });
+    return { service, db, queue };
+  }
+
+  test("retains the path check for legacy test products without a recorded toolchain", async () => {
+    const { service, db } = setupPriorBuild();
+    await expect(
+      service.startBuild({
+        ...request,
+        destination,
+        action: "TEST_WITHOUT_BUILDING",
+        advancedSettings: { priorBuildForTestingId: "prior" },
+      }),
+    ).rejects.toThrow("same Xcode");
+    expect(db.build.create).not.toHaveBeenCalled();
+  });
+
+  test.each([
+    { ...identity, developerDir: "/Applications/Older.app/Contents/Developer" },
+    { ...identity, buildNumber: "27C46" },
+  ])(
+    "rejects test products if the default installation or its build changed from %j",
+    async (previous) => {
+      const { service, db, queue } = setupPriorBuild(previous);
+      await expect(
+        service.startBuild({
+          ...request,
+          destination,
+          action: "TEST_WITHOUT_BUILDING",
+          advancedSettings: {
+            priorBuildForTestingId: "prior",
+            xcodeDeveloperDir: null,
+          },
+        }),
+      ).rejects.toThrow("same Xcode");
+      expect(queue).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          kind: IOS_XCODES_INSPECT_JOB_KIND,
+          payload: expect.objectContaining({ xcodeDeveloperDir: null }),
+        }),
+      );
+      expect(db.build.create).not.toHaveBeenCalled();
+    },
+  );
+
+  test.each([developerDir, "/Applications/Alias.app/Contents/Developer"])(
+    "allows an explicit pin to the original default via %s and sends its identity for rechecking",
+    async (xcodeDeveloperDir) => {
+      const { service, queue } = setupPriorBuild(identity);
+      await service.startBuild({
+        ...request,
+        destination,
+        action: "TEST_WITHOUT_BUILDING",
+        advancedSettings: {
+          priorBuildForTestingId: "prior",
+          xcodeDeveloperDir,
+        },
+      });
+      expect(queue.mock.calls[0]![0]).toMatchObject({
+        kind: IOS_XCODES_INSPECT_JOB_KIND,
+        payload: { xcodeDeveloperDir },
+      });
+      const job = queue.mock.calls[1]![0];
+      expect(job.kind).toBe(IOS_BUILD_JOB_KIND);
+      expect(parseBuildJobPayload(job.payload)).toMatchObject({
+        priorXcode: identity,
+        advancedSettings: { xcodeDeveloperDir },
+      });
+    },
+  );
+
+  test("captures one-time selections without modifying the saved configuration", async () => {
+    const { service, queue, db, saved } = setup();
+    const path = "/Applications/Xcode.app/Contents/Developer";
+    await service.startBuild({
+      ...request,
+      destination,
+      advancedSettings: { xcodeDeveloperDir: path },
+    });
+    await service.startBuild({ ...request, requestId: "req-2", destination });
+    expect(
+      queue.mock.calls.map(
+        ([job]) => job.payload.advancedSettings.xcodeDeveloperDir,
+      ),
+    ).toEqual([path, developerDir]);
+    expect(
+      db.build.create.mock.calls.map(
+        ([{ data }]) =>
+          JSON.parse(data.snapshotJson).configuration.advancedSettings
+            .xcodeDeveloperDir,
+      ),
+    ).toEqual([path, developerDir]);
+    expect(db.build.create.mock.calls[1]![0].data.commandSummary).toContain(
+      `DEVELOPER_DIR='${developerDir}' xcrun`,
+    );
+    expect(JSON.parse(saved.advancedSettingsJson).xcodeDeveloperDir).toBe(
+      developerDir,
+    );
+  });
+
+  test("generates reports and exports with the archived selection", async () => {
+    const { db, service, tree, queue } = setup();
+    db.build.findUnique.mockResolvedValue({
+      id: "build-1",
+      worktree: tree,
+      codebaseId: tree.codebaseId,
+      agentId: tree.codebase.agentId,
+      agent: tree.codebase.agent,
+      status: "SUCCEEDED",
+      destinationJson: JSON.stringify(destination),
+      snapshotJson: JSON.stringify({
+        configuration: {
+          advancedSettings: { xcodeDeveloperDir: developerDir },
+        },
+      }),
+      artifacts: [
+        { kind: "ARCHIVE", relativePath: "archive.xcarchive" },
+        { kind: "RESULT_BUNDLE" },
+      ],
+    });
+    const row = { id: "row-1" };
+    Object.assign(db, {
+      buildExport: {
+        findUnique: vi.fn(),
+        create: vi.fn().mockResolvedValue(row),
+        update: vi.fn(),
+      },
+      buildReport: {
+        findUnique: vi.fn(),
+        upsert: vi.fn().mockResolvedValue(row),
+        findUniqueOrThrow: vi.fn(),
+      },
+    });
+    await service.exportArchive({
+      buildId: "build-1",
+      requestId: "export",
+      settings: {
+        method: "APP_STORE_CONNECT",
+        signingStyle: "AUTOMATIC",
+        teamId: null,
+        signingCertificate: null,
+        uploadSymbols: true,
+        manageAppVersionAndBuildNumber: false,
+        testFlightInternalTestingOnly: false,
+      },
+    });
+    await service.generateReport("build-1", "CODE_COVERAGE", "report");
+    expect(
+      queue.mock.calls.map(([job]) => [
+        job.kind,
+        job.payload.xcodeDeveloperDir,
+      ]),
+    ).toEqual([
+      [IOS_EXPORT_JOB_KIND, developerDir],
+      [IOS_COVERAGE_REPORT_JOB_KIND, developerDir],
+    ]);
+  });
+});
 
 describe("BuildsService", () => {
   beforeEach(() => {
@@ -573,6 +921,7 @@ describe("BuildsService", () => {
               id: "configuration-snapshot",
               advancedSettings: {
                 testPlan: "Integration",
+                xcodeDeveloperDir: "/Applications/Xcode.app/Contents/Developer",
                 enableCodeCoverage: true,
               },
             },
@@ -597,6 +946,7 @@ describe("BuildsService", () => {
       action: "TEST",
       advancedSettings: {
         testPlan: "Integration",
+        xcodeDeveloperDir: "/Applications/Xcode.app/Contents/Developer",
         enableCodeCoverage: true,
       },
       exportWhenComplete: false,
@@ -1104,7 +1454,12 @@ describe("BuildsService", () => {
     });
   });
 
-  test("reconciles hook results and code state at completion without live progress reports", async () => {
+  test("reconciles the resolved Xcode, hook results and code state at completion without live progress reports", async () => {
+    const xcode = {
+      version: "27.2",
+      buildNumber: "27B52",
+      developerDir: "/Applications/Xcode.app/Contents/Developer",
+    };
     let completeBuild:
       | ((job: {
           id: string;
@@ -1171,6 +1526,7 @@ describe("BuildsService", () => {
       id: "job-1",
       status: "SUCCEEDED",
       resultJson: JSON.stringify({
+        xcode,
         sourceStateHash: "state-before-hooks",
         finalStateHash: "state-after-post-hooks",
         codeStateObservedAt: "2026-07-18T20:00:00.000Z",
@@ -1192,6 +1548,7 @@ describe("BuildsService", () => {
     storedSnapshot.snapshotJson =
       buildUpdate.mock.calls[0][0].data.snapshotJson;
     expect(JSON.parse(storedSnapshot.snapshotJson)).toEqual({
+      xcode,
       warnings: [
         "Process ownership could not be verified",
         "Process inspection timed out; result preserved",

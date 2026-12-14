@@ -602,16 +602,33 @@ test.describe("app screenshots", () => {
           ).toBeEnabled();
         }
       }
-      if (route.buildWorkflow === "start" || route.buildWorkflow === "custom") {
+      if (
+        route.buildWorkflow === "start" ||
+        route.buildWorkflow === "start-xcode" ||
+        route.buildWorkflow === "custom"
+      ) {
         await page
           .getByRole("button", { name: "Build", exact: true })
           .first()
           .click();
-        await page.getByRole("dialog").waitFor();
-        await page
-          .getByText("App Store Release", { exact: true })
-          .last()
-          .waitFor();
+        const dialog = page.getByRole("dialog", {
+          name: "Start Build",
+          exact: true,
+        });
+        const xcode = dialog.getByRole("combobox", {
+          name: "Xcode",
+          exact: true,
+        });
+        await expect(xcode).toContainText("Xcode 27.2 (27B52)");
+        await expect(
+          dialog.getByRole("button", { name: "Start Build", exact: true }),
+        ).toBeEnabled();
+        if (route.buildWorkflow === "start-xcode") {
+          await xcode.click();
+          await expect(
+            page.getByRole("option", { name: /Xcode 27\.3 \(27C47\)/ }),
+          ).toBeVisible();
+        }
         if (route.buildWorkflow === "custom") {
           await page.getByRole("button", { name: /Custom/ }).click();
           await page

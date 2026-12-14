@@ -319,6 +319,40 @@ test("install is accessible on desktop and does not open its build row", async (
   await expect(page).toHaveURL(/\/en\/dashboard\/builds$/);
 });
 
+test("switches Xcode for a build and refreshes its destinations with the selected path", async ({
+  page,
+}) => {
+  await stubWorktreeAgent(page);
+  await page.goto(`/en/dashboard/worktrees/${ids.worktrees.iosMain}`);
+  await page
+    .getByRole("button", { name: "Build", exact: true })
+    .first()
+    .click();
+  const dialog = page.getByRole("dialog", { name: "Start Build", exact: true });
+  const picker = dialog.getByRole("combobox", { name: "Xcode", exact: true });
+  await expect(picker).toContainText("Xcode 27.2");
+  await picker.click();
+  const selected = "/Applications/Xcode-27.3-RC.app/Contents/Developer";
+  const destinations = page.waitForRequest((request) => {
+    if (request.method() !== "POST" || !request.url().endsWith("/api/graphql"))
+      return false;
+    const { query, variables } = request.postDataJSON();
+    return (
+      query.includes("inspectBuildDestinations(") &&
+      variables?.input?.xcodeDeveloperDir === selected
+    );
+  });
+  await page.getByRole("option", { name: /Xcode 27\.3 \(27C47\)/ }).click();
+  await destinations;
+  await expect(picker).toContainText(selected);
+  await expect(
+    dialog.getByRole("button", { name: "Start Build", exact: true }),
+  ).toBeEnabled();
+  await picker.click();
+  await page.getByRole("option", { name: /Use configuration/ }).click();
+  await expect(picker).toContainText("Xcode 27.2");
+});
+
 test("custom build editor keeps the configuration selector available", async ({
   page,
 }) => {

@@ -159,7 +159,10 @@ export function settingsForPlatform(
       entry.sourceKind ||
       entry.sourcePath ||
       entry.scheme ||
-      entry.buildConfiguration
+      entry.buildConfiguration ||
+      (entry.advancedSettings?.xcodeDeveloperDir !== undefined &&
+        entry.advancedSettings.xcodeDeveloperDir !==
+          configuration.advancedSettings?.xcodeDeveloperDir)
         ? null
         : configuration.observation,
   };

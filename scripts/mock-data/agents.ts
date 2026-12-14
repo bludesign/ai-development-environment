@@ -59,6 +59,7 @@ const AGENT_CAPABILITIES = [
   "skills.apply",
   "ios.build",
   "ios.build.run",
+  "ios.xcodes.inspect",
   "ios.source.discover",
   "ios.source.parse",
   "ios.destinations.inspect",

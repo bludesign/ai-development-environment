@@ -5,6 +5,8 @@ import {
   ANDROID_BUILD_JOB_KIND,
   IOS_ARTIFACT_DOWNLOAD_JOB_KIND,
   IOS_BUILD_JOB_KIND,
+  IOS_DESTINATIONS_JOB_KIND,
+  IOS_XCODES_INSPECT_JOB_KIND,
 } from "@ai-development-environment/agent-contract/builds";
 import { CODEBASE_BRANCHES_DELETE_JOB_KIND } from "@ai-development-environment/agent-contract/codebases";
 import {
@@ -738,6 +740,50 @@ describe("AgentControlService protected cancellation", () => {
 describe("AgentControlService.claimJob", () => {
   beforeEach(() => vi.clearAllMocks());
 
+  test.each([IOS_BUILD_JOB_KIND, IOS_DESTINATIONS_JOB_KIND])(
+    "leaves a %s pin alone if another agent claim won the race",
+    async (kind) => {
+      const pin = {
+        xcodeDeveloperDir: "/Applications/Xcode.app/Contents/Developer",
+      };
+      const queued = {
+        ...persistedJob("QUEUED"),
+        kind,
+        payloadJson: JSON.stringify(
+          kind === IOS_BUILD_JOB_KIND ? { advancedSettings: pin } : pin,
+        ),
+      };
+      const update = vi.fn();
+      getPrismaClient.mockResolvedValue({
+        derivedDataCleanupLease: { deleteMany: vi.fn() },
+        agent: {
+          findUnique: vi
+            .fn()
+            .mockResolvedValue({ capabilitiesJson: JSON.stringify([kind]) }),
+        },
+        agentJob: {
+          findUnique: vi
+            .fn()
+            .mockResolvedValueOnce(queued)
+            .mockResolvedValueOnce({
+              ...queued,
+              status: "RUNNING",
+              executionToken: "owner",
+            }),
+          update,
+        },
+      });
+      const service = new AgentControlService();
+      const project = vi.fn();
+      service.registerCompletionHandler(kind, project);
+      await expect(
+        service.claimJob(queued.agentId, queued.id, "other"),
+      ).rejects.toThrow("RUNNING");
+      expect(update).not.toHaveBeenCalled();
+      expect(project).not.toHaveBeenCalled();
+    },
+  );
+
   test("does not expire a cleanup lease after it is linked to a job", async () => {
     const deleteMany = vi.fn().mockResolvedValue({ count: 0 });
     getPrismaClient.mockResolvedValue({
@@ -1162,6 +1208,23 @@ describe("pipeline repair job dispatch", () => {
 });
 
 describe("agent job validation", () => {
+  test("checks Xcode paths when resolving an installation", () => {
+    const input = {
+      codebaseId: "codebase",
+      worktreeId: "worktree",
+      folder: "/repo",
+      gitDirectory: "/repo/.git",
+      expectedOrigin: "github.com/example/repo",
+    };
+    expect(() => validateJob(IOS_XCODES_INSPECT_JOB_KIND, input)).not.toThrow();
+    expect(() =>
+      validateJob(IOS_XCODES_INSPECT_JOB_KIND, {
+        ...input,
+        xcodeDeveloperDir: "Xcode.app",
+      }),
+    ).toThrow("Xcode path");
+  });
+
   test("validates coverage import payloads", () => {
     expect(SUPPORTED_AGENT_JOBS).toContain("coverage.import");
     expect(() =>

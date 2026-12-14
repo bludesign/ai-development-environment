@@ -36,6 +36,24 @@ vi.mock("@/i18n/navigation", () => ({
 const request = vi.mocked(controlPlaneRequest);
 type DestinationResponse = { inspectBuildDestinations: BuildDestination[] };
 
+const otherXcode = {
+  version: "27.1",
+  buildNumber: "27B1",
+  developerDir: "/Applications/Xcode Beta.app/Contents/Developer",
+  isDefault: false,
+};
+const defaultXcode = {
+  version: "26.3",
+  buildNumber: "26C1",
+  developerDir: "/Applications/Xcode.app/Contents/Developer",
+  isDefault: true,
+};
+
+async function chooseXcode(name: RegExp) {
+  fireEvent.click(await screen.findByRole("combobox", { name: "Xcode" }));
+  fireEvent.click(await screen.findByRole("option", { name }));
+}
+
 const liveDestination: BuildDestination = {
   type: "SIMULATOR",
   id: "SIM-1",
@@ -46,6 +64,7 @@ const liveDestination: BuildDestination = {
 };
 
 let urlSettings = serverUrlFixture;
+let agentCapabilities: string[];
 const now = new Date().toISOString();
 const observation = {
   id: "observation-1",
@@ -64,6 +83,7 @@ const observation = {
 
 beforeEach(() => {
   urlSettings = serverUrlFixture;
+  agentCapabilities = [];
   Element.prototype.hasPointerCapture = vi.fn(() => false);
   Element.prototype.setPointerCapture = vi.fn();
   Element.prototype.releasePointerCapture = vi.fn();
@@ -87,6 +107,7 @@ beforeEach(() => {
             id: "agent-1",
             name: "Build Mac",
             hostname: "build-mac.local",
+            capabilities: agentCapabilities,
           },
         },
         iosAppProject: {
@@ -131,6 +152,14 @@ beforeEach(() => {
     }
     if (operation.includes("query StartBuildPriorBuilds")) {
       return { builds: { items: [] } } as never;
+    }
+    if (operation.includes("mutation DiscoverBuildXcodes")) {
+      return { discoverBuildXcodes: [defaultXcode, otherXcode] } as never;
+    }
+    if (operation.includes("mutation InspectStartBuildPlatformSource")) {
+      return {
+        inspectBuildSource: { ...observation, schemes: ["App", "TVApp"] },
+      } as never;
     }
     if (operation.includes("mutation ReparseStartBuild")) {
       return { reparseBuildConfiguration: observation } as never;
@@ -272,6 +301,270 @@ afterEach(() => {
 });
 
 describe("StartBuildDialog", () => {
+  test("matches previous test products by resolved installation and Apple build, including manual aliases", async () => {
+    const fallback = request.getMockImplementation()!;
+    agentCapabilities = ["ios.xcodes.inspect"];
+    request.mockImplementation(async (query, variables) => {
+      if (query.includes("query StartBuildProject")) {
+        const result = (await fallback(query, variables)) as {
+          iosAppProject: IosAppProject;
+        };
+        result.iosAppProject.configurations[0]!.defaultAction =
+          "TEST_WITHOUT_BUILDING";
+        return result as never;
+      }
+      if (query.includes("query StartBuildPriorBuilds")) {
+        return {
+          builds: {
+            items: [
+              { ...defaultXcode, buildNumber: "26C0" },
+              otherXcode,
+              defaultXcode,
+            ].map((xcode, index) => ({
+              id: `prior-${index}`,
+              action: "BUILD_FOR_TESTING",
+              createdAt: now,
+              destinationType: "SIMULATOR",
+              snapshot: {
+                xcode,
+                configuration: {
+                  id: "configuration-1",
+                  advancedSettings: {
+                    xcodeDeveloperDir:
+                      index === 2 ? defaultXcode.developerDir : null,
+                  },
+                },
+              },
+            })),
+          },
+        } as never;
+      }
+      if (query.includes("mutation InspectStartBuildDestinations")) {
+        return { inspectBuildDestinations: [liveDestination] } as never;
+      }
+      if (query.includes("mutation ResolveBuildXcode")) {
+        return { resolveBuildXcode: otherXcode } as never;
+      }
+      return fallback(query, variables);
+    });
+    render(
+      <StartBuildButton codebaseId="codebase-1" worktreeId="worktree-1" />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Build" }));
+    expect(
+      await screen.findByText(/uses Build for Testing prior-2/),
+    ).toBeDefined();
+    await chooseXcode(/^Xcode 27\.1/);
+    expect(
+      await screen.findByText(/uses Build for Testing prior-1/),
+    ).toBeDefined();
+    await chooseXcode(/^Enter a path/);
+    fireEvent.change(
+      screen.getByRole("textbox", { name: "Xcode path on the build agent" }),
+      {
+        target: { value: "/Applications/Alias.app" },
+      },
+    );
+    expect(
+      await screen.findByText(/uses Build for Testing prior-1/),
+    ).toBeDefined();
+    expect(request).toHaveBeenCalledWith(
+      expect.stringContaining("mutation ResolveBuildXcode"),
+      {
+        worktreeId: "worktree-1",
+        xcodeDeveloperDir: "/Applications/Alias.app/Contents/Developer",
+      },
+    );
+  });
+
+  test("uses the selected Xcode for inspection, test products and submission, rejecting stale destination and source responses", async () => {
+    const fallback = request.getMockImplementation()!;
+    agentCapabilities = ["ios.xcodes.inspect"];
+    const slowDestinations = Promise.withResolvers<DestinationResponse>();
+    const slowInspection = Promise.withResolvers();
+    const savedPin = "/Applications/Saved.app/Contents/Developer";
+    request.mockImplementation(async (query, variables) => {
+      if (query.includes("query StartBuildProject")) {
+        const result = (await fallback(query, variables)) as {
+          iosAppProject: IosAppProject;
+        };
+        Object.assign(result.iosAppProject.configurations[0]!, {
+          advancedSettings: { xcodeDeveloperDir: savedPin },
+          defaultAction: "TEST_WITHOUT_BUILDING",
+        });
+        return result as never;
+      }
+      if (query.includes("query StartBuildPriorBuilds")) {
+        return {
+          builds: {
+            items: [
+              savedPin,
+              defaultXcode.developerDir,
+              otherXcode.developerDir,
+            ].map((xcodeDeveloperDir, index) => ({
+              id: `prior-${index}`,
+              action: "BUILD_FOR_TESTING",
+              createdAt: now,
+              destinationType: "SIMULATOR",
+              snapshot: {
+                configuration: {
+                  id: "configuration-1",
+                  advancedSettings: { xcodeDeveloperDir },
+                },
+              },
+            })),
+          },
+        } as never;
+      }
+      const input = variables?.input as { xcodeDeveloperDir?: string };
+      if (query.includes("mutation InspectStartBuildDestinations")) {
+        if (input.xcodeDeveloperDir === defaultXcode.developerDir)
+          return (await slowDestinations.promise) as never;
+        return {
+          inspectBuildDestinations: [
+            {
+              ...liveDestination,
+              name: input.xcodeDeveloperDir ? "Fresh device" : "Saved device",
+            },
+          ],
+        } as never;
+      }
+      if (
+        query.includes("mutation InspectStartBuildPlatformSource") &&
+        input.xcodeDeveloperDir === defaultXcode.developerDir
+      )
+        return (await slowInspection.promise) as never;
+      return fallback(query, variables);
+    });
+    render(
+      <StartBuildButton codebaseId="codebase-1" worktreeId="worktree-1" />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Build" }));
+    expect(
+      await screen.findByText(/wasn’t found during discovery/),
+    ).toBeDefined();
+    expect(
+      screen.getByRole("combobox", { name: "Xcode" }).textContent,
+    ).toContain(savedPin);
+    expect(request).toHaveBeenCalledWith(
+      expect.stringContaining("mutation DiscoverBuildXcodes"),
+      { worktreeId: "worktree-1", requestId: expect.any(String) },
+    );
+    expect(
+      await screen.findByText(/uses Build for Testing prior-0/),
+    ).toBeDefined();
+    await chooseXcode(/^Xcode 26\.3 \(26C1\)/);
+    await waitFor(() =>
+      expect(request).toHaveBeenCalledWith(
+        expect.stringContaining("mutation InspectStartBuildPlatformSource"),
+        {
+          input: expect.objectContaining({
+            xcodeDeveloperDir: defaultXcode.developerDir,
+          }),
+        },
+        expect.anything(),
+      ),
+    );
+    expect(
+      screen
+        .getByRole("button", { name: "Start Build" })
+        .hasAttribute("disabled"),
+    ).toBe(true);
+    await chooseXcode(/^Xcode 27\.1 \(27B1\)/);
+    const device = screen.getByRole("combobox", { name: "Device" });
+    await waitFor(() => expect(device.textContent).toContain("Fresh device"));
+    await act(async () => {
+      slowDestinations.resolve({
+        inspectBuildDestinations: [
+          { ...liveDestination, name: "Stale device" },
+        ],
+      });
+      slowInspection.reject(new Error("Stale inspection"));
+    });
+    expect(device.textContent).toContain("Fresh device");
+    expect(screen.queryByText("Stale inspection")).toBeNull();
+    expect(
+      screen.getByText(/uses Build for Testing prior-2/).textContent,
+    ).toContain(`DEVELOPER_DIR='${otherXcode.developerDir}' xcrun xcodebuild`);
+    expect(request).toHaveBeenCalledWith(
+      expect.stringContaining("mutation InspectStartBuildDestinations"),
+      {
+        input: expect.objectContaining({
+          xcodeDeveloperDir: otherXcode.developerDir,
+        }),
+      },
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Start Build" }));
+    await waitFor(() =>
+      expect(request).toHaveBeenCalledWith(
+        expect.stringContaining("mutation StartIosBuild"),
+        {
+          input: expect.objectContaining({
+            advancedSettings: expect.objectContaining({
+              xcodeDeveloperDir: otherXcode.developerDir,
+              priorBuildForTestingId: "prior-2",
+            }),
+          }),
+        },
+      ),
+    );
+    expect(
+      request.mock.calls.some(([query]) =>
+        query.includes("mutation ReparseStartBuild"),
+      ),
+    ).toBe(false);
+  });
+
+  test("requires an explicit agent default override to build a pinned configuration on a legacy agent", async () => {
+    const fallback = request.getMockImplementation()!;
+    request.mockImplementation(async (query, variables) => {
+      if (query.includes("query StartBuildProject")) {
+        const result = (await fallback(query, variables)) as {
+          iosAppProject: IosAppProject;
+        };
+        result.iosAppProject.configurations[0]!.advancedSettings = {
+          xcodeDeveloperDir: otherXcode.developerDir,
+        };
+        return result as never;
+      }
+      return fallback(query, variables);
+    });
+    render(
+      <StartBuildButton codebaseId="codebase-1" worktreeId="worktree-1" />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Build" }));
+    expect(
+      await screen.findByText(/Update the build agent to select/),
+    ).toBeDefined();
+    const start = screen.getByRole("button", { name: "Start Build" });
+    expect(start.hasAttribute("disabled")).toBe(true);
+    expect(
+      request.mock.calls.some(([query]) =>
+        query.includes("mutation DiscoverBuildXcodes"),
+      ),
+    ).toBe(false);
+    await chooseXcode(/^Agent default/);
+    await waitFor(() => expect(start.hasAttribute("disabled")).toBe(false));
+    expect(request).toHaveBeenCalledWith(
+      expect.stringContaining("mutation InspectStartBuildDestinations"),
+      {
+        input: expect.objectContaining({ xcodeDeveloperDir: null }),
+      },
+    );
+    fireEvent.click(start);
+    await waitFor(() =>
+      expect(request).toHaveBeenCalledWith(
+        expect.stringContaining("mutation StartIosBuild"),
+        {
+          input: expect.objectContaining({
+            advancedSettings: expect.objectContaining({
+              xcodeDeveloperDir: null,
+            }),
+          }),
+        },
+      ),
+    );
+  });
   test.each([
     {
       preferred: "PHYSICAL_DEVICE",
@@ -357,6 +650,7 @@ describe("StartBuildDialog", () => {
   test.each(["Cancel", "Use settings"])(
     "handles %s after reopening Custom without mixing saved settings",
     async (editorAction) => {
+      agentCapabilities = ["ios.xcodes.inspect"];
       const defaultImplementation = request.getMockImplementation()!;
       request.mockImplementation(async (query, variables) => {
         const operation = String(query);
@@ -377,6 +671,9 @@ describe("StartBuildDialog", () => {
             },
           });
           return data as never;
+        }
+        if (operation.includes("mutation DiscoverBuildXcodes")) {
+          throw new Error("No inventory");
         }
         if (operation.includes("mutation DiscoverBuildSources")) {
           return {
@@ -412,8 +709,22 @@ describe("StartBuildDialog", () => {
       const custom = screen.getByRole("button", { name: /^Custom / });
       fireEvent.click(custom);
       let editor = screen.getByRole("region", { name: "Custom build" });
+      expect(
+        await within(editor).findByText(/Couldn’t list Xcode installations/),
+      ).toBeDefined();
+      await chooseXcode(/^Enter a path/);
+      const path = within(editor).getByRole("textbox", {
+        name: "Xcode path on the build agent",
+      });
       const source = within(editor).getByRole("combobox", {
         name: "Xcode source",
+      });
+      fireEvent.change(path, {
+        target: { value: "/Library/Developer/CommandLineTools" },
+      });
+      expect(source.hasAttribute("disabled")).toBe(true);
+      fireEvent.change(path, {
+        target: { value: "/Applications/Xcode Beta.app" },
       });
       await waitFor(() => expect(source.hasAttribute("disabled")).toBe(false));
       fireEvent.click(source);
@@ -425,6 +736,15 @@ describe("StartBuildDialog", () => {
       });
       await waitFor(() =>
         expect(useSettings.hasAttribute("disabled")).toBe(false),
+      );
+      expect(request).toHaveBeenCalledWith(
+        expect.stringContaining("mutation InspectBuildSource"),
+        {
+          input: expect.objectContaining({
+            xcodeDeveloperDir: otherXcode.developerDir,
+          }),
+        },
+        expect.anything(),
       );
       fireEvent.click(useSettings);
 
@@ -472,6 +792,7 @@ describe("StartBuildDialog", () => {
                     action: "BUILD",
                     exportWhenComplete: false,
                     advancedSettings: expect.objectContaining({
+                      xcodeDeveloperDir: otherXcode.developerDir,
                       buildSettingOverrides: {},
                     }),
                     exportSettings: null,
@@ -907,7 +1228,7 @@ describe("StartBuildDialog", () => {
     ).toBe(false);
 
     fireEvent.click(await screen.findByText("Details"));
-    const action = within(dialog).getAllByRole("combobox")[1]!;
+    const action = within(dialog).getByRole("combobox", { name: "Action" });
     fireEvent.pointerDown(action, {
       button: 0,
       ctrlKey: false,
@@ -926,6 +1247,7 @@ describe("StartBuildDialog", () => {
   });
 
   test("parses signing requirements while keeping manual signing overrides available", async () => {
+    agentCapabilities = ["ios.xcodes.inspect"];
     render(
       <StartBuildButton codebaseId="codebase-1" worktreeId="worktree-1" />,
     );
@@ -938,6 +1260,7 @@ describe("StartBuildDialog", () => {
     expect(sourcePath.parentElement?.className).toContain("min-w-0");
     expect(sourcePath.getAttribute("title")).toBe("App.xcworkspace");
     expect(screen.getByText("Agent: Build Mac")).toBeDefined();
+    await chooseXcode(/^Xcode 27\.1 \(27B1\)/);
 
     const actionField = within(dialog).getByText("Action").parentElement!;
     const actionSelect = within(actionField).getByRole("combobox");
@@ -1034,6 +1357,7 @@ describe("StartBuildDialog", () => {
           input: expect.objectContaining({
             scheme: "App",
             configuration: "Debug",
+            xcodeDeveloperDir: otherXcode.developerDir,
           }),
         }),
         { timeoutMs: 350_000 },
@@ -1117,7 +1441,7 @@ describe("StartBuildDialog", () => {
 
     const dialog = screen.getByRole("dialog");
     fireEvent.click(await screen.findByText("Details"));
-    const action = within(dialog).getAllByRole("combobox")[1]!;
+    const action = within(dialog).getByRole("combobox", { name: "Action" });
     fireEvent.pointerDown(action, {
       button: 0,
       ctrlKey: false,
@@ -1130,6 +1454,7 @@ describe("StartBuildDialog", () => {
 
   test("replays the original batch after a transport failure and retries only rejected platforms after a response", async () => {
     const fallback = request.getMockImplementation()!;
+    agentCapabilities = ["ios.xcodes.inspect"];
     let submissions = 0;
     request.mockImplementation(async (query, variables) => {
       const operation = String(query);
@@ -1191,6 +1516,7 @@ describe("StartBuildDialog", () => {
     );
     fireEvent.click(screen.getByRole("button", { name: "Build" }));
     await screen.findByRole("combobox", { name: "Device" });
+    await chooseXcode(/^Xcode 27\.1/);
     await waitFor(() =>
       expect(
         screen
@@ -1199,6 +1525,7 @@ describe("StartBuildDialog", () => {
       ).toBe(false),
     );
     fireEvent.click(screen.getByRole("checkbox", { name: "tvOS" }));
+    await chooseXcode(/^Agent default/);
     const startBoth = await screen.findByRole("button", {
       name: "Start 2 Builds",
     });
@@ -1229,11 +1556,15 @@ describe("StartBuildDialog", () => {
       expect.objectContaining({
         platform: "IOS",
         action: "BUILD",
+        advancedSettings: expect.objectContaining({
+          xcodeDeveloperDir: otherXcode.developerDir,
+        }),
         destination: expect.objectContaining({ type: "SIMULATOR" }),
       }),
       expect.objectContaining({
         platform: "TVOS",
         action: "ARCHIVE",
+        advancedSettings: expect.objectContaining({ xcodeDeveloperDir: null }),
         destination: expect.objectContaining({
           platformId: "TVOS",
           type: "PHYSICAL_DEVICE",
@@ -1465,7 +1796,7 @@ describe("StartBuildDialog", () => {
         .getAttribute("data-state"),
     ).toBe("checked");
 
-    const device = screen.getAllByRole("combobox")[0]!;
+    const device = screen.getByRole("combobox", { name: "Device" });
     fireEvent.pointerDown(device, {
       button: 0,
       ctrlKey: false,

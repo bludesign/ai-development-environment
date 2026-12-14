@@ -502,6 +502,62 @@ describe("durable worktree admission with real SQLite", () => {
       await prisma.operationHolder.count({ where: { state: "HELD" } }),
     ).toBe(0);
   });
+  const xcodeDeveloperDir = "/Applications/Xcode.app/Contents/Developer";
+  test.each([
+    {
+      kind: "ios.build.run",
+      payload: { advancedSettings: { xcodeDeveloperDir } },
+      token: "build-owner",
+    },
+    {
+      kind: "ios.build.run",
+      payload: {
+        advancedSettings: { xcodeDeveloperDir: null },
+        priorXcode: {
+          version: "26.0",
+          buildNumber: "17A324",
+          developerDir: xcodeDeveloperDir,
+        },
+      },
+      token: "test-owner",
+    },
+    {
+      kind: "ios.destinations.inspect",
+      payload: { xcodeDeveloperDir },
+      token: undefined,
+    },
+  ])(
+    "fails $kind and releases its reservation after an agent downgrade ($token)",
+    async ({ kind, payload, token }) => {
+      const service = new AgentControlService();
+      const project = vi.fn();
+      service.registerCompletionHandler(kind, project);
+      await enqueue("pinned", "a", kind === "ios.build.run" ? "BUILD" : "READ");
+      await prisma.agentJob.update({
+        where: { id: "pinned" },
+        data: { kind, payloadJson: JSON.stringify(payload) },
+      });
+      await enqueue("next", "a", "WRITE");
+
+      await expect(service.claimJob("agent", "pinned", token)).rejects.toThrow(
+        "selected Xcode",
+      );
+      const job = await prisma.agentJob.findUniqueOrThrow({
+        where: { id: "pinned" },
+      });
+      expect(job).toMatchObject({
+        status: "FAILED",
+        error: expect.stringContaining("selected Xcode"),
+        finishedAt: expect.any(Date),
+        executionToken: null,
+      });
+      expect(project).toHaveBeenCalledExactlyOnceWith(job);
+      await expect(
+        service.claimJob("agent", "next", "next"),
+      ).resolves.toMatchObject({ status: "RUNNING" });
+    },
+  );
+
   test("fails a queued job whose source branch changed instead of granting a stale merge intent", async () => {
     await enqueue("stale-build", "a");
     await prisma.worktree.update({

@@ -1,6 +1,9 @@
 "use client";
 
-import type { BuildSigningRequirement } from "@ai-development-environment/agent-contract/builds";
+import {
+  IOS_XCODES_INSPECT_JOB_KIND,
+  type BuildSigningRequirement,
+} from "@ai-development-environment/agent-contract/builds";
 import { Hammer, Plus, RefreshCw, Settings2, Trash2 } from "lucide-react";
 import { useLocale, useTranslations } from "next-intl";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -62,6 +65,15 @@ import { BuildConfigurationIconPicker } from "./build-icon-picker";
 import { CollectDsymsSelect } from "./collect-dsyms-select";
 import { ConfigurationIcon } from "./configuration-icon";
 import {
+  XcodePicker,
+  type XcodeCatalog,
+  type XcodeChoice,
+  resolveXcode,
+  useBuildXcodes,
+  withoutXcode,
+  xcodeChoice,
+} from "./xcode-picker";
+import {
   DEFAULT_EXPORT_SETTINGS,
   ExportSettingsForm,
   exportSettingsForPlatform,
@@ -119,6 +131,7 @@ export function IosProjectSection({
   const [project, setProject] = useState<IosAppProject | null>(null);
   const [scripts, setScripts] = useState<BuildScript[]>([]);
   const [worktreeId, setWorktreeId] = useState<string | null>(null);
+  const [supportsXcodes, setSupportsXcodes] = useState(false);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -133,6 +146,7 @@ export function IosProjectSection({
         buildScripts: BuildScript[];
         worktreeOverview: {
           agents: Array<{
+            agent: { capabilities: string[] };
             codebases: Array<{
               codebase: { id: string };
               worktrees: Array<{ id: string; primary: boolean }>;
@@ -144,16 +158,24 @@ export function IosProjectSection({
           iosAppProject(codebaseId: $codebaseId) { ${PROJECT_FIELDS} }
           buildScripts { ${SCRIPT_FIELDS} }
           worktreeOverview(savedOnly: true) {
-            agents { codebases { codebase { id } worktrees { id primary } } }
+            agents { agent { capabilities } codebases { codebase { id } worktrees { id primary } } }
           }
         }`,
         { codebaseId: activeCodebaseId },
       );
       setProject(data.iosAppProject);
       setScripts(data.buildScripts);
-      const group = data.worktreeOverview.agents
-        .flatMap((agent) => agent.codebases)
-        .find((entry) => entry.codebase.id === activeCodebaseId);
+      const checkout = data.worktreeOverview.agents.find(({ codebases }) =>
+        codebases.some((entry) => entry.codebase.id === activeCodebaseId),
+      );
+      const group = checkout?.codebases.find(
+        (entry) => entry.codebase.id === activeCodebaseId,
+      );
+      setSupportsXcodes(
+        Boolean(
+          checkout?.agent?.capabilities.includes(IOS_XCODES_INSPECT_JOB_KIND),
+        ),
+      );
       setWorktreeId(
         group?.worktrees.find((worktree) => worktree.primary)?.id ??
           group?.worktrees[0]?.id ??
@@ -581,6 +603,7 @@ export function IosProjectSection({
         <BuildConfigurationDialog
           codebaseId={activeCodebaseId}
           configuration={editing}
+          supportsXcodes={supportsXcodes}
           onOpenChange={setConfigurationOpen}
           onSaved={load}
           open={configurationOpen}
@@ -601,6 +624,9 @@ export function BuildConfigurationDialog({
   onCustom,
   inline = false,
   platformEditor,
+  supportsXcodes = false,
+  xcodes,
+  sharedXcode,
 }: {
   codebaseId: string;
   worktreeId: string;
@@ -611,8 +637,26 @@ export function BuildConfigurationDialog({
   onCustom?: (configuration: BuildConfiguration) => void;
   inline?: boolean;
   platformEditor?: BuildPlatform;
+  supportsXcodes?: boolean;
+  xcodes?: XcodeCatalog;
+  sharedXcode?: XcodeChoice;
 }) {
   const t = useTranslations("builds");
+  const discovered = useBuildXcodes(worktreeId, supportsXcodes && !xcodes);
+  const catalog = xcodes ?? discovered;
+  const [xcode, setXcode] = useState(() =>
+    xcodeChoice(
+      platformEditor
+        ? configuration?.platformConfigurations?.find(
+            ({ platform }) => platform === platformEditor,
+          )?.advancedSettings
+        : configuration?.advancedSettings,
+    ),
+  );
+  const xcodeDeveloperDir = resolveXcode(xcode, sharedXcode);
+  const xcodeAvailable =
+    xcodeDeveloperDir !== undefined &&
+    (!xcodeDeveloperDir || catalog.status !== "unsupported");
   const [name, setName] = useState(configuration?.name ?? "");
   const [iconKey, setIconKey] = useState(configuration?.iconKey ?? null);
   const [sources, setSources] = useState<SourceCandidate[]>([]);
@@ -656,7 +700,7 @@ export function BuildConfigurationDialog({
     ...(configuration?.exportSettings ?? {}),
   } as ExportSettingsValue);
   const [advanced, setAdvanced] = useState(
-    JSON.stringify(configuration?.advancedSettings ?? {}, null, 2),
+    JSON.stringify(withoutXcode(configuration?.advancedSettings), null, 2),
   );
   const [parseTestResults, setParseTestResults] = useState(
     configuration?.advancedSettings?.parseTestResults !== false,
@@ -724,6 +768,7 @@ export function BuildConfigurationDialog({
     candidate: SourceCandidate,
     selectedScheme: string | undefined,
     selectedConfiguration: string,
+    selectedXcode: string | null,
     isCurrent: () => boolean,
   ) => {
     try {
@@ -744,6 +789,7 @@ export function BuildConfigurationDialog({
             worktreeId,
             sourceKind: candidate.kind,
             sourcePath: candidate.relativePath,
+            xcodeDeveloperDir: selectedXcode,
             scheme: selectedScheme || null,
             configuration:
               platformEditor && selectedScheme
@@ -791,13 +837,20 @@ export function BuildConfigurationDialog({
     candidate: SourceCandidate,
     selectedScheme?: string,
     selectedConfiguration = buildConfiguration,
+    selectedXcode = xcodeDeveloperDir,
   ) => {
+    if (
+      selectedXcode === undefined ||
+      (selectedXcode && catalog.status === "unsupported")
+    )
+      return;
     const queue = inspectionQueue.current;
     const run = (): Promise<void> =>
       inspectSource(
         candidate,
         selectedScheme,
         selectedConfiguration,
+        selectedXcode,
         () => queue.latest === run,
       );
     // Replacing the queued inspection also makes the in-flight result stale.
@@ -841,6 +894,7 @@ export function BuildConfigurationDialog({
   }, [open, platformEditor, worktreeId]);
 
   const parseSigningRequirements = async () => {
+    if (!xcodeAvailable) throw new Error(t("xcodePathInvalid"));
     if (!sourcePath || !scheme || !buildConfiguration) {
       throw new Error(t("selectSigningSourceFirst"));
     }
@@ -861,6 +915,7 @@ export function BuildConfigurationDialog({
           worktreeId,
           sourceKind,
           sourcePath,
+          xcodeDeveloperDir,
           scheme,
           configuration: buildConfiguration,
           ...(inspectedPlatform !== "IOS"
@@ -889,7 +944,8 @@ export function BuildConfigurationDialog({
       throw new Error(t("advancedJsonInvalid"));
     }
     advancedSettings = {
-      ...(advancedSettings as Record<string, unknown>),
+      ...withoutXcode(advancedSettings as Record<string, unknown>),
+      ...(xcode !== undefined ? { xcodeDeveloperDir } : {}),
       testPlan: testPlan === "__SCHEME_DEFAULT__" ? null : testPlan,
       parseTestResults,
       collectDsyms,
@@ -1050,7 +1106,12 @@ export function BuildConfigurationDialog({
                         aria-label={t("editPlatformSettings", {
                           platform: platformLabel(platform),
                         })}
-                        disabled={!sourcePath || !scheme || !buildConfiguration}
+                        disabled={
+                          !sourcePath ||
+                          !scheme ||
+                          !buildConfiguration ||
+                          !xcodeAvailable
+                        }
                         onClick={() => {
                           try {
                             draft();
@@ -1158,7 +1219,7 @@ export function BuildConfigurationDialog({
             </div>
             <SearchableSelect
               ariaLabel={t("source")}
-              disabled={loadingSources || inspecting}
+              disabled={loadingSources || inspecting || !xcodeAvailable}
               emptyMessage={t("noMatchingOptions")}
               onValueChange={(value) => {
                 if (value === sourcePath) return;
@@ -1181,6 +1242,30 @@ export function BuildConfigurationDialog({
                   ? sourcePath
                   : ""
               }
+            />
+            <XcodePicker
+              catalog={catalog}
+              disabled={switchingSource || busy}
+              inherit={platformEditor ? "shared" : undefined}
+              inherited={sharedXcode}
+              value={xcode}
+              onChange={(value) => {
+                const next = resolveXcode(value, sharedXcode);
+                setXcode(value);
+                if (next === xcodeDeveloperDir) return;
+                inspectionQueue.current.latest = null;
+                setInspection(null);
+                setParseStatus("UNPARSED");
+                setError(null);
+                if (next !== undefined && sourcePath) {
+                  void inspect(
+                    { kind: sourceKind, relativePath: sourcePath },
+                    scheme,
+                    buildConfiguration,
+                    next,
+                  );
+                }
+              }}
             />
             {inspection && (
               <div className="grid gap-4 sm:grid-cols-2">
@@ -1225,7 +1310,7 @@ export function BuildConfigurationDialog({
               </div>
             )}
             <Button
-              disabled={!sourcePath || inspecting}
+              disabled={!sourcePath || inspecting || !xcodeAvailable}
               onClick={() =>
                 void inspect(
                   { kind: sourceKind, relativePath: sourcePath },
@@ -1278,7 +1363,7 @@ export function BuildConfigurationDialog({
             </label>
             {autoExport && (
               <ExportSettingsForm
-                key={`${sourceKind}:${sourcePath}:${scheme}:${buildConfiguration}`}
+                key={`${sourceKind}:${sourcePath}:${scheme}:${buildConfiguration}:${xcodeDeveloperDir}`}
                 onChange={setExportSettings}
                 onParseSigningRequirements={parseSigningRequirements}
                 platform={inspectedPlatform}
@@ -1359,6 +1444,7 @@ export function BuildConfigurationDialog({
           disabled={
             busy ||
             inspecting ||
+            !xcodeAvailable ||
             parseStatus === "INVALID" ||
             (!onCustom && !name.trim()) ||
             !sourcePath ||
@@ -1374,14 +1460,17 @@ export function BuildConfigurationDialog({
         <BuildConfigurationDialog
           codebaseId={codebaseId}
           configuration={settingsForPlatform(draft(), editingPlatform)}
+          xcodes={catalog}
+          sharedXcode={xcodeDeveloperDir}
           key={editingPlatform}
           onCustom={(value) => {
             const base = draft();
             const advancedSettings = Object.fromEntries(
               Object.entries(value.advancedSettings).filter(
                 ([key, setting]) =>
+                  key === "xcodeDeveloperDir" ||
                   JSON.stringify(setting) !==
-                  JSON.stringify(base.advancedSettings[key]),
+                    JSON.stringify(base.advancedSettings[key]),
               ),
             );
             const exportSettings = Object.fromEntries(

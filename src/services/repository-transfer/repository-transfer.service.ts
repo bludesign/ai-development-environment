@@ -146,7 +146,7 @@ const platformConfigurationsSchema = z
       .strict(),
   )
   .max(6);
-const machineBuildSettingKeys = [
+const machineTestSettingKeys = [
   "priorBuildForTestingId",
   "priorTestProductsPath",
   "priorXctestrunPath",
@@ -158,7 +158,14 @@ function portableBuildSettings(
   warnings: string[],
 ) {
   const settings = { ...advanced };
-  for (const key of machineBuildSettingKeys) {
+  // An explicit null on a platform still selects the agent default after import.
+  if (settings.xcodeDeveloperDir != null) {
+    warnings.push(
+      `The local Xcode path for ${name} was excluded. Select Xcode on the destination Mac after import.`,
+    );
+    delete settings.xcodeDeveloperDir;
+  }
+  for (const key of machineTestSettingKeys) {
     if (settings[key])
       warnings.push(
         `${name}: ${key} is installation-specific and was excluded.`,
@@ -169,7 +176,12 @@ function portableBuildSettings(
 }
 
 function requirePortableBuildSettings(advanced: Record<string, unknown>) {
-  if (machineBuildSettingKeys.some((key) => advanced[key])) {
+  if (advanced.xcodeDeveloperDir != null) {
+    throw new Error(
+      "Xcode installation paths cannot be imported. Remove the path and select Xcode on the destination Mac after import.",
+    );
+  }
+  if (machineTestSettingKeys.some((key) => advanced[key])) {
     throw new Error(
       "Historical builds and machine test-product paths cannot be imported",
     );

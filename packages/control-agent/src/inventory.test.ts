@@ -53,11 +53,16 @@ describe("agent inventory", () => {
     expect(capabilities).not.toContain("buildData.android-directories.v1");
     expect(capabilities).not.toContain("buildData.android-module-paths.v1");
     expect(capabilities).not.toContain("ios.build.run");
+    expect(capabilities).not.toContain("ios.xcodes.inspect");
     expect(capabilities).not.toContain("ios.signing.assets.scan");
     expect(capabilities).not.toContain("ios.crash.symbolicate");
     expect(capabilities).not.toContain("simulators.inventory");
     expect(capabilities).toContain("codebase.refresh");
     expect(capabilities).toContain("runs.protocol.v1");
+  });
+
+  test("advertises Xcode discovery and selection on macOS", () => {
+    expect(capabilitiesForPlatform("darwin")).toContain("ios.xcodes.inspect");
   });
 
   test("advertises Android Build Data inventory on macOS", () => {

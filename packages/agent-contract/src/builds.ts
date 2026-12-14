@@ -1,4 +1,5 @@
 export const IOS_SOURCE_DISCOVER_JOB_KIND = "ios.source.discover";
+export const IOS_XCODES_INSPECT_JOB_KIND = "ios.xcodes.inspect";
 export const IOS_SOURCE_PARSE_JOB_KIND = "ios.source.parse";
 export const IOS_DESTINATIONS_JOB_KIND = "ios.destinations.inspect";
 export const IOS_RUN_DESTINATIONS_JOB_KIND = "ios.runDestinations.inspect";
@@ -116,6 +117,7 @@ export type BuildProgressReport = {
 
 export const IOS_BUILD_JOB_KINDS = [
   IOS_SOURCE_DISCOVER_JOB_KIND,
+  IOS_XCODES_INSPECT_JOB_KIND,
   IOS_SOURCE_PARSE_JOB_KIND,
   IOS_DESTINATIONS_JOB_KIND,
   IOS_RUN_DESTINATIONS_JOB_KIND,
@@ -386,6 +388,8 @@ export function genericBuildDestinations(
 }
 
 export type BuildAdvancedSettings = {
+  /** Null inherits the build agent's active developer directory. */
+  xcodeDeveloperDir: string | null;
   packageResolution:
     "DEFAULT" | "RESOLVED_ONLY" | "SKIP_UPDATES" | "DISABLE_AUTOMATIC";
   disablePackageRepositoryCache: boolean;
@@ -416,6 +420,7 @@ export type BuildAdvancedSettings = {
 };
 
 export const DEFAULT_BUILD_ADVANCED_SETTINGS: BuildAdvancedSettings = {
+  xcodeDeveloperDir: null,
   packageResolution: "DEFAULT",
   disablePackageRepositoryCache: false,
   signingStyle: "PROJECT_DEFAULT",
@@ -504,13 +509,23 @@ export type BuildWorktreeIdentity = {
 };
 
 export type BuildSourceDiscoverPayload = BuildWorktreeIdentity;
+export type XcodeIdentity = {
+  version: string;
+  buildNumber: string;
+  developerDir: string;
+};
+export type XcodeInstallation = XcodeIdentity & {
+  isDefault: boolean;
+};
 export type BuildSourceParsePayload = BuildWorktreeIdentity & {
+  xcodeDeveloperDir?: string | null;
   source: BuildSourceSnapshot;
   scheme: string | null;
   configuration: string | null;
   platform?: BuildPlatform;
 };
 export type BuildDestinationsPayload = BuildWorktreeIdentity & {
+  xcodeDeveloperDir?: string | null;
   source: BuildSourceSnapshot;
   scheme: string;
   configuration: string;
@@ -532,6 +547,8 @@ export type BuildAgentRunDestinationsPayload = {
 export type BuildJobPayload = BuildWorktreeIdentity & {
   buildId: string;
   artifactDirectory: string;
+  /** Actual toolchain that produced the captured test products, when recorded. */
+  priorXcode?: XcodeIdentity;
   requireCleanWorktree?: boolean;
   /** Stable, worktree-owned Xcode cache directory. Absent on legacy jobs. */
   derivedDataPath?: string;
@@ -553,6 +570,7 @@ export const BUILD_REPORT_KINDS = ["TEST_RESULTS", "CODE_COVERAGE"] as const;
 export type BuildReportKind = (typeof BUILD_REPORT_KINDS)[number];
 
 export type BuildReportPayload = BuildDeletePayload & {
+  xcodeDeveloperDir?: string | null;
   reportKind: BuildReportKind;
   source: "MANUAL" | "WORKTREE";
 };
@@ -614,6 +632,7 @@ export type BuildArtifactSnapshot = {
 };
 
 export type BuildExportPayload = BuildWorktreeIdentity & {
+  xcodeDeveloperDir?: string | null;
   buildId: string;
   exportId: string;
   artifactDirectory: string;
@@ -683,6 +702,46 @@ function safeAbsolutePath(value: unknown, name: string): string {
     throw new Error(`${name} must be an absolute normalized path`);
   }
   return path;
+}
+
+/** Shell-quoted prefix for the displayed Xcode command. */
+export function xcodeCommandPrefix(developerDir: string | null) {
+  return developerDir
+    ? `DEVELOPER_DIR='${developerDir.replaceAll("'", "'\\''")}' `
+    : "";
+}
+
+/** Normalize a full Xcode bundle or its developer directory on any client. */
+export function parseXcodeDeveloperDir(value: unknown): string | null {
+  if (value == null) return null;
+  const raw = stringValue(value, "Xcode path");
+  const path = safeAbsolutePath(raw.trim().replace(/\/+$/, ""), "Xcode path");
+  if (
+    /\p{Cc}/u.test(raw) ||
+    path.includes("//") ||
+    path.split("/").includes(".") ||
+    !/\/[^/]+\.app(?:\/Contents\/Developer)?$/.test(path)
+  ) {
+    throw new Error(
+      "Select a full Xcode installation using its absolute .app or .app/Contents/Developer path",
+    );
+  }
+  return path.endsWith(".app") ? `${path}/Contents/Developer` : path;
+}
+
+export function parseXcodeIdentity(value: unknown): XcodeIdentity {
+  const input = objectValue(value, "Xcode installation");
+  const developerDir = parseXcodeDeveloperDir(input.developerDir);
+  if (!developerDir) throw new Error("Missing Xcode developer directory");
+  return {
+    developerDir,
+    version: stringValue(input.version, "Xcode version"),
+    buildNumber: stringValue(input.buildNumber, "Xcode build number"),
+  };
+}
+
+export function sameXcode(a: XcodeIdentity, b: XcodeIdentity) {
+  return a.developerDir === b.developerDir && a.buildNumber === b.buildNumber;
 }
 
 function worktreeIdentity(value: JsonObject): BuildWorktreeIdentity {
@@ -1042,6 +1101,7 @@ export function parseBuildAdvancedSettings(
     throw new Error("collectDsyms must be a boolean or null");
   }
   return {
+    xcodeDeveloperDir: parseXcodeDeveloperDir(input.xcodeDeveloperDir),
     packageResolution: enumValue(
       input.packageResolution,
       [
@@ -1266,12 +1326,25 @@ export function parseBuildSourceDiscoverPayload(
   return worktreeIdentity(objectValue(value, "source discovery payload"));
 }
 
+export function parseBuildXcodesPayload(value: unknown) {
+  const input = objectValue(value, "Xcode inspection payload");
+  return {
+    ...worktreeIdentity(input),
+    // Omit the selection for inventory. Explicit null resolves the active Xcode.
+    xcodeDeveloperDir:
+      input.xcodeDeveloperDir === undefined
+        ? undefined
+        : parseXcodeDeveloperDir(input.xcodeDeveloperDir),
+  };
+}
+
 export function parseBuildSourceParsePayload(
   value: unknown,
 ): BuildSourceParsePayload {
   const input = objectValue(value, "source parse payload");
   return {
     ...worktreeIdentity(input),
+    xcodeDeveloperDir: parseXcodeDeveloperDir(input.xcodeDeveloperDir),
     source: parseBuildSource(input.source),
     scheme: nullableString(input.scheme, "source parse payload.scheme"),
     configuration: nullableString(
@@ -1292,6 +1365,7 @@ export function parseBuildDestinationsPayload(
   const input = objectValue(value, "destinations payload");
   return {
     ...worktreeIdentity(input),
+    xcodeDeveloperDir: parseXcodeDeveloperDir(input.xcodeDeveloperDir),
     source: parseBuildSource(input.source),
     scheme: stringValue(input.scheme, "destinations payload.scheme"),
     configuration: stringValue(
@@ -1367,6 +1441,9 @@ export function parseBuildJobPayload(value: unknown): BuildJobPayload {
     ...worktreeIdentity(input),
     ...parseCleanWorktreeBuild(input),
     buildId: stringValue(input.buildId, "build job payload.buildId"),
+    ...(input.priorXcode != null && {
+      priorXcode: parseXcodeIdentity(input.priorXcode),
+    }),
     artifactDirectory: stringValue(
       input.artifactDirectory,
       "build job payload.artifactDirectory",
@@ -1406,6 +1483,7 @@ export function parseBuildReportPayload(value: unknown): BuildReportPayload {
   const input = objectValue(value, "build report payload");
   return {
     ...parseBuildDeletePayload(input),
+    xcodeDeveloperDir: parseXcodeDeveloperDir(input.xcodeDeveloperDir),
     reportKind: enumValue(
       input.reportKind,
       BUILD_REPORT_KINDS,
@@ -1653,6 +1731,7 @@ export function parseBuildExportPayload(value: unknown): BuildExportPayload {
   const input = objectValue(value, "build export payload");
   return {
     ...worktreeIdentity(input),
+    xcodeDeveloperDir: parseXcodeDeveloperDir(input.xcodeDeveloperDir),
     ...optionalPlatform(
       input.platform,
       "build export payload.platform",

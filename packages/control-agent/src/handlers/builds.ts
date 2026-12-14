@@ -43,11 +43,14 @@ import {
   parseBuildRemoteDeploymentPayload,
   parseBuildSourceDiscoverPayload,
   parseBuildSourceParsePayload,
+  parseBuildXcodesPayload,
+  sameXcode,
   genericBuildDestinations,
   buildDestinationPlatform,
   buildDestinationSpecifier,
   buildPlatformForXcode,
   buildXcodePlatform,
+  xcodeCommandPrefix,
   resolveCollectDsyms,
   DSYMS_ARTIFACT_FILENAME,
   DSYMS_ARTIFACT_KIND,
@@ -74,6 +77,11 @@ import { plistDocument } from "@ai-development-environment/agent-contract/plist"
 import { captureCommand, type CaptureResult } from "../capture-command.js";
 import { worktreeCodeStateHash } from "../git-code-state.js";
 import { withRepositoryMetadata } from "../repository-metadata.js";
+import {
+  activeXcode,
+  installedXcodes,
+  requireSelectedXcode,
+} from "../xcode-installations.js";
 import type { ProcessResult } from "../process-runner.js";
 import type { AgentJobHandler, AgentJobHandlerContext } from "./index.js";
 import { inspectAutoBuildState } from "./worktrees.js";
@@ -398,6 +406,7 @@ async function xcodeList(
   folder: string,
   timeoutMs: number,
   signal: AbortSignal,
+  env: NodeJS.ProcessEnv,
 ) {
   const cwd = source.kind === "PACKAGE" ? folder : folder;
   const result = requireSuccess(
@@ -412,6 +421,7 @@ async function xcodeList(
       timeoutMs,
       signal,
       cwd,
+      env,
     ),
     "Could not inspect the Xcode source",
   );
@@ -494,6 +504,7 @@ async function workspaceConfigurations(
   folder: string,
   timeoutMs: number,
   signal: AbortSignal,
+  env: NodeJS.ProcessEnv,
 ): Promise<string[]> {
   const candidates = (await workspaceProjectPaths(workspacePath, folder)).slice(
     0,
@@ -507,6 +518,7 @@ async function workspaceConfigurations(
       Math.min(timeoutMs, 30_000),
       signal,
       folder,
+      env,
     );
     if (result.exitCode !== 0) continue;
     configurations.push(
@@ -537,6 +549,7 @@ async function testPlans(
   scheme: string | null,
   timeoutMs: number,
   signal: AbortSignal,
+  env: NodeJS.ProcessEnv,
 ): Promise<string[]> {
   if (!scheme) return [];
   const result = await command(
@@ -552,6 +565,7 @@ async function testPlans(
     Math.min(timeoutMs, 30_000),
     signal,
     folder,
+    env,
   );
   if (result.exitCode !== 0) return [];
   try {
@@ -753,6 +767,7 @@ async function dependentSigningRequirements(
   configuration: string,
   timeoutMs: number,
   signal: AbortSignal,
+  env: NodeJS.ProcessEnv,
 ): Promise<BuildSigningRequirement[]> {
   const projects =
     source.kind === "PROJECT"
@@ -794,6 +809,7 @@ async function dependentSigningRequirements(
       Math.min(timeoutMs, 60_000),
       signal,
       folder,
+      env,
     );
     if (result.exitCode !== 0) continue;
     try {
@@ -816,6 +832,7 @@ async function inspectSigningRequirements(
   platform: BuildPlatform,
   timeoutMs: number,
   signal: AbortSignal,
+  env: NodeJS.ProcessEnv,
 ): Promise<BuildSigningRequirement[]> {
   if (!scheme || !configuration) return [];
   const destination = genericBuildDestinations("ARCHIVE", [platform])[0];
@@ -838,6 +855,7 @@ async function inspectSigningRequirements(
       Math.min(timeoutMs, 60_000),
       signal,
       folder,
+      env,
     ),
     "Could not inspect signing requirements",
   );
@@ -853,6 +871,7 @@ async function inspectSigningRequirements(
       configuration,
       timeoutMs,
       signal,
+      env,
     );
     return mergeSigningRequirements([...direct, ...dependent]);
   } catch (error) {
@@ -875,6 +894,44 @@ export const discoverBuildSources: AgentJobHandler = async (
   };
 };
 
+async function resolveBuildXcode(
+  developerDir: string | null,
+  timeoutMs: number,
+  signal: AbortSignal,
+) {
+  const xcode = developerDir
+    ? await requireSelectedXcode(developerDir, timeoutMs, signal)
+    : await activeXcode(timeoutMs, signal);
+  if (!xcode)
+    throw new Error(
+      "Could not identify the agent's active Xcode. Select an installed Xcode.",
+    );
+  return xcode;
+}
+
+export const inspectInstalledXcodes: AgentJobHandler = async (
+  payload,
+  timeoutMs,
+  signal,
+) => {
+  const input = parseBuildXcodesPayload(payload);
+  await validateWorktree(input, timeoutMs, signal);
+  if (input.xcodeDeveloperDir !== undefined) {
+    return {
+      ...successfulProcess,
+      xcode: await resolveBuildXcode(
+        input.xcodeDeveloperDir,
+        timeoutMs,
+        signal,
+      ),
+    };
+  }
+  return {
+    ...successfulProcess,
+    xcodes: await installedXcodes(timeoutMs, signal),
+  };
+};
+
 export const parseBuildSourceMetadata: AgentJobHandler = async (
   payload,
   timeoutMs,
@@ -883,9 +940,15 @@ export const parseBuildSourceMetadata: AgentJobHandler = async (
   const input = parseBuildSourceParsePayload(payload);
   const folder = await validateWorktree(input, timeoutMs, signal);
   const absolutePath = await validateSource(folder, input.source);
+  const xcode = await requireSelectedXcode(
+    input.xcodeDeveloperDir,
+    timeoutMs,
+    signal,
+  );
+  const env = inspectionEnvironment(xcode?.developerDir);
   const [list, version] = await Promise.all([
-    xcodeList(input.source, absolutePath, folder, timeoutMs, signal),
-    command("xcrun", ["xcodebuild", "-version"], 15_000, signal, folder),
+    xcodeList(input.source, absolutePath, folder, timeoutMs, signal, env),
+    command("xcrun", ["xcodebuild", "-version"], 15_000, signal, folder, env),
   ]);
   const metadata = metadataFromList(list);
   const configurations =
@@ -893,7 +956,13 @@ export const parseBuildSourceMetadata: AgentJobHandler = async (
       ? ["Debug", "Release"]
       : input.source.kind === "WORKSPACE" &&
           metadata.configurations.length === 0
-        ? await workspaceConfigurations(absolutePath, folder, timeoutMs, signal)
+        ? await workspaceConfigurations(
+            absolutePath,
+            folder,
+            timeoutMs,
+            signal,
+            env,
+          )
         : metadata.configurations;
   const [plans, destinations] = await Promise.all([
     testPlans(
@@ -903,6 +972,7 @@ export const parseBuildSourceMetadata: AgentJobHandler = async (
       input.scheme,
       timeoutMs,
       signal,
+      env,
     ),
     input.scheme && input.configuration
       ? xcodeDestinations(
@@ -913,6 +983,7 @@ export const parseBuildSourceMetadata: AgentJobHandler = async (
           folder,
           timeoutMs,
           signal,
+          xcode?.developerDir,
         )
       : [],
   ]);
@@ -943,6 +1014,7 @@ export const parseBuildSourceMetadata: AgentJobHandler = async (
           signingPlatform,
           timeoutMs,
           signal,
+          env,
         )
       : [];
   return {
@@ -1031,6 +1103,7 @@ async function xcodeDestinations(
   folder: string,
   timeoutMs: number,
   signal: AbortSignal,
+  developerDir?: string,
 ): Promise<BuildDestination[]> {
   const result = requireSuccess(
     await command(
@@ -1047,7 +1120,7 @@ async function xcodeDestinations(
       Math.min(timeoutMs, 60_000),
       signal,
       folder,
-      xcodeEnvironment(),
+      xcodeEnvironment(developerDir),
     ),
     "Could not inspect Xcode destinations",
   );
@@ -1287,8 +1360,7 @@ export function physicalDestinations(
 async function listPhysicalDevices(
   timeoutMs: number,
   signal: AbortSignal,
-  includeUnavailable = false,
-  requireLaunch = false,
+  options: { developerDir?: string; requireLaunch?: boolean } = {},
 ): Promise<BuildDestination[]> {
   const directory = await mkdtemp(join(tmpdir(), "ade-devices-"));
   const output = join(directory, "devices.json");
@@ -1307,12 +1379,14 @@ async function listPhysicalDevices(
       ],
       Math.min(timeoutMs, 35_000),
       signal,
+      undefined,
+      inspectionEnvironment(options.developerDir),
     );
     if (result.exitCode !== 0) return [];
     return physicalDestinations(
       JSON.parse(await readFile(output, "utf8")),
-      includeUnavailable,
-      requireLaunch,
+      true,
+      options.requireLaunch,
     );
   } finally {
     await rm(directory, { recursive: true, force: true });
@@ -1323,6 +1397,7 @@ async function physicalBuildDestination(
   destination: BuildDestination,
   timeoutMs: number,
   signal: AbortSignal,
+  developerDir?: string,
 ): Promise<BuildDestination> {
   if (
     destination.type !== "PHYSICAL_DEVICE" ||
@@ -1335,7 +1410,7 @@ async function physicalBuildDestination(
   const devices = await listPhysicalDevices(
     Math.min(timeoutMs, 10_000),
     signal,
-    true,
+    { developerDir },
   ).catch(() => []);
   const device = devices.find(
     (candidate) =>
@@ -1356,6 +1431,12 @@ export const inspectBuildDestinations: AgentJobHandler = async (
   const input = parseBuildDestinationsPayload(payload);
   const folder = await validateWorktree(input, timeoutMs, signal);
   const absolutePath = await validateSource(folder, input.source);
+  const xcode = await requireSelectedXcode(
+    input.xcodeDeveloperDir,
+    timeoutMs,
+    signal,
+  );
+  const developerDir = xcode?.developerDir;
   const platform = input.platform ?? "IOS";
   if (platform === "IOS") {
     // Scheme discovery can resolve Swift packages and delay device selection.
@@ -1364,8 +1445,8 @@ export const inspectBuildDestinations: AgentJobHandler = async (
     if (input.action === "ARCHIVE")
       return { ...successfulProcess, destinations: generic };
     const [simulators, physical] = await Promise.all([
-      listSimulators(folder, timeoutMs, signal),
-      listPhysicalDevices(timeoutMs, signal, true),
+      listSimulators(folder, timeoutMs, signal, { developerDir }),
+      listPhysicalDevices(timeoutMs, signal, { developerDir }),
     ]);
     return {
       ...successfulProcess,
@@ -1386,15 +1467,16 @@ export const inspectBuildDestinations: AgentJobHandler = async (
       folder,
       timeoutMs,
       signal,
+      developerDir,
     ),
     input.action === "ARCHIVE" ||
     buildXcodePlatform(platform, "LOCAL_MAC") === "macOS"
       ? []
-      : listSimulators(folder, timeoutMs, signal),
+      : listSimulators(folder, timeoutMs, signal, { developerDir }),
     input.action === "ARCHIVE" ||
     buildXcodePlatform(platform, "LOCAL_MAC") === "macOS"
       ? []
-      : listPhysicalDevices(timeoutMs, signal, true),
+      : listPhysicalDevices(timeoutMs, signal, { developerDir }),
   ]);
   const matching = destinations.filter(
     (entry) => buildDestinationPlatform(entry) === platform,
@@ -1462,7 +1544,7 @@ async function listSimulators(
   folder: string,
   timeoutMs: number,
   signal: AbortSignal,
-  requireInventory = false,
+  options: { developerDir?: string; requireInventory?: boolean } = {},
 ): Promise<BuildDestination[]> {
   const result = await command(
     "xcrun",
@@ -1470,8 +1552,9 @@ async function listSimulators(
     Math.min(timeoutMs, 30_000),
     signal,
     folder,
+    inspectionEnvironment(options.developerDir),
   );
-  if (requireInventory)
+  if (options.requireInventory)
     requireSuccess(result, "Could not inspect available simulators");
   return result.exitCode === 0
     ? simulatorDestinations(JSON.parse(result.stdout), true)
@@ -1536,9 +1619,9 @@ async function runDestinations(
   const type = input.destinationType;
   const [devices, macs] = await Promise.all([
     type === "SIMULATOR"
-      ? listSimulators(folder, timeoutMs, signal, true)
+      ? listSimulators(folder, timeoutMs, signal, { requireInventory: true })
       : type === "PHYSICAL_DEVICE"
-        ? listPhysicalDevices(timeoutMs, signal, true, true)
+        ? listPhysicalDevices(timeoutMs, signal, { requireLaunch: true })
         : [],
     allowLocalMac
       ? Promise.all(
@@ -1940,8 +2023,15 @@ export function minimalEnvironment(
   };
 }
 
-function xcodeEnvironment(): NodeJS.ProcessEnv {
+function inspectionEnvironment(developerDir?: string): NodeJS.ProcessEnv {
+  return developerDir
+    ? { ...process.env, DEVELOPER_DIR: developerDir }
+    : process.env;
+}
+
+function xcodeEnvironment(developerDir?: string | null): NodeJS.ProcessEnv {
   return minimalEnvironment({
+    ...(developerDir && { DEVELOPER_DIR: developerDir }),
     NSUnbufferedIO: "YES",
   });
 }
@@ -2170,6 +2260,7 @@ export async function runHook(options: {
     "buildId" | "artifactDirectory" | "server" | "telemetry" | "endpointPaths"
   >;
   folder: string;
+  developerDir?: string;
   script: BuildJobPayload["scripts"][number];
   phase: "PRE_BUILD" | "POST_BUILD";
   source: string;
@@ -2216,6 +2307,7 @@ if (typeof hookModule.default === "function") {
       args: [runner],
       cwd: options.folder,
       env: minimalEnvironment({
+        ...(options.developerDir && { DEVELOPER_DIR: options.developerDir }),
         BUILD_ID: options.input.buildId,
         BUILD_PHASE: options.phase,
         BUILD_CONTEXT_PATH: options.contextPath,
@@ -2595,6 +2687,7 @@ async function writeJsonReport(
   kind: BuildReportKind,
   timeoutMs: number,
   signal: AbortSignal,
+  developerDir?: string,
 ): Promise<GeneratedBuildReport> {
   const resultBundle = join(input.artifactDirectory, "result.xcresult");
   const filename =
@@ -2625,7 +2718,7 @@ async function writeJsonReport(
         timeoutMs,
         signal,
         input.artifactDirectory,
-        xcodeEnvironment(),
+        xcodeEnvironment(developerDir),
         temporary,
       ),
       `Could not generate ${filename}`,
@@ -2895,7 +2988,7 @@ async function addChangedCoverage(
           timeoutMs,
           signal,
           input.artifactDirectory,
-          xcodeEnvironment(),
+          xcodeEnvironment(input.advancedSettings.xcodeDeveloperDir),
           temporary,
         );
         if (result.exitCode === 0 && !result.cancelled && !result.timedOut) {
@@ -3115,6 +3208,7 @@ export function parseDwarfdumpUuids(output: string): DsymUuid[] {
 async function dwarfdumpUuids(
   paths: string[],
   signal: AbortSignal,
+  developerDir: string | null,
 ): Promise<DsymUuid[]> {
   if (!paths.length) return [];
   const result = await command(
@@ -3123,7 +3217,7 @@ async function dwarfdumpUuids(
     60_000,
     signal,
     undefined,
-    xcodeEnvironment(),
+    xcodeEnvironment(developerDir),
   );
   return parseDwarfdumpUuids(result.stdout);
 }
@@ -3140,6 +3234,7 @@ export async function captureDsyms(
   entries: BuildSettingEntry[],
   signal: AbortSignal,
 ): Promise<Artifact | null> {
+  const developerDir = input.advancedSettings.xcodeDeveloperDir;
   const sources: string[] = [];
   const archiveDsyms = join(
     input.artifactDirectory,
@@ -3163,7 +3258,9 @@ export async function captureDsyms(
       if (await pathExists(binary)) existing.push(binary);
     }
     const built = new Set(
-      (await dwarfdumpUuids(existing, signal)).map((entry) => entry.uuid),
+      (await dwarfdumpUuids(existing, signal, developerDir)).map(
+        (entry) => entry.uuid,
+      ),
     );
     const folders = new Set(
       entries
@@ -3175,7 +3272,7 @@ export async function captureDsyms(
       for (const name of await readdir(folder)) {
         if (!name.endsWith(".dSYM")) continue;
         const bundle = join(folder, name);
-        const uuids = await dwarfdumpUuids([bundle], signal);
+        const uuids = await dwarfdumpUuids([bundle], signal, developerDir);
         if (uuids.some((entry) => built.has(entry.uuid))) sources.push(bundle);
       }
     }
@@ -3207,6 +3304,7 @@ export async function captureDsyms(
     const uuids = await dwarfdumpUuids(
       sources.map((source) => join(staging, basename(source))),
       signal,
+      developerDir,
     );
     return await artifact(
       input.artifactDirectory,
@@ -3244,7 +3342,7 @@ async function captureArtifacts(
       30_000,
       new AbortController().signal,
       input.artifactDirectory,
-      xcodeEnvironment(),
+      xcodeEnvironment(input.advancedSettings.xcodeDeveloperDir),
     );
     artifacts.push(
       await artifact(input.artifactDirectory, "RESULT_BUNDLE", resultBundle, {
@@ -3270,7 +3368,7 @@ async function captureArtifacts(
     60_000,
     signal,
     folder,
-    xcodeEnvironment(),
+    xcodeEnvironment(input.advancedSettings.xcodeDeveloperDir),
   );
   const collectDsyms = resolveCollectDsyms(
     input.advancedSettings,
@@ -3470,12 +3568,31 @@ const runIosBuildWithPaths: AgentJobHandler = async (
   );
   if (skipped) return skipped;
   await validateSource(folder, input.source);
+  // Freeze the active directory for the entire test build, including its hooks.
+  // Recheck the producer here in case Xcode changed after queue admission.
+  const selectedXcode = input.advancedSettings.xcodeDeveloperDir;
+  const xcode =
+    selectedXcode || input.action === "BUILD_FOR_TESTING" || input.priorXcode
+      ? await resolveBuildXcode(selectedXcode, timeoutMs, signal)
+      : null;
+  if (input.priorXcode && (!xcode || !sameXcode(input.priorXcode, xcode))) {
+    throw new Error(
+      "Select the same Xcode as the prior Build for Testing result",
+    );
+  }
+  const developerDir = xcode?.developerDir;
+  const env = xcodeEnvironment(developerDir);
   const xcodeInput = {
     ...input,
+    advancedSettings: {
+      ...input.advancedSettings,
+      xcodeDeveloperDir: developerDir ?? null,
+    },
     destination: await physicalBuildDestination(
       input.destination,
       timeoutMs,
       signal,
+      developerDir,
     ),
   };
   if (input.derivedDataPath) {
@@ -3570,7 +3687,7 @@ const runIosBuildWithPaths: AgentJobHandler = async (
           },
         ],
       });
-      const execution = await runHook(options);
+      const execution = await runHook({ ...options, developerDir });
       scriptExecutions.push(execution);
       await reportProgress({
         status: progressStatus,
@@ -3583,6 +3700,12 @@ const runIosBuildWithPaths: AgentJobHandler = async (
       startedAt: new Date().toISOString(),
     });
     logger.emit("PREPARING", "SYSTEM", `Preparing build in ${folder}`);
+    if (xcode)
+      logger.emit(
+        "PREPARING",
+        "SYSTEM",
+        `Using Xcode ${xcode.version} (${xcode.buildNumber}) at ${xcode.developerDir}`,
+      );
     try {
       await onLog({
         sequence: 0,
@@ -3598,7 +3721,7 @@ const runIosBuildWithPaths: AgentJobHandler = async (
         command: "xcrun",
         args: xcodeBuildSettingsArguments(xcodeInput, folder),
         cwd: folder,
-        env: xcodeEnvironment(),
+        env,
         timeoutMs: Math.min(timeoutMs, 180_000),
         signal,
         logger,
@@ -3666,7 +3789,7 @@ const runIosBuildWithPaths: AgentJobHandler = async (
         command: "xcrun",
         args: xcodeBuildSettingsArguments(xcodeInput, folder),
         cwd: folder,
-        env: xcodeEnvironment(),
+        env,
         timeoutMs: Math.min(timeoutMs, 180_000),
         signal,
         logger,
@@ -3708,7 +3831,7 @@ const runIosBuildWithPaths: AgentJobHandler = async (
             command: "xcrun",
             args,
             cwd: folder,
-            env: xcodeEnvironment(),
+            env,
             timeoutMs,
             signal,
             logger,
@@ -3799,6 +3922,7 @@ const runIosBuildWithPaths: AgentJobHandler = async (
           "TEST_RESULTS",
           Math.min(timeoutMs, 120_000),
           signal,
+          developerDir,
         );
         reports.push(report);
         if (report.artifact) artifacts.push(report.artifact);
@@ -3810,12 +3934,13 @@ const runIosBuildWithPaths: AgentJobHandler = async (
           "CODE_COVERAGE",
           Math.min(timeoutMs, 120_000),
           signal,
+          developerDir,
         );
         try {
           report = await addChangedCoverage(
             report,
             coverageChanges,
-            input,
+            xcodeInput,
             folder,
             Math.min(timeoutMs, 120_000),
             signal,
@@ -3862,12 +3987,15 @@ const runIosBuildWithPaths: AgentJobHandler = async (
       const codeStateObservedAt = new Date().toISOString();
       const completedResult = {
         exitCode,
+        ...(xcode && { xcode }),
         signal: buildResult?.signal ?? preflightResult?.signal ?? null,
         timedOut,
         cancelled,
         errorCode,
         error,
-        commandSummary: commandSummary("xcrun", args),
+        commandSummary:
+          xcodeCommandPrefix(developerDir ?? null) +
+          commandSummary("xcrun", args),
         artifacts,
         reports,
         scriptExecutions,
@@ -3934,11 +4062,17 @@ export const generateIosBuildReport: AgentJobHandler = async (
     throw new Error("Build artifact directory is invalid");
   }
   if (signal.aborted) return { ...successfulProcess, cancelled: true };
+  const xcode = await requireSelectedXcode(
+    input.xcodeDeveloperDir,
+    timeoutMs,
+    signal,
+  );
   const report = await writeJsonReport(
     input,
     input.reportKind,
     Math.min(timeoutMs, 180_000),
     signal,
+    xcode?.developerDir,
   );
   await onLog({
     sequence: 0,
@@ -4715,6 +4849,11 @@ export const exportIosArchive: AgentJobHandler = async (
   context,
 ) => {
   const input = parseBuildExportPayload(payload);
+  const xcode = await requireSelectedXcode(
+    input.xcodeDeveloperDir,
+    timeoutMs,
+    signal,
+  );
   const folder = await validateWorktree(
     input,
     Math.min(timeoutMs, 60_000),
@@ -4754,7 +4893,7 @@ export const exportIosArchive: AgentJobHandler = async (
         "-hideShellScriptEnvironment",
       ],
       cwd: folder,
-      env: xcodeEnvironment(),
+      env: xcodeEnvironment(xcode?.developerDir),
       timeoutMs,
       signal,
       logger,

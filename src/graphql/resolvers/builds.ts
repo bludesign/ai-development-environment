@@ -526,6 +526,25 @@ export const createBuildResolvers = (service: BuildsService) => ({
       requireControlPlane(context);
       return service.deleteConfiguration(id);
     },
+    discoverBuildXcodes: (
+      _root: unknown,
+      args: { worktreeId: string; requestId: string },
+      context: GraphQLContext,
+    ) => {
+      requireControlPlane(context);
+      return service.discoverXcodes(args.worktreeId, args.requestId);
+    },
+    resolveBuildXcode: (
+      _root: unknown,
+      args: { worktreeId: string; xcodeDeveloperDir?: string | null },
+      context: GraphQLContext,
+    ) => {
+      requireControlPlane(context);
+      return service.resolveXcode(
+        args.worktreeId,
+        args.xcodeDeveloperDir ?? null,
+      );
+    },
     discoverBuildSources: (
       _root: unknown,
       args: { worktreeId: string; requestId: string },

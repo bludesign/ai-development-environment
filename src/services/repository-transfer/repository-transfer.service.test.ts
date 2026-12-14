@@ -748,7 +748,7 @@ describe("complete repository settings", () => {
         advancedSettings: { collectDsyms: true },
         exportSettings: { teamId: "TVTEAM1234" },
       },
-      { platform: "IOS" },
+      { platform: "IOS", advancedSettings: { xcodeDeveloperDir: null } },
     ];
     await prisma.codebaseProject.create({
       data: {
@@ -770,7 +770,9 @@ describe("complete repository settings", () => {
             scheme: "Mobile",
             buildConfiguration: "Debug",
             defaultAction: "ARCHIVE",
-            advancedSettingsJson: "{}",
+            advancedSettingsJson: JSON.stringify({
+              xcodeDeveloperDir: "/Applications/Xcode.app/Contents/Developer",
+            }),
             autoExport: true,
             exportSettingsJson: JSON.stringify({
               method: "DEBUGGING",
@@ -785,6 +787,8 @@ describe("complete repository settings", () => {
                 advancedSettings: {
                   collectDsyms: true,
                   priorBuildForTestingId: "local-build",
+                  xcodeDeveloperDir:
+                    "/Applications/Xcode Beta.app/Contents/Developer",
                 },
               },
               platforms[1],
@@ -793,10 +797,22 @@ describe("complete repository settings", () => {
         },
       },
     });
+    const preview = await service.exportPreview({
+      scope: "REPOSITORY",
+      id: "source",
+    });
+    expect(preview.warnings).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining("Xcode path for Debug was excluded"),
+        expect.stringContaining("Xcode path for Debug (TVOS) was excluded"),
+      ]),
+    );
+    expect(preview.warnings.join(" ")).not.toContain("Debug (IOS)");
     const exported = await input();
     const configuration = (exported.payload as TransferPackage).entities.find(
       (entity) => entity.kind === "BUILD_CONFIGURATION",
     )!;
+    expect(configuration.fields.advancedSettings).toEqual({});
     expect(configuration.fields.platformConfigurations).toEqual(platforms);
     await apply(exported);
     const stored = () =>
@@ -830,6 +846,18 @@ describe("complete repository settings", () => {
     ];
     expect((await service.preview(invalid)).blockers.join(" ")).toContain(
       "Historical builds and machine test-product paths cannot be imported",
+    );
+    const pin = { xcodeDeveloperDir: "/Applications/Foreign.app" };
+    invalidFields.platformConfigurations = [
+      { platform: "TVOS", advancedSettings: pin },
+    ];
+    expect((await service.preview(invalid)).blockers.join(" ")).toContain(
+      "Xcode installation paths cannot be imported",
+    );
+    invalidFields.platformConfigurations = platforms;
+    invalidFields.advancedSettings = pin;
+    expect((await service.preview(invalid)).blockers.join(" ")).toContain(
+      "Xcode installation paths cannot be imported",
     );
   });
   test("maps skill groups, imports paused retry rules, and preserves unlisted scripts", async () => {
