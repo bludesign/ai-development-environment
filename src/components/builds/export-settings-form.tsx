@@ -397,9 +397,14 @@ export function ExportSettingsForm({
     () => signingProfileLabels(inventory?.profiles ?? [], locale),
     [inventory, locale],
   );
-  const profilesRequired =
+  const checkArchiveProfiles =
     EXPORT_METHOD_PROFILE_TYPES[value.method] !== null &&
     value.method !== "DEVELOPER_ID";
+  // Project settings don't show which entitlements the Mac archive will claim.
+  const deferMacProfiles =
+    platform === "MACOS" &&
+    value.method === "APP_STORE_CONNECT" &&
+    !value.testFlightInternalTestingOnly;
   const selectedProfileIds = Object.values(value.provisioningProfiles);
   const selectedProfiles = selectedProfileIds.flatMap((uuid) => {
     const profile = inventory?.profiles.find((entry) => entry.uuid === uuid);
@@ -561,7 +566,9 @@ export function ExportSettingsForm({
         const selected =
           candidates.find((profile) => profile.uuid === configured) ??
           (named.length === 1 ? named[0] : undefined) ??
-          (candidates.length === 1 ? candidates[0] : undefined);
+          (!deferMacProfiles && candidates.length === 1
+            ? candidates[0]
+            : undefined);
         if (selected)
           provisioningProfiles[requirement.bundleId] = selected.uuid;
       }
@@ -718,7 +725,7 @@ export function ExportSettingsForm({
               <p className="mt-1 text-xs text-muted-foreground">
                 {t("parseProvisioningProfilesHelp")}
               </p>
-              {profilesRequired && (
+              {checkArchiveProfiles && (
                 <p className="mt-1 text-xs text-muted-foreground">
                   {t("archiveProfileCheck")}
                 </p>
@@ -896,15 +903,18 @@ export function ExportSettingsForm({
                   showSelectedDetails
                   value={selected}
                 />
-                {profilesRequired && inventory && !selected && (
-                  <p className="mt-1 text-xs text-destructive">
-                    {!candidates.length
-                      ? t("noMatchingProfiles")
-                      : candidates.length > 1
-                        ? t("multipleMatchingProfiles")
-                        : t("profileUnassigned")}
-                  </p>
-                )}
+                {checkArchiveProfiles &&
+                  !deferMacProfiles &&
+                  inventory &&
+                  !selected && (
+                    <p className="mt-1 text-xs text-destructive">
+                      {!candidates.length
+                        ? t("noMatchingProfiles")
+                        : candidates.length > 1
+                          ? t("multipleMatchingProfiles")
+                          : t("profileUnassigned")}
+                    </p>
+                  )}
               </div>
             );
           })}

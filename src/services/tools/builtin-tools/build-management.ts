@@ -42,6 +42,7 @@ const SigningOptions = z.object({
       embeddedProfileName: z.string().nullable(),
       appGroups: z.array(z.string()).nullish(),
       platform: z.string().nullish(),
+      hasRestrictedEntitlements: z.boolean().nullish(),
     }),
   ),
 });

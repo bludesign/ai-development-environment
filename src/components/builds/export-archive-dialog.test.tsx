@@ -216,6 +216,78 @@ test("requires a common signing identity across all profiles", async () => {
   expect(submit.disabled).toBe(true);
 });
 
+test("exports a provisioned Mac app alongside a helper with only a team-prefixed group", async () => {
+  const teamId = "ABCDE12345";
+  const localGroup = `${teamId}.shared`;
+  const storeProfile = {
+    ...appProfile,
+    teamId,
+    type: "APP_STORE",
+    platforms: ["OSX"],
+    name: "Mac App Store",
+    appGroups: [`${teamId}.*`, "group.registered"],
+  };
+  request
+    .mockResolvedValueOnce({
+      buildSigningOptions: {
+        teams: [
+          { id: teamId, name: "Example" },
+          { id: "OTHER12345", name: "Other" },
+        ],
+        identities: [{ ...identity, name: "Apple Distribution", teamId }],
+        profiles: [storeProfile],
+        bundles: [
+          {
+            ...app,
+            platform: "macOS",
+            appGroups: [localGroup, "group.registered"],
+            hasRestrictedEntitlements: false,
+          },
+          {
+            ...extension,
+            platform: "macOS",
+            appGroups: [localGroup],
+            hasRestrictedEntitlements: false,
+          },
+        ],
+      },
+    })
+    .mockResolvedValueOnce({});
+  render(
+    <ExportArchiveDialog
+      buildId="mac-build"
+      onOpenChange={vi.fn()}
+      onSaved={vi.fn().mockResolvedValue(undefined)}
+      open
+      platform="MACOS"
+    />,
+  );
+  await choose("Distribution method", "App Store Connect");
+  await choose("Signing style", "Manual");
+  expect(await screen.findByText(storeProfile.name)).toBeDefined();
+  expect(screen.getByText("Use Xcode’s default")).toBeDefined();
+  expect(screen.getByText(/group\.registered/)).toBeDefined();
+  expect(screen.queryByText(/ABCDE12345\.shared/)).toBeNull();
+  const submit = screen.getByRole<HTMLButtonElement>("button", {
+    name: "Export archive",
+  });
+  expect(submit.disabled).toBe(false);
+  fireEvent.click(submit);
+  await waitFor(() =>
+    expect(request).toHaveBeenCalledWith(
+      expect.stringContaining("mutation ExportArchive"),
+      expect.objectContaining({
+        input: expect.objectContaining({
+          settings: expect.objectContaining({
+            teamId,
+            provisioningProfiles: { [app.bundleId]: storeProfile.uuid },
+          }),
+        }),
+      }),
+    ),
+  );
+});
+
 test("maps Developer ID profiles without requiring one for every bundle", async () => {
   request.mockImplementation(async (query) => {
     if (query.includes("query BuildSigningOptions")) {

@@ -6,8 +6,12 @@ import {
   BUILD_CONFIGURATION_ICON_KEYS,
   EXPORT_METHOD_PROFILE_TYPES,
   PROVISIONING_PROFILE_TYPES,
+  appGroupsRequiringProfile,
   profileCoversBundle,
   provisioningProfileType,
+  signingProfileIssues,
+  type ArchiveBundle,
+  type SigningProfile,
   buildDestinationSpecifier,
   genericBuildDestinations,
   parseBuildAgentRunDestinationsPayload,
@@ -629,5 +633,81 @@ describe("profileCoversBundle", () => {
 
   test("treats a bare wildcard as covering everything", () => {
     expect(profileCoversBundle("*", "com.anything.At.All")).toBe(true);
+  });
+});
+
+describe("App Group authorization", () => {
+  const teamId = "ABCDE12345";
+  const local = `${teamId}.com.example.shared`;
+  const registered = "group.com.example.shared";
+  const bundle: ArchiveBundle = {
+    bundleId: "com.example.app",
+    name: "Example",
+    relativePath: "Products/Applications/Example.app",
+    embeddedProfileUuid: null,
+    embeddedProfileName: null,
+    appGroups: [local, registered],
+  };
+  const profile: SigningProfile = {
+    uuid: "mac-profile",
+    name: "Example",
+    teamId,
+    teamName: null,
+    bundleId: bundle.bundleId,
+    type: "APP_STORE",
+    platforms: ["OSX"],
+    expiresAt: "2099-01-01T00:00:00Z",
+    expired: false,
+    xcodeManaged: false,
+    certificateSha1s: [],
+    appGroups: [`${teamId}.*`, registered],
+  };
+
+  test("allows a Mac team's own groups with a wildcard or implicit team access", () => {
+    for (const appGroups of [profile.appGroups, [registered]]) {
+      expect(
+        signingProfileIssues(
+          { ...profile, appGroups },
+          bundle,
+          "APP_STORE_CONNECT",
+          null,
+          "MACOS",
+        ),
+      ).toEqual([]);
+    }
+  });
+
+  test("requires explicit grants for registered groups and rejects foreign team wildcards", () => {
+    const foreign = "OTHER12345.com.example.shared";
+    expect(
+      signingProfileIssues(
+        { ...profile, appGroups: [`${teamId}.*`, "OTHER12345.*", "group.*"] },
+        { ...bundle, appGroups: [local, foreign, registered] },
+        "APP_STORE_CONNECT",
+        teamId,
+        "MACOS",
+      ),
+    ).toEqual([`missing App Groups ${foreign}, ${registered}`]);
+  });
+
+  test("uses the nested bundle's own platform for implicit grants", () => {
+    expect(
+      signingProfileIssues(
+        { ...profile, platforms: ["iOS"] },
+        { ...bundle, platform: "iOS" },
+        "APP_STORE_CONNECT",
+        teamId,
+        "MACOS",
+      ),
+    ).toEqual([`missing App Groups ${local}`]);
+  });
+
+  test("requires a known Mac team and a full team prefix", () => {
+    expect(appGroupsRequiringProfile([local], "macOS", null)).toEqual([local]);
+    expect(appGroupsRequiringProfile([local], null, teamId)).toEqual([local]);
+    const other = [`${teamId}X.shared`, `${teamId}.`];
+    expect(
+      appGroupsRequiringProfile([local, ...other], "macOS", teamId),
+    ).toEqual(other);
   });
 });

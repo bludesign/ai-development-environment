@@ -2,6 +2,10 @@
 
 import {
   EXPORT_METHOD_PROFILE_TYPES,
+  appGroupsRequiringProfile,
+  archiveProfileRequired,
+  buildXcodePlatform,
+  inferMacAppGroupTeam,
   profileCoversBundle,
   signingProfileIssues,
   type ArchiveBundle,
@@ -57,7 +61,7 @@ const SIGNING_OPTIONS_QUERY = `query BuildSigningOptions($buildId: ID!) {
     }
     bundles {
       bundleId name relativePath embeddedProfileUuid embeddedProfileName
-      platform appGroups
+      platform appGroups hasRestrictedEntitlements
     }
   }
 }`;
@@ -93,7 +97,7 @@ function ArchiveExportForm({
       : "DEBUGGING",
   );
   const [signingStyle, setSigningStyle] = useState("AUTOMATIC");
-  const [teamId, setTeamId] = useState("");
+  const [selectedTeam, setTeamId] = useState("");
   // Only what the user picked explicitly. Everything else is derived, so a
   // change of method or team can never leave a stale profile selected.
   const [certificateOverride, setCertificateOverride] = useState("");
@@ -136,6 +140,13 @@ function ArchiveExportForm({
     return () => window.clearTimeout(timer);
   }, [load]);
 
+  const manual = signingStyle === "MANUAL";
+  const teamId =
+    selectedTeam ||
+    (manual && platform === "MACOS" && method === "APP_STORE_CONNECT" && options
+      ? (inferMacAppGroupTeam(options.bundles, options) ?? "")
+      : "");
+
   // Method and team constrain which profiles and certificates are valid, so an
   // explicit pick is dropped when either changes. Adjusting during render rather
   // than in an effect avoids a pass where the selection is briefly invalid.
@@ -147,8 +158,6 @@ function ArchiveExportForm({
     setCertificateOverride("");
   }
 
-  const manual = signingStyle === "MANUAL";
-  const profilesOptional = method === "DEVELOPER_ID";
   const supportsProfiles = EXPORT_METHOD_PROFILE_TYPES[method] !== null;
   const profileLabels = useMemo(
     () => signingProfileLabels(options?.profiles ?? [], locale),
@@ -159,6 +168,11 @@ function ArchiveExportForm({
   );
   const rows = (supportsProfiles ? (options?.bundles ?? []) : []).map(
     (bundle) => {
+      const required = archiveProfileRequired(bundle, platform, {
+        method,
+        teamId: teamId || null,
+        testFlightInternalTestingOnly: false,
+      });
       const matching = (options?.profiles ?? []).filter(
         (profile) =>
           !signingProfileIssues(
@@ -179,8 +193,15 @@ function ArchiveExportForm({
       const override = profileOverrides[bundle.bundleId];
       const selected = override
         ? matching.find((profile) => profile.uuid === override)
-        : (embedded ?? (matching.length === 1 ? matching[0] : undefined));
-      return { bundle, matching, selected };
+        : required || method === "DEVELOPER_ID"
+          ? (embedded ?? (matching.length === 1 ? matching[0] : undefined))
+          : undefined;
+      const requiredGroups = appGroupsRequiringProfile(
+        bundle.appGroups ?? [],
+        bundle.platform ?? buildXcodePlatform(platform, "PHYSICAL_DEVICE"),
+        teamId || selected?.teamId,
+      );
+      return { bundle, matching, selected, required, requiredGroups };
     },
   );
   const profiles = Object.fromEntries(
@@ -217,7 +238,7 @@ function ArchiveExportForm({
     (loading ||
       Boolean(optionsError) ||
       !options?.bundles.length ||
-      (!profilesOptional && rows.some(({ selected }) => !selected)) ||
+      rows.some(({ required, selected }) => required && !selected) ||
       mixedTeams ||
       invalidCertificate ||
       noCommonCertificate);
@@ -415,7 +436,14 @@ function ArchiveExportForm({
                     </Button>
                   </div>
                   {loading && <Spinner />}
-                  {rows.map(({ bundle, matching, selected }) => {
+                  {rows.map((row) => {
+                    const {
+                      bundle,
+                      matching,
+                      selected,
+                      required,
+                      requiredGroups,
+                    } = row;
                     const listed = showAllProfiles
                       ? (options?.profiles ?? []).filter((profile) =>
                           profileCoversBundle(
@@ -433,10 +461,10 @@ function ArchiveExportForm({
                         <p className="mb-2 break-all font-mono text-xs text-muted-foreground">
                           {bundle.bundleId}
                         </p>
-                        {!!bundle.appGroups?.length && (
+                        {!!requiredGroups.length && (
                           <p className="mb-2 text-xs text-muted-foreground [overflow-wrap:anywhere]">
                             {t("requiredAppGroups", {
-                              groups: bundle.appGroups.join(", "),
+                              groups: requiredGroups.join(", "),
                             })}
                           </p>
                         )}
@@ -448,8 +476,7 @@ function ArchiveExportForm({
                             }))
                           }
                           value={
-                            selected?.uuid ??
-                            (profilesOptional ? XCODE_DEFAULT : "")
+                            selected?.uuid ?? (required ? "" : XCODE_DEFAULT)
                           }
                         >
                           <SelectTrigger
@@ -461,7 +488,7 @@ function ArchiveExportForm({
                             <SelectValue placeholder={t("selectProfile")} />
                           </SelectTrigger>
                           <SelectContent>
-                            {profilesOptional && (
+                            {!required && (
                               <SelectItem value={XCODE_DEFAULT}>
                                 {t("defaultProvisioningProfile")}
                               </SelectItem>
@@ -481,7 +508,7 @@ function ArchiveExportForm({
                             ))}
                           </SelectContent>
                         </Select>
-                        {!profilesOptional && !selected && (
+                        {required && !selected && (
                           <p className="mt-1 text-xs text-destructive">
                             {matching.length > 1
                               ? t("multipleMatchingProfiles")

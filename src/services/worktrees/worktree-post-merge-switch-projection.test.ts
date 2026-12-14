@@ -13,7 +13,10 @@ import {
   test,
   vi,
 } from "vitest";
-import { WORKTREE_POST_MERGE_SWITCH_JOB_KIND } from "@ai-development-environment/agent-contract/worktrees";
+import {
+  WORKTREE_DELETE_JOB_KIND,
+  WORKTREE_POST_MERGE_SWITCH_JOB_KIND,
+} from "@ai-development-environment/agent-contract/worktrees";
 import { PrismaClient } from "@/generated/prisma/client";
 import type { AgentControlService } from "@/services/agent-control";
 import type { GitHubService } from "@/services/github";
@@ -139,7 +142,7 @@ afterEach(async () => {
   await prisma.$disconnect();
 });
 
-function complete(status = "SUCCEEDED") {
+function completionHandler(jobKind: string) {
   const registerCompletionHandler = vi.fn();
   const service = new WorktreesService(
     { registerCompletionHandler } as unknown as AgentControlService,
@@ -152,10 +155,13 @@ function complete(status = "SUCCEEDED") {
     },
     "publish",
   ).mockImplementation(() => {});
-  const handler = registerCompletionHandler.mock.calls.find(
-    ([kind]) => kind === WORKTREE_POST_MERGE_SWITCH_JOB_KIND,
+  return registerCompletionHandler.mock.calls.find(
+    ([kind]) => kind === jobKind,
   )![1] as (job: unknown) => Promise<void>;
-  return handler({
+}
+
+function complete(status = "SUCCEEDED") {
+  return completionHandler(WORKTREE_POST_MERGE_SWITCH_JOB_KIND)({
     agentId: "agent",
     codebaseId: payload.codebaseId,
     worktreeId: "primary",
@@ -188,6 +194,45 @@ test("projects the primary worktree and codebase immediately and adds the new lo
     syncState: "IN_SYNC",
     localBranchesJson: '["feature/reviewed","main"]',
     lastCheckedAt: observed,
+  });
+});
+
+test("projects a delayed primary switch after a different worktree was deleted", async () => {
+  await prisma.worktree.create({
+    data: {
+      id: "linked",
+      codebaseId: payload.codebaseId,
+      gitDirectory: "/repo/.git/worktrees/linked",
+      folder: "/linked",
+      relativePath: "../linked",
+      primary: false,
+      branch: "feature/linked",
+    },
+  });
+  await completionHandler(WORKTREE_DELETE_JOB_KIND)({
+    id: "delete-linked",
+    worktreeId: "linked",
+    payloadJson: JSON.stringify({ moveId: null }),
+    resultJson: JSON.stringify({ deleted: true, deletedAt: newer }),
+    status: "SUCCEEDED",
+  });
+
+  await complete();
+
+  expect(
+    await prisma.worktree.findUnique({ where: { id: "linked" } }),
+  ).toBeNull();
+  expect(
+    await prisma.codebase.findUniqueOrThrow({
+      where: { id: payload.codebaseId },
+    }),
+  ).toMatchObject({
+    branch: "main",
+    headSha: payload.mergeCommitSha,
+    localBranchesJson: '["feature/reviewed","main"]',
+    lastCheckedAt: observed,
+    worktreeInventoryObservedAt: null,
+    lastWorktreeDeletedAt: newer,
   });
 });
 

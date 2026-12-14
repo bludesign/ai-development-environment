@@ -696,7 +696,7 @@ describe("WorktreesService", () => {
     const codebase = {
       id: "codebase-1",
       agentId: "agent-1",
-      worktreeInventoryObservedAt: new Date(1),
+      worktreeInventoryObservedAt: null,
     };
     const updateMany = vi.fn(({ data }) => Object.assign(codebase, data));
     const transaction = vi.fn((operations) => Promise.all(operations));
@@ -720,14 +720,16 @@ describe("WorktreesService", () => {
       where: {
         id: codebase.id,
         OR: [
-          { worktreeInventoryObservedAt: null },
-          { worktreeInventoryObservedAt: { lt: deletedAt } },
+          { lastWorktreeDeletedAt: null },
+          { lastWorktreeDeletedAt: { lt: deletedAt } },
         ],
       },
-      data: { worktreeInventoryObservedAt: deletedAt },
+      data: { lastWorktreeDeletedAt: deletedAt },
     });
     await worktrees.report(codebase.agentId, [
+      report(),
       { ...report(), observedAt: new Date(10).toISOString() },
+      { ...report(), observedAt: deletedAt.toISOString() },
     ]);
     expect(transaction).toHaveBeenCalledOnce();
   });
@@ -2584,7 +2586,7 @@ describe("WorktreesService", () => {
 
   test("upserts inventory and tombstones rows absent from a complete scan", async () => {
     const transaction = {
-      codebase: { update: vi.fn() },
+      codebase: { updateMany: vi.fn().mockResolvedValue({ count: 1 }) },
       worktree: {
         upsert: vi.fn().mockResolvedValue({
           id: "worktree-1",
@@ -2610,8 +2612,13 @@ describe("WorktreesService", () => {
 
     await service().report("agent-1", [report()]);
 
-    expect(transaction.codebase.update).toHaveBeenCalledWith(
+    expect(transaction.codebase.updateMany).toHaveBeenCalledWith(
       expect.objectContaining({
+        where: {
+          id: "codebase-1",
+          worktreeInventoryObservedAt: null,
+          lastWorktreeDeletedAt: null,
+        },
         data: expect.objectContaining({
           defaultBranch: "main",
           remoteBranchesJson: JSON.stringify(["main", "release"]),
@@ -2667,7 +2674,10 @@ describe("WorktreesService", () => {
     let tombstoned = 0;
     const transaction = {
       codebase: {
-        update: vi.fn(({ data }) => Object.assign(codebase, data)),
+        updateMany: vi.fn(({ data }) => {
+          Object.assign(codebase, data);
+          return { count: 1 };
+        }),
       },
       worktree: {
         upsert: vi.fn(async () => ({ ...stored })),
@@ -2765,7 +2775,6 @@ describe("WorktreesService", () => {
     const transaction = {
       codebase: {
         updateMany: vi.fn().mockResolvedValue({ count: 0 }),
-        update: vi.fn(),
       },
       worktree: { upsert: vi.fn(), updateMany: vi.fn() },
     };
@@ -2786,7 +2795,27 @@ describe("WorktreesService", () => {
     await service().report("agent-1", [
       { ...report(), observedAt: new Date(10).toISOString() },
     ]);
-    expect(transaction.codebase.update).not.toHaveBeenCalled();
+    expect(transaction.codebase.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          id: "codebase-1",
+          AND: [
+            {
+              OR: [
+                { worktreeInventoryObservedAt: null },
+                { worktreeInventoryObservedAt: { lt: new Date(10) } },
+              ],
+            },
+            {
+              OR: [
+                { lastWorktreeDeletedAt: null },
+                { lastWorktreeDeletedAt: { lt: new Date(10) } },
+              ],
+            },
+          ],
+        },
+      }),
+    );
     expect(transaction.worktree.upsert).not.toHaveBeenCalled();
     expect(transaction.worktree.updateMany).not.toHaveBeenCalled();
   });
@@ -2796,7 +2825,6 @@ describe("WorktreesService", () => {
     const transaction = {
       codebase: {
         updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-        update: vi.fn(),
       },
       worktree: {
         upsert: vi
@@ -2835,7 +2863,7 @@ describe("WorktreesService", () => {
 
   test("does not tombstone saved worktrees after an incomplete scan", async () => {
     const transaction = {
-      codebase: { update: vi.fn() },
+      codebase: { updateMany: vi.fn().mockResolvedValue({ count: 1 }) },
       worktree: {
         upsert: vi.fn().mockResolvedValue({
           id: "worktree-1",
@@ -2869,7 +2897,7 @@ describe("WorktreesService", () => {
 
   test("preserves fetch failures until another attempt and records new errors", async () => {
     const transaction = {
-      codebase: { update: vi.fn() },
+      codebase: { updateMany: vi.fn().mockResolvedValue({ count: 1 }) },
       worktree: { upsert: vi.fn(), updateMany: vi.fn() },
     };
     const prisma = {
@@ -2900,9 +2928,11 @@ describe("WorktreesService", () => {
     ]);
 
     expect(
-      transaction.codebase.update.mock.calls[0]?.[0].data,
+      transaction.codebase.updateMany.mock.calls[0]?.[0].data,
     ).not.toHaveProperty("lastFetchError");
-    expect(transaction.codebase.update.mock.calls[1]?.[0].data).toMatchObject({
+    expect(
+      transaction.codebase.updateMany.mock.calls[1]?.[0].data,
+    ).toMatchObject({
       lastFetchError: "Inventory failed",
     });
   });

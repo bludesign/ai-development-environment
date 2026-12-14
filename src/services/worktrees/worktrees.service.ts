@@ -335,21 +335,26 @@ type EnrichmentReporter = (
   preserveFields?: GitLabMergeRequestSummaryField[],
 ) => void;
 
-function advanceWorktreeInventory(
-  transaction: Prisma.TransactionClient,
-  codebaseId: string,
-  observedAt: Date,
-) {
-  return transaction.codebase.updateMany({
-    where: {
-      id: codebaseId,
-      OR: [
-        { worktreeInventoryObservedAt: null },
-        { worktreeInventoryObservedAt: { lt: observedAt } },
-      ],
-    },
-    data: { worktreeInventoryObservedAt: observedAt },
-  });
+function inventoryCutoffs(observedAt: Date | null): Prisma.CodebaseWhereInput {
+  // An undated legacy scan is only safe before any dated scan or deletion.
+  if (!observedAt)
+    return { worktreeInventoryObservedAt: null, lastWorktreeDeletedAt: null };
+  return {
+    AND: [
+      {
+        OR: [
+          { worktreeInventoryObservedAt: null },
+          { worktreeInventoryObservedAt: { lt: observedAt } },
+        ],
+      },
+      {
+        OR: [
+          { lastWorktreeDeletedAt: null },
+          { lastWorktreeDeletedAt: { lt: observedAt } },
+        ],
+      },
+    ],
+  };
 }
 
 /** Whether writing these values would change the stored row. */
@@ -2272,8 +2277,10 @@ export class WorktreesService {
       }
       const observedAt = report.observedAt ? new Date(report.observedAt) : null;
       if (
-        codebase.worktreeInventoryObservedAt &&
-        (!observedAt || observedAt <= codebase.worktreeInventoryObservedAt)
+        [
+          codebase.worktreeInventoryObservedAt,
+          codebase.lastWorktreeDeletedAt,
+        ].some((cutoff) => cutoff && (!observedAt || observedAt <= cutoff))
       )
         continue;
       const inventory = report.worktrees
@@ -2289,7 +2296,7 @@ export class WorktreesService {
       const reportedGitDirectories = new Set(
         inventory.map((item) => item.gitDirectory),
       );
-      deploymentTargetsChanged ||=
+      const targetsChanged =
         inventory.some((item) => {
           const known = previousByGitDirectory.get(item.gitDirectory);
           return (
@@ -2307,14 +2314,6 @@ export class WorktreesService {
       // something different from what is stored.
       let changed = false;
       await prisma.$transaction(async (transaction) => {
-        if (observedAt) {
-          const accepted = await advanceWorktreeInventory(
-            transaction,
-            codebase.id,
-            observedAt,
-          );
-          if (!accepted.count) return;
-        }
         const codebaseData = {
           defaultBranch: report.defaultBranch,
           localBranchesJson: JSON.stringify(report.localBranches),
@@ -2331,11 +2330,14 @@ export class WorktreesService {
               ? { lastFetchError: report.fetchError }
               : {}),
         };
-        if (storedValuesDiffer(codebase, codebaseData)) changed = true;
-        await transaction.codebase.update({
-          where: { id: codebase.id },
-          data: codebaseData,
+        // A deletion or a newer report may have committed since the initial read.
+        const accepted = await transaction.codebase.updateMany({
+          where: { id: codebase.id, ...inventoryCutoffs(observedAt) },
+          data: { ...codebaseData, worktreeInventoryObservedAt: observedAt },
         });
+        if (!accepted.count) return;
+        deploymentTargetsChanged ||= targetsChanged;
+        if (storedValuesDiffer(codebase, codebaseData)) changed = true;
         const identities: string[] = [];
         for (const item of inventory) {
           identities.push(item.gitDirectory);
@@ -5262,11 +5264,22 @@ export class WorktreesService {
         ? String((payload as Record<string, unknown>).moveId)
         : null;
     const prisma = await getPrismaClient();
-    // Compare timestamps from the same agent. A delayed inventory taken before
-    // Git removed the checkout must not recreate the row after this transaction.
+    // A deletion invalidates older scans without observing other checkouts or
+    // branches. Keep their observation timestamp available for delayed jobs.
     const deletionQueries = (worktreeId: string, codebaseId?: string) => [
       ...(deletedAt && codebaseId
-        ? [advanceWorktreeInventory(prisma, codebaseId, deletedAt)]
+        ? [
+            prisma.codebase.updateMany({
+              where: {
+                id: codebaseId,
+                OR: [
+                  { lastWorktreeDeletedAt: null },
+                  { lastWorktreeDeletedAt: { lt: deletedAt } },
+                ],
+              },
+              data: { lastWorktreeDeletedAt: deletedAt },
+            }),
+          ]
         : []),
       prisma.worktree.deleteMany({ where: { id: worktreeId } }),
     ];

@@ -1,5 +1,9 @@
 import {
   EXPORT_METHOD_PROFILE_TYPES,
+  appGroupsRequiringProfile,
+  archiveProfileRequired,
+  buildXcodePlatform,
+  inferMacAppGroupTeam,
   profileCoversBundle,
   signingProfileIssues,
   type ArchiveBundle,
@@ -75,6 +79,8 @@ function profileCandidates(
           : profileCoversBundle(p.bundleId, bundle.bundleId),
       );
   const rejected = new Set<string>();
+  const target =
+    bundle.platform ?? buildXcodePlatform(platform, "PHYSICAL_DEVICE");
   const matches = possible.flatMap((profile) => {
     const issues = signingProfileIssues(
       profile,
@@ -87,7 +93,11 @@ function profileCandidates(
     if (!profile.platforms.length) issues.push("unknown platform");
     if (!profile.expiresAt || !Number.isFinite(Date.parse(profile.expiresAt)))
       issues.push("unknown expiration date");
-    if (bundle.appGroups?.length && !profile.appGroups)
+    if (
+      !profile.appGroups &&
+      appGroupsRequiringProfile(bundle.appGroups ?? [], target, profile.teamId)
+        .length
+    )
       issues.push("unknown App Groups");
     const certificates = profile.certificateSha1s
       .map((sha1) => sha1.toUpperCase())
@@ -110,8 +120,13 @@ function profileCandidates(
     ];
   });
   if (!matches.length) {
-    const groups = bundle.appGroups?.length
-      ? ` with App Groups ${bundle.appGroups.join(", ")}`
+    const requiredGroups = appGroupsRequiringProfile(
+      bundle.appGroups ?? [],
+      target,
+      settings.teamId,
+    );
+    const groups = requiredGroups.length
+      ? ` with App Groups ${requiredGroups.join(", ")}`
       : "";
     const reason = possible.length
       ? [...rejected].join(", ")
@@ -136,6 +151,14 @@ function commonSigners(rows: { matches: { signers: string[] }[] }[]) {
   return common;
 }
 
+// Xcode's automatic selectors can differ from the common-name prefixes
+// reported by security find-identity for platform-specific certificates.
+const certificatePrefixes = new Map([
+  ["iOS Developer", "iPhone Developer"],
+  ["iOS Distribution", "iPhone Distribution"],
+  ["Mac App Distribution", "3rd Party Mac Developer Application"],
+]);
+
 /** Complete a manual export against the archive and this Mac's current
  * inventory, leaving the configuration and historical snapshots untouched. */
 export function resolveExportSigning(
@@ -148,7 +171,16 @@ export function resolveExportSigning(
     inspection.bundles,
     settings.distributionBundleIdentifier,
   );
+  if (
+    !settings.teamId &&
+    platform === "MACOS" &&
+    settings.method === "APP_STORE_CONNECT"
+  ) {
+    const teamId = inferMacAppGroupTeam(bundles, inspection);
+    if (teamId) settings = { ...settings, teamId };
+  }
   const certificate = settings.signingCertificate;
+  const prefix = certificate && certificatePrefixes.get(certificate);
   const identities = new Set(
     inspection.identities
       .filter(
@@ -156,7 +188,8 @@ export function resolveExportSigning(
           !certificate ||
           sha1.toUpperCase() === certificate.toUpperCase() ||
           name === certificate ||
-          name.startsWith(`${certificate}:`),
+          name.startsWith(`${certificate}:`) ||
+          (prefix && name.startsWith(`${prefix}:`)),
       )
       .map(({ sha1 }) => sha1.toUpperCase()),
   );
@@ -166,8 +199,11 @@ export function resolveExportSigning(
     );
   }
 
-  const rows = bundles.map((bundle) => {
+  const rows = bundles.flatMap((bundle) => {
     const keys = requestedProfile(bundle, settings.provisioningProfiles);
+    // A saved mapping must still be validated even for an optional Mac helper.
+    if (!keys.length && !archiveProfileRequired(bundle, platform, settings))
+      return [];
     const requested = keys.length
       ? settings.provisioningProfiles[keys[0]]
       : undefined;
@@ -179,15 +215,16 @@ export function resolveExportSigning(
       inspection.profiles,
       identities,
     );
-    return { bundle, keys, matches };
+    return [{ bundle, keys, matches }];
   });
+  if (!rows.length) return settings;
 
   // One team and one identity must sign every product. Check this across the
   // whole archive before choosing defaults, regardless of traversal order.
   const common = commonSigners(rows);
   if (!common.size) {
     throw new Error(
-      `No common team and signing certificate for ${bundles.map(bundleLabel).join(", ")}. Select profiles that accept the same installed signing identity.`,
+      `No common team and signing certificate for ${rows.map(({ bundle }) => bundleLabel(bundle)).join(", ")}. Select profiles that accept the same installed signing identity.`,
     );
   }
   // Apply embedded preferences together. Resolving them greedily would make
@@ -205,7 +242,7 @@ export function resolveExportSigning(
   const signers = commonSigners(preferred);
   if (!signers.size) {
     throw new Error(
-      `Conflicting embedded profiles for ${bundles.map(bundleLabel).join(", ")}. Select profiles with a common team and signing certificate.`,
+      `Conflicting embedded profiles for ${rows.map(({ bundle }) => bundleLabel(bundle)).join(", ")}. Select profiles with a common team and signing certificate.`,
     );
   }
   const mappings = new Map(Object.entries(settings.provisioningProfiles));
@@ -231,13 +268,12 @@ export function resolveExportSigning(
     for (const key of keys.length ? keys : [bundle.bundleId])
       mappings.set(key, profile.uuid);
   }
-  const [teamId, sha1] = [...signers][0].split(":");
+  const [teamId, sha1] = [...signers].sort()[0].split(":");
   return {
     ...settings,
     teamId: settings.teamId ?? teamId,
     // A broad selector could otherwise choose a newer key excluded by one profile.
-    signingCertificate:
-      identities.size > 1 && signers.size === 1 ? sha1 : certificate,
+    signingCertificate: identities.size > signers.size ? sha1 : certificate,
     provisioningProfiles: Object.fromEntries(mappings),
   };
 }

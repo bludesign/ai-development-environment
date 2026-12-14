@@ -597,6 +597,7 @@ model Codebase {
   lastCheckedAt                   DateTime?
   lastFetchedAt                   DateTime?
   worktreeInventoryObservedAt     DateTime?
+  lastWorktreeDeletedAt           DateTime?
   lastFetchAttemptAt              DateTime?
   lastFetchError                  String?
   createdAt                       DateTime                 @default(now())

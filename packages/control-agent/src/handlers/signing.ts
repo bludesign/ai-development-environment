@@ -478,7 +478,7 @@ async function readCertificates(
 }
 
 /**
- * Collects the bundles inside an archive that need their own profile.
+ * Collects the bundles inside an archive that can have their own profile.
  *
  * Only apps and app extensions are signed with a profile; the resource bundles
  * that Swift packages emit sit alongside them and must not be offered.
@@ -517,8 +517,8 @@ async function readArchiveBundles(
         timeoutMs,
         signal,
       );
-      const [groups, profile] = await Promise.all([
-        signedAppGroups(
+      const [entitlements, profile] = await Promise.all([
+        signedEntitlements(
           path,
           !forExport && platform === "macOS",
           timeoutMs,
@@ -526,15 +526,28 @@ async function readArchiveBundles(
         ),
         embeddedProfile(path, timeoutMs, signal),
       ]);
+      const groups = appGroups(entitlements);
+      if (entitlements && !groups)
+        throw new Error(
+          `Invalid App Groups in signed entitlements for ${entry.name}`,
+        );
       bundles.push({
         bundleId,
         platform,
         appGroups: groups,
+        ...(platform === "macOS" &&
+          entitlements && {
+            // App Sandbox, Hardened Runtime and get-task-allow do not require
+            // provisioning. App Groups are checked against the export team.
+            hasRestrictedEntitlements: Object.keys(entitlements).some(
+              (key) => !key.startsWith("com.apple.security."),
+            ),
+          }),
         name: basename(entry.name).replace(/\.(app|appex)$/, ""),
         relativePath: relative(archivePath, path).split(sep).join("/"),
         ...profile,
       });
-      // Nested apps and extensions each need their own profile.
+      // Nested apps and extensions have independent signing requirements.
       queue.push(path);
     }
   }
@@ -613,12 +626,12 @@ async function bundleProperties(
 
 /** A profile grants capabilities. Only the signature tells us which groups
  * this bundle actually requested, which may be a subset of that grant. */
-async function signedAppGroups(
+async function signedEntitlements(
   bundlePath: string,
   allowUnsignedMac: boolean,
   timeoutMs: number,
   signal: AbortSignal,
-): Promise<string[] | null> {
+): Promise<Record<string, unknown> | null> {
   const description = `signed entitlements for ${basename(bundlePath)}`;
   const result = await captureCommand({
     command: "/usr/bin/codesign",
@@ -635,10 +648,9 @@ async function signedAppGroups(
   }
   assertCommandSucceeded(result, `Reading ${description}`);
   // codesign exits successfully with no output for a signature with no entitlements.
-  if (!result.stdout.trim()) return [];
-  const groups = appGroups(archiveDictionary(result.stdout, description));
-  if (!groups) throw new Error(`Invalid App Groups in ${description}`);
-  return groups;
+  return result.stdout.trim()
+    ? archiveDictionary(result.stdout, description)
+    : {};
 }
 
 async function embeddedProfile(

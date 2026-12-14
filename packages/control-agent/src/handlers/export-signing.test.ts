@@ -220,6 +220,82 @@ describe("manual archive signing", () => {
     expect(resolved.signingCertificate).toBe(identity.sha1);
   });
 
+  test.each([
+    ["iOS Developer", "iPhone Developer", "iOS"],
+    ["iOS Distribution", "iPhone Distribution", "iOS"],
+    ["Mac App Distribution", "3rd Party Mac Developer Application", "macOS"],
+  ])(
+    "accepts the certificate common name for %s",
+    (selector, prefix, platform) => {
+      const development = selector === "iOS Developer";
+      const resolved = resolveExportSigning(
+        {
+          ...settings,
+          method: development ? "DEBUGGING" : "APP_STORE_CONNECT",
+          signingCertificate: selector,
+        },
+        platform === "macOS" ? "MACOS" : "IOS",
+        {
+          ...inventory,
+          bundles: [{ ...app, platform }],
+          profiles: [
+            {
+              ...host,
+              type: development ? "DEVELOPMENT" : "APP_STORE",
+              platforms: [platform],
+            },
+          ],
+          identities: [{ ...identity, name: `${prefix}: Example (TEAM)` }],
+        },
+      );
+      expect(resolved.signingCertificate).toBe(selector);
+    },
+  );
+
+  test.each([null, "Apple Development"])(
+    "pins an accepted key when %s can select a third, incompatible key",
+    (signingCertificate) => {
+      const second = { ...identity, sha1: "B".repeat(40) };
+      const excluded = { ...identity, sha1: "C".repeat(40) };
+      const accepted = [identity.sha1, second.sha1];
+      const resolved = resolveExportSigning(
+        { ...settings, signingCertificate },
+        "IOS",
+        {
+          ...inventory,
+          identities: [excluded, identity, second],
+          profiles: [
+            { ...host, certificateSha1s: [excluded.sha1, ...accepted] },
+            { ...reporter, certificateSha1s: accepted },
+          ],
+        },
+      );
+      expect(accepted).toContain(resolved.signingCertificate);
+    },
+  );
+
+  test.each([identity.name, identity.sha1.toLowerCase()])(
+    "preserves an exact signing identity %s",
+    (signingCertificate) => {
+      const resolved = resolveExportSigning(
+        { ...settings, signingCertificate },
+        "IOS",
+        {
+          ...inventory,
+          identities: [
+            identity,
+            {
+              ...identity,
+              name: "Apple Development: Other",
+              sha1: "B".repeat(40),
+            },
+          ],
+        },
+      );
+      expect(resolved.signingCertificate).toBe(signingCertificate);
+    },
+  );
+
   test("rejects conflicting embedded preferences regardless of bundle order", () => {
     const other = { ...identity, sha1: "B".repeat(40) };
     const profiles = [
@@ -272,6 +348,137 @@ describe("manual archive signing", () => {
     expect(resolved.provisioningProfiles).toEqual({
       [app.bundleId]: host.uuid,
       [path]: reporter.uuid,
+    });
+  });
+
+  describe("Mac App Store provisioning", () => {
+    const teamId = "ABCDE12345";
+    const store = {
+      ...settings,
+      method: "APP_STORE_CONNECT" as const,
+      teamId,
+      provisioningProfiles: {},
+    };
+    const mac = {
+      ...app,
+      platform: "macOS",
+      hasRestrictedEntitlements: false,
+      embeddedProfileUuid: null,
+      appGroups: [`${teamId}.shared`],
+    };
+    const assets = {
+      ...inventory,
+      identities: [
+        {
+          ...identity,
+          teamId,
+          name: `Apple Distribution: Example (${teamId})`,
+        },
+      ],
+      bundles: [mac],
+      profiles: [],
+    };
+    const macProfile = {
+      ...host,
+      type: "APP_STORE" as const,
+      platforms: ["OSX"],
+      teamId,
+      appGroups: [],
+    };
+
+    test("leaves unrestricted apps and helpers unprovisioned", () => {
+      expect(resolveExportSigning(store, "MACOS", assets)).toBe(store);
+      const resolved = resolveExportSigning(store, "MACOS", {
+        ...assets,
+        bundles: [
+          { ...mac, hasRestrictedEntitlements: true },
+          {
+            ...mac,
+            bundleId: extension.bundleId,
+            relativePath: `${mac.relativePath}/Contents/Library/LoginItems/Helper.app`,
+            appGroups: [],
+          },
+        ],
+        profiles: [macProfile],
+      });
+      expect(resolved.provisioningProfiles).toEqual({
+        [mac.bundleId]: macProfile.uuid,
+      });
+    });
+
+    test("uses a helper's local group to infer the export team only when available", () => {
+      const unassigned = { ...store, teamId: null };
+      const resolved = resolveExportSigning(unassigned, "MACOS", {
+        ...assets,
+        bundles: [
+          { ...mac, hasRestrictedEntitlements: true, appGroups: [] },
+          { ...mac, bundleId: extension.bundleId },
+        ],
+        profiles: [macProfile],
+      });
+      expect(resolved.teamId).toBe(teamId);
+      expect(resolved.provisioningProfiles).toEqual({
+        [mac.bundleId]: macProfile.uuid,
+      });
+      expect(unassigned.teamId).toBeNull();
+      expect(() =>
+        resolveExportSigning(unassigned, "MACOS", {
+          ...assets,
+          identities: [identity],
+        }),
+      ).toThrow(/No compatible provisioning profile/);
+      expect(() =>
+        resolveExportSigning(
+          { ...store, teamId: "OTHER12345" },
+          "MACOS",
+          assets,
+        ),
+      ).toThrow(/No compatible provisioning profile/);
+    });
+
+    test("validates explicit profiles even for an unrestricted Mac app", () => {
+      const pinned = {
+        ...store,
+        provisioningProfiles: { [mac.bundleId]: macProfile.uuid },
+      };
+      expect(() => resolveExportSigning(pinned, "MACOS", assets)).toThrow(
+        /Selected profile host/,
+      );
+      const resolved = resolveExportSigning(pinned, "MACOS", {
+        ...assets,
+        profiles: [{ ...macProfile, appGroups: null }],
+      });
+      expect(resolved.provisioningProfiles).toEqual(
+        pinned.provisioningProfiles,
+      );
+    });
+
+    test("requires profiles for TestFlight, Catalyst, restricted entitlements and registered groups", () => {
+      expect(() =>
+        resolveExportSigning(
+          { ...store, testFlightInternalTestingOnly: true },
+          "MACOS",
+          assets,
+        ),
+      ).toThrow(/No compatible provisioning profile/);
+      expect(() => resolveExportSigning(store, "MAC_CATALYST", assets)).toThrow(
+        /No compatible provisioning profile/,
+      );
+      expect(() =>
+        resolveExportSigning(store, "MACOS", {
+          ...assets,
+          bundles: [{ ...mac, hasRestrictedEntitlements: true }],
+        }),
+      ).toThrow(/No compatible provisioning profile/);
+      expect(() =>
+        resolveExportSigning(store, "MACOS", {
+          ...assets,
+          bundles: [
+            { ...mac, appGroups: [...mac.appGroups, "group.example.shared"] },
+          ],
+          profiles: [macProfile],
+        }),
+      ).toThrow(/missing App Groups group.example.shared/);
     });
   });
 

@@ -83,6 +83,58 @@ afterEach(() => {
 });
 
 describe("ExportSettingsForm", () => {
+  test("defers unconfigured Mac App Store profiles to archive inspection", async () => {
+    const profile = {
+      uuid: "mac-store",
+      name: "Mac Store",
+      bundleId: "com.example.mac",
+      profileType: "APP_STORE",
+      teamId: "ABCDE12345",
+      platforms: ["macOS"],
+      expired: false,
+      certificateSha1s: [],
+      installedAgents: [],
+    };
+    request.mockResolvedValueOnce({
+      signingAgents: [],
+      signingCertificates: [],
+      signingProfiles: [profile],
+    });
+    const onChange = vi.fn();
+    const value = {
+      ...DEFAULT_EXPORT_SETTINGS,
+      method: "APP_STORE_CONNECT" as const,
+      signingStyle: "MANUAL" as const,
+      teamId: profile.teamId,
+    };
+    render(
+      <ExportSettingsForm
+        platform="MACOS"
+        onChange={onChange}
+        onParseSigningRequirements={async () => [
+          {
+            name: "Mac",
+            target: "Mac",
+            bundleId: profile.bundleId,
+            teamId: profile.teamId,
+            platform: "macOS",
+            provisioningProfileSpecifier: null,
+          },
+        ]}
+        value={value}
+      />,
+    );
+    const parse = screen.getByRole<HTMLButtonElement>("button", {
+      name: "Parse project",
+    });
+    await waitFor(() => expect(parse.disabled).toBe(false));
+    fireEvent.click(parse);
+    await waitFor(() => expect(onChange).toHaveBeenCalledWith(value));
+    expect(
+      screen.queryByText(/No profile selected for this bundle/),
+    ).toBeNull();
+  });
+
   test("preserves choices and leaves ambiguous or missing extension profiles unresolved", async () => {
     const app = {
       name: "Example",

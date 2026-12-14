@@ -321,6 +321,39 @@ describe("inspectSigningAssets", () => {
     );
   });
 
+  test("reports provisioning needs independently for a Mac app and its sandboxed helper", async () => {
+    const helper = join(app, "Contents", "Library", "LoginItems", "Helper.app");
+    await bundle(join(app, "Contents"), { CFBundleIdentifier: "example.mac" });
+    await bundle(join(helper, "Contents"), {
+      CFBundleIdentifier: "example.mac.helper",
+    });
+    signatures.set(app, {
+      stdout: plistDocument({
+        "com.apple.security.app-sandbox": true,
+        "keychain-access-groups": ["ABCDE12345.example.mac"],
+      }),
+    });
+    signatures.set(helper, {
+      stdout: plistDocument({
+        "com.apple.security.app-sandbox": true,
+        "com.apple.security.get-task-allow": true,
+        "com.apple.security.cs.allow-jit": true,
+        "com.apple.security.network.client": true,
+        [groupKey]: ["ABCDE12345.shared"],
+      }),
+    });
+    for (const forExport of [false, true]) {
+      expect((await inspect(forExport)).bundles).toMatchObject([
+        { bundleId: "example.mac", hasRestrictedEntitlements: true },
+        {
+          bundleId: "example.mac.helper",
+          hasRestrictedEntitlements: false,
+          appGroups: ["ABCDE12345.shared"],
+        },
+      ]);
+    }
+  });
+
   test("lets the picker inspect unsigned macOS apps without assuming they requested no groups", async () => {
     await bundle(join(app, "Contents"), { CFBundleIdentifier: "example.mac" });
     signatures.set(app, {
