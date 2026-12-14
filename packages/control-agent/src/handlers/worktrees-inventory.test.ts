@@ -1,4 +1,4 @@
-import { readFile, realpath, stat, writeFile } from "node:fs/promises";
+import { readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { describe, expect, test } from "vitest";
@@ -95,6 +95,53 @@ describe("worktree inventory and inspection", () => {
       baseBehind: 0,
     });
   });
+
+  test.each(["removed", "prunable", "locked"])(
+    "rechecks Git when a linked folder disappears during inspection (%s)",
+    async (state) => {
+      const folder = await realpath(await repository());
+      await git(folder, "remote", "set-url", "origin", await localRemote());
+      const linked = `${folder}-linked`;
+      temporaryDirectories.push(linked);
+      await git(folder, "worktree", "add", "-b", "feature/race", linked);
+
+      const inventory = await discoverWorktrees(
+        folder,
+        new Map(),
+        "main",
+        10_000,
+        new AbortController().signal,
+        async (_identity, inspect, path) => {
+          if (path === linked) {
+            if (state === "removed") {
+              await git(folder, "worktree", "remove", linked);
+            } else {
+              if (state === "locked")
+                await git(folder, "worktree", "lock", linked);
+              await rm(linked, { recursive: true });
+            }
+          }
+          return inspect();
+        },
+      );
+
+      expect(inventory.complete).toBe(true);
+      expect(inventory.worktrees[0]).toMatchObject({
+        folder,
+        primary: true,
+        availability: "AVAILABLE",
+      });
+      if (state === "locked") {
+        expect(inventory.worktrees[1]).toMatchObject({
+          folder: linked,
+          availability: "ERROR",
+          error: expect.stringContaining("ENOENT"),
+        });
+      } else {
+        expect(inventory.worktrees).toHaveLength(1);
+      }
+    },
+  );
 
   test("refreshes the remote default branch when origin HEAD changes", async () => {
     const folder = await repository();

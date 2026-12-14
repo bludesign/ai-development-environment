@@ -335,6 +335,23 @@ type EnrichmentReporter = (
   preserveFields?: GitLabMergeRequestSummaryField[],
 ) => void;
 
+function advanceWorktreeInventory(
+  transaction: Prisma.TransactionClient,
+  codebaseId: string,
+  observedAt: Date,
+) {
+  return transaction.codebase.updateMany({
+    where: {
+      id: codebaseId,
+      OR: [
+        { worktreeInventoryObservedAt: null },
+        { worktreeInventoryObservedAt: { lt: observedAt } },
+      ],
+    },
+    data: { worktreeInventoryObservedAt: observedAt },
+  });
+}
+
 /** Whether writing these values would change the stored row. */
 function storedValuesDiffer(
   stored: Record<string, unknown>,
@@ -2291,16 +2308,11 @@ export class WorktreesService {
       let changed = false;
       await prisma.$transaction(async (transaction) => {
         if (observedAt) {
-          const accepted = await transaction.codebase.updateMany({
-            where: {
-              id: codebase.id,
-              OR: [
-                { worktreeInventoryObservedAt: null },
-                { worktreeInventoryObservedAt: { lt: observedAt } },
-              ],
-            },
-            data: { worktreeInventoryObservedAt: observedAt },
-          });
+          const accepted = await advanceWorktreeInventory(
+            transaction,
+            codebase.id,
+            observedAt,
+          );
           if (!accepted.count) return;
         }
         const codebaseData = {
@@ -5223,8 +5235,15 @@ export class WorktreesService {
     resultJson?: string | null;
   }) {
     let cleanupWarnings: string[] = [];
+    let deletedAt: Date | null = null;
     try {
       const result = JSON.parse(job.resultJson ?? "{}");
+      if (
+        typeof result?.deletedAt === "string" &&
+        !Number.isNaN(Date.parse(result.deletedAt))
+      ) {
+        deletedAt = new Date(result.deletedAt);
+      }
       if (Array.isArray(result?.buildDataCleanup?.warnings)) {
         cleanupWarnings = result.buildDataCleanup.warnings.filter(
           (warning: unknown): warning is string =>
@@ -5232,7 +5251,7 @@ export class WorktreesService {
         );
       }
     } catch {
-      // Older agents do not report build-data cleanup results.
+      // Older agents may omit deletion details.
     }
     const payload: unknown = JSON.parse(job.payloadJson);
     const moveId =
@@ -5243,6 +5262,14 @@ export class WorktreesService {
         ? String((payload as Record<string, unknown>).moveId)
         : null;
     const prisma = await getPrismaClient();
+    // Compare timestamps from the same agent. A delayed inventory taken before
+    // Git removed the checkout must not recreate the row after this transaction.
+    const deletionQueries = (worktreeId: string, codebaseId?: string) => [
+      ...(deletedAt && codebaseId
+        ? [advanceWorktreeInventory(prisma, codebaseId, deletedAt)]
+        : []),
+      prisma.worktree.deleteMany({ where: { id: worktreeId } }),
+    ];
     if (moveId) {
       const move = await prisma.worktreeMove.findUnique({
         where: { id: moveId },
@@ -5271,7 +5298,7 @@ export class WorktreesService {
         return;
       }
       await prisma.$transaction([
-        prisma.worktree.deleteMany({ where: { id: move.sourceWorktreeId } }),
+        ...deletionQueries(move.sourceWorktreeId, move.sourceCodebaseId),
         prisma.worktreeMove.update({
           where: { id: move.id },
           data: {
@@ -5291,7 +5318,9 @@ export class WorktreesService {
       where: { id: job.worktreeId },
       select: { codebaseId: true, branch: true, highlightColor: true },
     });
-    await prisma.worktree.deleteMany({ where: { id: job.worktreeId } });
+    await prisma.$transaction(
+      deletionQueries(job.worktreeId, worktree?.codebaseId),
+    );
     this.publish(job.worktreeId, worktree?.codebaseId ?? null);
     if (cleanupWarnings.length && this.notifications) {
       try {

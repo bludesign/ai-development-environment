@@ -763,15 +763,21 @@ export async function discoverWorktrees(
   worktrees: WorktreeInventoryItem[];
 }> {
   const rootFolder = await realpath(rootFolderValue);
-  const list = requireSuccess(
-    await git(
-      rootFolder,
-      ["worktree", "list", "--porcelain"],
-      timeoutMs,
-      signal,
-    ),
-    "Could not list Git worktrees",
-  );
+  const listWorktrees = async () => {
+    const list = requireSuccess(
+      await git(
+        rootFolder,
+        ["worktree", "list", "--porcelain"],
+        timeoutMs,
+        signal,
+      ),
+      "Could not list Git worktrees",
+    );
+    if (list.outputTruncated)
+      throw new Error("Git worktree list was truncated");
+    return parseWorktreeList(list.stdout).filter((entry) => !entry.prunable);
+  };
+  const entries = await listWorktrees();
   const remoteHead = await git(
     rootFolder,
     ["ls-remote", "--symref", "origin", "HEAD"],
@@ -818,10 +824,7 @@ export async function discoverWorktrees(
     .map((branch) => branch.trim())
     .filter((branch) => branch && branch !== "HEAD")
     .sort((first, second) => first.localeCompare(second));
-  const entries = parseWorktreeList(list.stdout).filter(
-    (entry) => !entry.prunable,
-  );
-  const worktrees: WorktreeInventoryItem[] = [];
+  let worktrees: WorktreeInventoryItem[] = [];
   for (let index = 0; index < entries.length; index += 1) {
     const entry = entries[index]!;
     let identity: string | null = null;
@@ -843,6 +846,18 @@ export async function discoverWorktrees(
       await (identity && withInspection
         ? withInspection(identity, inspect, entry.folder)
         : inspect()),
+    );
+  }
+  // A deletion can finish while inspection waits for the checkout lock.
+  // Never report a vanished checkout under the error fallback's folder identity.
+  if (
+    worktrees.some((item) => !item.primary && item.availability === "ERROR")
+  ) {
+    const registered = new Set(
+      (await listWorktrees()).map((entry) => entry.folder),
+    );
+    worktrees = worktrees.filter(
+      (item, index) => item.primary || registered.has(entries[index]!.folder),
     );
   }
   return {
@@ -3073,6 +3088,7 @@ export const deleteWorktree: AgentJobHandler = async (
     ),
     "Could not remove the worktree",
   );
+  const deletedAt = new Date().toISOString();
   if (buildDataTargets.length) {
     try {
       const result = (await deleteBuildData(
@@ -3111,6 +3127,7 @@ export const deleteWorktree: AgentJobHandler = async (
     ...successfulProcess,
     moveId: input.moveId,
     deleted: true,
+    deletedAt,
     branch,
     remoteBranchDeleted: input.deleteRemoteBranch,
     buildDataCleanup,

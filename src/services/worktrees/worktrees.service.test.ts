@@ -684,6 +684,54 @@ describe("WorktreesService", () => {
     });
   });
 
+  test("rejects inventory scans started before a successful worktree deletion", async () => {
+    const registerCompletionHandler = vi.fn();
+    const worktrees = service({
+      registerCompletionHandler,
+    } as unknown as AgentControlService);
+    const complete = registerCompletionHandler.mock.calls.find(
+      ([kind]) => kind === "worktree.delete",
+    )![1];
+    const deletedAt = new Date(20);
+    const codebase = {
+      id: "codebase-1",
+      agentId: "agent-1",
+      worktreeInventoryObservedAt: new Date(1),
+    };
+    const updateMany = vi.fn(({ data }) => Object.assign(codebase, data));
+    const transaction = vi.fn((operations) => Promise.all(operations));
+    getPrismaClient.mockResolvedValue({
+      codebase: { findUnique: vi.fn().mockResolvedValue(codebase), updateMany },
+      worktree: {
+        findUnique: vi.fn().mockResolvedValue({ codebaseId: codebase.id }),
+        deleteMany: vi.fn(),
+        findMany: vi.fn().mockResolvedValue([]),
+      },
+      $transaction: transaction,
+    });
+    await complete({
+      id: "delete-job",
+      worktreeId: "deleted-worktree",
+      status: "SUCCEEDED",
+      payloadJson: JSON.stringify({ moveId: null }),
+      resultJson: JSON.stringify({ deleted: true, deletedAt }),
+    });
+    expect(updateMany).toHaveBeenCalledWith({
+      where: {
+        id: codebase.id,
+        OR: [
+          { worktreeInventoryObservedAt: null },
+          { worktreeInventoryObservedAt: { lt: deletedAt } },
+        ],
+      },
+      data: { worktreeInventoryObservedAt: deletedAt },
+    });
+    await worktrees.report(codebase.agentId, [
+      { ...report(), observedAt: new Date(10).toISOString() },
+    ]);
+    expect(transaction).toHaveBeenCalledOnce();
+  });
+
   test("removes a deleted worktree even when Xcode cleanup or its warning delivery fails", async () => {
     let complete: ((job: Record<string, unknown>) => Promise<void>) | undefined;
     const control = {
@@ -707,7 +755,9 @@ describe("WorktreesService", () => {
         }),
         deleteMany,
       },
-      $transaction: vi.fn((callback) => callback({})),
+      $transaction: vi.fn((input) =>
+        Array.isArray(input) ? Promise.all(input) : input({}),
+      ),
     });
     new WorktreesService(
       control,
