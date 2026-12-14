@@ -2,6 +2,7 @@
 
 import {
   parseXcodeDeveloperDir,
+  type XcodeIdentity,
   type XcodeInstallation,
 } from "@ai-development-environment/agent-contract/builds";
 import { useTranslations } from "next-intl";
@@ -80,6 +81,70 @@ export function useBuildXcodes(
   return result?.worktreeId === worktreeId
     ? result
     : { status: "loading", entries: [] };
+}
+
+/** Manual paths and symlinks may be absent from the canonical inventory. */
+export function useTestProductXcode(
+  worktreeId: string,
+  catalog: XcodeCatalog,
+  developerDir: XcodeChoice,
+) {
+  const listed = catalog.entries.find((entry) =>
+    developerDir === null
+      ? entry.isDefault
+      : entry.developerDir === developerDir,
+  );
+  const needsLookup =
+    developerDir !== undefined &&
+    !listed &&
+    (catalog.status === "ready" || catalog.status === "failed");
+  const [lookup, setLookup] = useState<{
+    worktreeId: string;
+    developerDir: XcodeChoice;
+    xcode?: XcodeIdentity;
+    error?: string;
+  }>();
+  useEffect(() => {
+    if (!needsLookup) return;
+    let disposed = false;
+    void controlPlaneRequest<{ resolveBuildXcode: XcodeIdentity }>(
+      `mutation ResolveBuildXcode($worktreeId: ID!, $xcodeDeveloperDir: String) {
+        resolveBuildXcode(worktreeId: $worktreeId, xcodeDeveloperDir: $xcodeDeveloperDir) {
+          developerDir version buildNumber
+        }
+      }`,
+      { worktreeId, xcodeDeveloperDir: developerDir },
+    ).then(
+      ({ resolveBuildXcode }) => {
+        if (!disposed)
+          setLookup({ worktreeId, developerDir, xcode: resolveBuildXcode });
+      },
+      (error: unknown) => {
+        if (!disposed)
+          setLookup({
+            worktreeId,
+            developerDir,
+            error: error instanceof Error ? error.message : String(error),
+          });
+      },
+    );
+    return () => {
+      disposed = true;
+    };
+  }, [worktreeId, developerDir, needsLookup]);
+  const current =
+    needsLookup &&
+    lookup?.worktreeId === worktreeId &&
+    lookup.developerDir === developerDir
+      ? lookup
+      : undefined;
+  return {
+    xcode: listed ?? current?.xcode,
+    error: current?.error,
+    loading:
+      developerDir !== undefined &&
+      (catalog.status === "loading" || (needsLookup && !current)),
+  };
 }
 
 function versionLabel(entry: XcodeInstallation) {

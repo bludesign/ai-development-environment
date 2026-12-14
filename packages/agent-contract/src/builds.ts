@@ -509,10 +509,12 @@ export type BuildWorktreeIdentity = {
 };
 
 export type BuildSourceDiscoverPayload = BuildWorktreeIdentity;
-export type XcodeInstallation = {
+export type XcodeIdentity = {
   version: string;
   buildNumber: string;
   developerDir: string;
+};
+export type XcodeInstallation = XcodeIdentity & {
   isDefault: boolean;
 };
 export type BuildSourceParsePayload = BuildWorktreeIdentity & {
@@ -545,6 +547,8 @@ export type BuildAgentRunDestinationsPayload = {
 export type BuildJobPayload = BuildWorktreeIdentity & {
   buildId: string;
   artifactDirectory: string;
+  /** Actual toolchain that produced the captured test products, when recorded. */
+  priorXcode?: XcodeIdentity;
   requireCleanWorktree?: boolean;
   /** Stable, worktree-owned Xcode cache directory. Absent on legacy jobs. */
   derivedDataPath?: string;
@@ -723,6 +727,21 @@ export function parseXcodeDeveloperDir(value: unknown): string | null {
     );
   }
   return path.endsWith(".app") ? `${path}/Contents/Developer` : path;
+}
+
+export function parseXcodeIdentity(value: unknown): XcodeIdentity {
+  const input = objectValue(value, "Xcode installation");
+  const developerDir = parseXcodeDeveloperDir(input.developerDir);
+  if (!developerDir) throw new Error("Missing Xcode developer directory");
+  return {
+    developerDir,
+    version: stringValue(input.version, "Xcode version"),
+    buildNumber: stringValue(input.buildNumber, "Xcode build number"),
+  };
+}
+
+export function sameXcode(a: XcodeIdentity, b: XcodeIdentity) {
+  return a.developerDir === b.developerDir && a.buildNumber === b.buildNumber;
 }
 
 function worktreeIdentity(value: JsonObject): BuildWorktreeIdentity {
@@ -1307,6 +1326,18 @@ export function parseBuildSourceDiscoverPayload(
   return worktreeIdentity(objectValue(value, "source discovery payload"));
 }
 
+export function parseBuildXcodesPayload(value: unknown) {
+  const input = objectValue(value, "Xcode inspection payload");
+  return {
+    ...worktreeIdentity(input),
+    // Omit the selection for inventory. Explicit null resolves the active Xcode.
+    xcodeDeveloperDir:
+      input.xcodeDeveloperDir === undefined
+        ? undefined
+        : parseXcodeDeveloperDir(input.xcodeDeveloperDir),
+  };
+}
+
 export function parseBuildSourceParsePayload(
   value: unknown,
 ): BuildSourceParsePayload {
@@ -1410,6 +1441,9 @@ export function parseBuildJobPayload(value: unknown): BuildJobPayload {
     ...worktreeIdentity(input),
     ...parseCleanWorktreeBuild(input),
     buildId: stringValue(input.buildId, "build job payload.buildId"),
+    ...(input.priorXcode != null && {
+      priorXcode: parseXcodeIdentity(input.priorXcode),
+    }),
     artifactDirectory: stringValue(
       input.artifactDirectory,
       "build job payload.artifactDirectory",

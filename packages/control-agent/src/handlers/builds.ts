@@ -43,6 +43,8 @@ import {
   parseBuildRemoteDeploymentPayload,
   parseBuildSourceDiscoverPayload,
   parseBuildSourceParsePayload,
+  parseBuildXcodesPayload,
+  sameXcode,
   genericBuildDestinations,
   buildDestinationPlatform,
   buildDestinationSpecifier,
@@ -76,6 +78,7 @@ import { captureCommand, type CaptureResult } from "../capture-command.js";
 import { worktreeCodeStateHash } from "../git-code-state.js";
 import { withRepositoryMetadata } from "../repository-metadata.js";
 import {
+  activeXcode,
   installedXcodes,
   requireSelectedXcode,
 } from "../xcode-installations.js";
@@ -891,13 +894,38 @@ export const discoverBuildSources: AgentJobHandler = async (
   };
 };
 
+async function resolveBuildXcode(
+  developerDir: string | null,
+  timeoutMs: number,
+  signal: AbortSignal,
+) {
+  const xcode = developerDir
+    ? await requireSelectedXcode(developerDir, timeoutMs, signal)
+    : await activeXcode(timeoutMs, signal);
+  if (!xcode)
+    throw new Error(
+      "Could not identify the agent's active Xcode. Select an installed Xcode.",
+    );
+  return xcode;
+}
+
 export const inspectInstalledXcodes: AgentJobHandler = async (
   payload,
   timeoutMs,
   signal,
 ) => {
-  const input = parseBuildSourceDiscoverPayload(payload);
+  const input = parseBuildXcodesPayload(payload);
   await validateWorktree(input, timeoutMs, signal);
+  if (input.xcodeDeveloperDir !== undefined) {
+    return {
+      ...successfulProcess,
+      xcode: await resolveBuildXcode(
+        input.xcodeDeveloperDir,
+        timeoutMs,
+        signal,
+      ),
+    };
+  }
   return {
     ...successfulProcess,
     xcodes: await installedXcodes(timeoutMs, signal),
@@ -3540,11 +3568,18 @@ const runIosBuildWithPaths: AgentJobHandler = async (
   );
   if (skipped) return skipped;
   await validateSource(folder, input.source);
-  const xcode = await requireSelectedXcode(
-    input.advancedSettings.xcodeDeveloperDir,
-    timeoutMs,
-    signal,
-  );
+  // Freeze the active directory for the entire test build, including its hooks.
+  // Recheck the producer here in case Xcode changed after queue admission.
+  const selectedXcode = input.advancedSettings.xcodeDeveloperDir;
+  const xcode =
+    selectedXcode || input.action === "BUILD_FOR_TESTING" || input.priorXcode
+      ? await resolveBuildXcode(selectedXcode, timeoutMs, signal)
+      : null;
+  if (input.priorXcode && (!xcode || !sameXcode(input.priorXcode, xcode))) {
+    throw new Error(
+      "Select the same Xcode as the prior Build for Testing result",
+    );
+  }
   const developerDir = xcode?.developerDir;
   const env = xcodeEnvironment(developerDir);
   const xcodeInput = {
@@ -3952,6 +3987,7 @@ const runIosBuildWithPaths: AgentJobHandler = async (
       const codeStateObservedAt = new Date().toISOString();
       const completedResult = {
         exitCode,
+        ...(xcode && { xcode }),
         signal: buildResult?.signal ?? preflightResult?.signal ?? null,
         timedOut,
         cancelled,

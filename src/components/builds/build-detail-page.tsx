@@ -1,5 +1,7 @@
 "use client";
 
+import type { XcodeIdentity } from "@ai-development-environment/agent-contract/builds";
+
 import {
   useBreadcrumbLabel,
   useBreadcrumbFallback,
@@ -610,6 +612,7 @@ export function BuildDetailPage({
     ? ["TEST", "TEST_WITHOUT_BUILDING"].includes(build.action)
     : false;
   const snapshot = build?.snapshot ?? {};
+  const xcode = snapshot.xcode as XcodeIdentity | undefined;
   const repository = snapshot.repository as { name?: string } | undefined;
   const worktree = snapshot.worktree as
     | { branch?: string | null; folder?: string; headSha?: string | null }
@@ -1053,10 +1056,12 @@ export function BuildDetailPage({
                       <Detail
                         label={t("xcode")}
                         value={
-                          typeof configuration?.advancedSettings
-                            ?.xcodeDeveloperDir === "string"
-                            ? configuration.advancedSettings.xcodeDeveloperDir
-                            : t("xcodeAgentDefault")
+                          xcode
+                            ? `Xcode ${xcode.version} (${xcode.buildNumber}) · ${xcode.developerDir}`
+                            : typeof configuration?.advancedSettings
+                                  ?.xcodeDeveloperDir === "string"
+                              ? configuration.advancedSettings.xcodeDeveloperDir
+                              : t("xcodeAgentDefault")
                         }
                         mono
                       />

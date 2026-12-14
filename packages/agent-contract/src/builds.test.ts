@@ -22,6 +22,7 @@ import {
   parseBuildReportPayload,
   parseBuildSource,
   parseBuildSourceParsePayload,
+  parseBuildXcodesPayload,
   parseXcodeDeveloperDir,
   resolveCollectDsyms,
   xcodeCommandPrefix,
@@ -106,6 +107,45 @@ describe("iOS build agent contract", () => {
         },
       }).xcodeDeveloperDir,
     ).toBe(developerDir);
+  });
+
+  test("distinguishes Xcode inventory from resolving the default or a pin", () => {
+    const input = buildPayload();
+    expect(parseBuildXcodesPayload(input).xcodeDeveloperDir).toBeUndefined();
+    expect(
+      parseBuildXcodesPayload({ ...input, xcodeDeveloperDir: null })
+        .xcodeDeveloperDir,
+    ).toBeNull();
+    expect(
+      parseBuildXcodesPayload({
+        ...input,
+        xcodeDeveloperDir: "/Applications/Xcode.app",
+      }).xcodeDeveloperDir,
+    ).toBe("/Applications/Xcode.app/Contents/Developer");
+  });
+
+  test.each([
+    { buildNumber: "" },
+    { developerDir: null },
+    { developerDir: "Xcode.app" },
+  ])("rejects an invalid prior Xcode identity %j", (invalid) => {
+    expect(() =>
+      parseBuildJobPayload({
+        ...buildPayload(),
+        action: "TEST_WITHOUT_BUILDING",
+        advancedSettings: {
+          priorBuildForTestingId: "prior",
+          priorTestProductsPath:
+            "/tmp/builds/prior/test-products.xctestproducts",
+        },
+        priorXcode: {
+          version: "27.3",
+          buildNumber: "27C47",
+          developerDir: "/Applications/Xcode.app/Contents/Developer",
+          ...invalid,
+        },
+      }),
+    ).toThrow("Xcode");
   });
 
   test.each([

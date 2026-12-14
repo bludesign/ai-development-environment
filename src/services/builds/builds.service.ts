@@ -64,6 +64,8 @@ import {
   parseBuildExportSettings,
   parseBuildSource,
   parseXcodeDeveloperDir,
+  parseXcodeIdentity,
+  sameXcode,
   xcodeCommandPrefix,
   resolveCollectDsyms,
   type BuildAction,
@@ -75,6 +77,7 @@ import {
   type BuildScriptSnapshot,
   type BuildSigningRequirement,
   type BuildSourceKind,
+  type XcodeIdentity,
   type XcodeInstallation,
 } from "@ai-development-environment/agent-contract/builds";
 import {
@@ -2187,21 +2190,22 @@ export class BuildsService {
     if (!Array.isArray(result.xcodes))
       throw new Error("Invalid Xcode discovery result");
     return result.xcodes.map((item: unknown) => {
-      const { version, buildNumber, developerDir, isDefault } = objectValue(
-        item,
-        "Xcode installation",
-      );
-      const path = parseXcodeDeveloperDir(developerDir);
-      if (
-        !path ||
-        typeof version !== "string" ||
-        typeof buildNumber !== "string" ||
-        typeof isDefault !== "boolean"
-      ) {
+      const { isDefault } = objectValue(item, "Xcode installation");
+      if (typeof isDefault !== "boolean") {
         throw new Error("Invalid Xcode installation reported by the agent");
       }
-      return { version, buildNumber, developerDir: path, isDefault };
+      return { ...parseXcodeIdentity(item), isDefault };
     });
+  }
+
+  async resolveXcode(worktreeId: string, developerDir: string | null) {
+    const result = await this.discoverOnMac(
+      worktreeId,
+      randomUUID(),
+      IOS_XCODES_INSPECT_JOB_KIND,
+      parseXcodeDeveloperDir(developerDir),
+    );
+    return parseXcodeIdentity(result.xcode);
   }
 
   async discoverSources(worktreeId: string, requestId: string) {
@@ -2218,6 +2222,7 @@ export class BuildsService {
     requestId: string,
     kind:
       typeof IOS_SOURCE_DISCOVER_JOB_KIND | typeof IOS_XCODES_INSPECT_JOB_KIND,
+    xcodeDeveloperDir?: string | null,
   ) {
     const worktree = await this.requireWorktree(
       worktreeId,
@@ -2231,7 +2236,10 @@ export class BuildsService {
       codebaseId: worktree.codebaseId,
       worktreeId: worktree.id,
       kind,
-      payload: this.identity(worktree),
+      payload: {
+        ...this.identity(worktree),
+        ...(xcodeDeveloperDir !== undefined && { xcodeDeveloperDir }),
+      },
       idempotencyKey: `${kind.replaceAll(".", ":")}:${cleanName(requestId, "Request ID", 200)}:${worktree.id}`,
       timeoutSeconds: 60,
       visibility: "SYSTEM",
@@ -3117,6 +3125,7 @@ export class BuildsService {
           },
         })
       : null;
+    let priorXcode: XcodeIdentity | undefined;
     if (action === "TEST_WITHOUT_BUILDING") {
       if (!advancedSettings.priorBuildForTestingId) {
         throw new Error(
@@ -3189,7 +3198,18 @@ export class BuildsService {
       const priorAdvancedSettings = parseBuildAdvancedSettings(
         priorConfiguration.advancedSettings ?? {},
       );
-      if (priorAdvancedSettings.xcodeDeveloperDir !== xcodeDeveloperDir) {
+      // Old agents recorded only the requested path. For newer results compare
+      // the actual toolchains, including aliases and changes to the Mac default.
+      if (priorSnapshot.xcode != null) {
+        priorXcode = parseXcodeIdentity(priorSnapshot.xcode);
+      }
+      const matchesXcode = priorXcode
+        ? sameXcode(
+            priorXcode,
+            await this.resolveXcode(worktree.id, xcodeDeveloperDir),
+          )
+        : priorAdvancedSettings.xcodeDeveloperDir === xcodeDeveloperDir;
+      if (!matchesXcode) {
         throw new Error(
           "Select the same Xcode as the prior Build for Testing result",
         );
@@ -3393,6 +3413,7 @@ export class BuildsService {
     const payload = {
       ...this.identity(worktree),
       buildId,
+      ...(priorXcode && { priorXcode }),
       ...((input.automaticBuild || input.reviewedCheckout) && {
         requireCleanWorktree: true,
       }),
@@ -5494,11 +5515,15 @@ export class BuildsService {
         : new Date();
     const completedAt = finalStateHash ? observedAt : new Date();
     const warnings = stringArray(result.warnings);
+    const xcode =
+      !android && result.xcode != null
+        ? parseXcodeIdentity(result.xcode)
+        : null;
     let snapshotJson = build.snapshotJson;
     let notification: NotificationRecord | null = null;
     await prisma.$transaction(async (transaction) => {
       let snapshotChanged = false;
-      if (sourceStateHash || warnings.length) {
+      if (sourceStateHash || warnings.length || xcode) {
         // Concurrent completion callbacks may already have projected newer warnings.
         const current = await transaction.build.findUniqueOrThrow({
           where: { id: build.id },
@@ -5510,6 +5535,10 @@ export class BuildsService {
           "build snapshot",
         );
         const existing = stringArray(snapshot.warnings);
+        if (xcode && !snapshot.xcode) {
+          snapshot.xcode = xcode;
+          snapshotChanged = true;
+        }
         if (warnings.some((warning) => !existing.includes(warning))) {
           snapshot.warnings = [...new Set([...existing, ...warnings])];
           snapshotChanged = true;

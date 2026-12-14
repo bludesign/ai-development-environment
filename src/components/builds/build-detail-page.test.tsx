@@ -95,6 +95,11 @@ const build = {
     state: "Booted",
   },
   snapshot: {
+    xcode: {
+      version: "27.2",
+      buildNumber: "27B52",
+      developerDir: "/Applications/Xcode.app/Contents/Developer",
+    },
     repository: { name: "Example App" },
     worktree: {
       id: "worktree-1",
@@ -431,6 +436,11 @@ describe("BuildDetailPage", () => {
     render(<BuildDetailPage buildId="build-1" publicOrigin={null} />);
 
     expect(await screen.findByText("Development")).toBeDefined();
+    expect(
+      screen.getByText(
+        "Xcode 27.2 (27B52) · /Applications/Xcode.app/Contents/Developer",
+      ),
+    ).toBeDefined();
     const summary = screen.getByTestId("build-summary");
     expect(summary.className).toContain("bg-blue-500/10");
     expect(summary.className).toContain("border-l-blue-500");

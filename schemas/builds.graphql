@@ -793,6 +793,16 @@ type DiscoveredBuildSource {
   relativePath: String!
 }
 
+"The toolchain resolved on the Mac, including the target of an Xcode alias."
+type BuildXcodeIdentity {
+  "Xcode marketing version."
+  version: String!
+  "Apple build number distinguishing releases with the same version."
+  buildNumber: String!
+  "Canonical path to the installation's Contents/Developer directory."
+  developerDir: String!
+}
+
 "A full Xcode installation on the Mac that hosts a worktree."
 type BuildXcode {
   "Xcode marketing version."
@@ -1374,6 +1384,13 @@ extend type Mutation {
     "Unique identifier for this discovery request."
     requestId: ID!
   ): [BuildXcode!]!
+  "Resolves one selection, including installations outside the discovery catalog."
+  resolveBuildXcode(
+    "Worktree whose agent should inspect the installation."
+    worktreeId: ID!
+    "Absolute Xcode app or developer directory, or null for the agent default."
+    xcodeDeveloperDir: String
+  ): BuildXcodeIdentity!
   "Discovers build sources and returns discovered build sources."
   discoverBuildSources(
     "Identifier of the worktree."

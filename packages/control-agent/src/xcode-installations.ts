@@ -5,10 +5,12 @@ import { dirname, join } from "node:path";
 
 import {
   parseXcodeDeveloperDir,
+  type XcodeIdentity,
   type XcodeInstallation,
 } from "@ai-development-environment/agent-contract/builds";
 
 import { captureCommand } from "./capture-command.js";
+import { signedXcodeBuild, signedXcodeBundle } from "./xcode-trust.js";
 
 async function readOutput(
   command: string,
@@ -36,7 +38,9 @@ async function inspectInstallation(
   path: string,
   timeoutMs: number,
   signal: AbortSignal,
-) {
+  purpose: "inventory" | "selection",
+): Promise<XcodeIdentity | null> {
+  signal.throwIfAborted();
   try {
     const requested = parseXcodeDeveloperDir(path);
     if (!requested) return null;
@@ -45,6 +49,11 @@ async function inspectInstallation(
     const executable = join(developerDir, "usr/bin/xcodebuild");
     if (!(await stat(executable)).isFile()) return null;
     await access(executable, constants.X_OK);
+    if (
+      (await realpath(executable)) !== executable ||
+      !(await signedXcodeBuild(executable, timeoutMs, signal))
+    )
+      return null;
     const read = async (file: string, key: string) =>
       (
         await readOutput(
@@ -67,6 +76,15 @@ async function inspectInstallation(
       read("version.plist", "ProductBuildVersion"),
     ]);
     if (id === "com.apple.dt.Xcode" && version && buildNumber) {
+      if (
+        purpose === "selection" &&
+        !(await signedXcodeBundle(
+          dirname(dirname(developerDir)),
+          timeoutMs,
+          signal,
+        ))
+      )
+        return null;
       return { developerDir, version, buildNumber };
     }
   } catch {
@@ -74,6 +92,25 @@ async function inspectInstallation(
   }
   signal.throwIfAborted();
   return null;
+}
+
+async function activeDeveloperDirectory(
+  timeoutMs: number,
+  signal: AbortSignal,
+) {
+  return (
+    process.env.DEVELOPER_DIR ||
+    (await readOutput("/usr/bin/xcode-select", ["-p"], timeoutMs, signal))
+  ).trim();
+}
+
+export async function activeXcode(timeoutMs: number, signal: AbortSignal) {
+  return inspectInstallation(
+    await activeDeveloperDirectory(timeoutMs, signal),
+    timeoutMs,
+    signal,
+    "selection",
+  );
 }
 
 /** A pinned build must never silently fall back to the agent's other Xcode. */
@@ -87,10 +124,11 @@ export async function requireSelectedXcode(
     developerDir,
     timeoutMs,
     signal,
+    "selection",
   );
   if (!installation)
     throw new Error(
-      `The selected Xcode installation is unavailable on this agent (${developerDir}). Choose an installed Xcode or the agent default.`,
+      `The selected Xcode installation is unavailable on this agent or failed Apple signature verification (${developerDir}). Choose an installed Xcode or the agent default.`,
     );
   return installation;
 }
@@ -107,8 +145,7 @@ export async function installedXcodes(
   signal: AbortSignal,
 ): Promise<XcodeInstallation[]> {
   const [active, indexed, systemApps, userApps] = await Promise.all([
-    process.env.DEVELOPER_DIR ||
-      readOutput("/usr/bin/xcode-select", ["-p"], timeoutMs, signal),
+    activeDeveloperDirectory(timeoutMs, signal),
     readOutput(
       "/usr/bin/mdfind",
       ["-0", "kMDItemCFBundleIdentifier == 'com.apple.dt.Xcode'"],
@@ -119,7 +156,7 @@ export async function installedXcodes(
     applicationPaths(join(homedir(), "Applications")),
   ]);
   const candidates = new Set([
-    active.trim(),
+    active,
     ...indexed.split("\0"),
     ...systemApps,
     ...userApps,
@@ -132,11 +169,12 @@ export async function installedXcodes(
       candidate,
       timeoutMs,
       signal,
+      "inventory",
     );
     if (!installation || installations.has(installation.developerDir)) continue;
     installations.set(installation.developerDir, {
       ...installation,
-      isDefault: candidate === active.trim(),
+      isDefault: candidate === active,
     });
   }
   return [...installations.values()].sort(

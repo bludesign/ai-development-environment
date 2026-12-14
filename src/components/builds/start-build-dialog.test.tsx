@@ -301,6 +301,82 @@ afterEach(() => {
 });
 
 describe("StartBuildDialog", () => {
+  test("matches previous test products by resolved installation and Apple build, including manual aliases", async () => {
+    const fallback = request.getMockImplementation()!;
+    agentCapabilities = ["ios.xcodes.inspect"];
+    request.mockImplementation(async (query, variables) => {
+      if (query.includes("query StartBuildProject")) {
+        const result = (await fallback(query, variables)) as {
+          iosAppProject: IosAppProject;
+        };
+        result.iosAppProject.configurations[0]!.defaultAction =
+          "TEST_WITHOUT_BUILDING";
+        return result as never;
+      }
+      if (query.includes("query StartBuildPriorBuilds")) {
+        return {
+          builds: {
+            items: [
+              { ...defaultXcode, buildNumber: "26C0" },
+              otherXcode,
+              defaultXcode,
+            ].map((xcode, index) => ({
+              id: `prior-${index}`,
+              action: "BUILD_FOR_TESTING",
+              createdAt: now,
+              destinationType: "SIMULATOR",
+              snapshot: {
+                xcode,
+                configuration: {
+                  id: "configuration-1",
+                  advancedSettings: {
+                    xcodeDeveloperDir:
+                      index === 2 ? defaultXcode.developerDir : null,
+                  },
+                },
+              },
+            })),
+          },
+        } as never;
+      }
+      if (query.includes("mutation InspectStartBuildDestinations")) {
+        return { inspectBuildDestinations: [liveDestination] } as never;
+      }
+      if (query.includes("mutation ResolveBuildXcode")) {
+        return { resolveBuildXcode: otherXcode } as never;
+      }
+      return fallback(query, variables);
+    });
+    render(
+      <StartBuildButton codebaseId="codebase-1" worktreeId="worktree-1" />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Build" }));
+    expect(
+      await screen.findByText(/uses Build for Testing prior-2/),
+    ).toBeDefined();
+    await chooseXcode(/^Xcode 27\.1/);
+    expect(
+      await screen.findByText(/uses Build for Testing prior-1/),
+    ).toBeDefined();
+    await chooseXcode(/^Enter a path/);
+    fireEvent.change(
+      screen.getByRole("textbox", { name: "Xcode path on the build agent" }),
+      {
+        target: { value: "/Applications/Alias.app" },
+      },
+    );
+    expect(
+      await screen.findByText(/uses Build for Testing prior-1/),
+    ).toBeDefined();
+    expect(request).toHaveBeenCalledWith(
+      expect.stringContaining("mutation ResolveBuildXcode"),
+      {
+        worktreeId: "worktree-1",
+        xcodeDeveloperDir: "/Applications/Alias.app/Contents/Developer",
+      },
+    );
+  });
+
   test("uses the selected Xcode for inspection, test products and submission, rejecting stale destination and source responses", async () => {
     const fallback = request.getMockImplementation()!;
     agentCapabilities = ["ios.xcodes.inspect"];

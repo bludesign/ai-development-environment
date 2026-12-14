@@ -16,8 +16,10 @@ import {
   genericBuildDestinations,
   IOS_XCODES_INSPECT_JOB_KIND,
   XCODE_MULTIPLATFORM_BUILD_CAPABILITY,
+  sameXcode,
   xcodeCommandPrefix,
   type BuildSigningRequirement,
+  type XcodeIdentity,
 } from "@ai-development-environment/agent-contract/builds";
 import {
   Hammer,
@@ -96,6 +98,7 @@ import {
   XcodePicker,
   resolveXcode,
   useBuildXcodes,
+  useTestProductXcode,
   withoutXcode,
   xcodeChoice,
 } from "./xcode-picker";
@@ -111,7 +114,20 @@ type PriorBuildForTesting = {
   action: BuildAction;
   destinationType: BuildDestination["type"];
   platform?: BuildPlatform | null;
-  snapshot: Record<string, unknown>;
+  snapshot: {
+    xcode?: XcodeIdentity;
+    configuration?: {
+      id?: string;
+      kind?: string;
+      source?: { kind: string; relativePath: string };
+      scheme?: string;
+      buildConfiguration?: string;
+      advancedSettings?: {
+        testPlan?: string | null;
+        xcodeDeveloperDir?: string | null;
+      };
+    };
+  };
   createdAt: string;
 };
 
@@ -585,33 +601,33 @@ function StartBuildDialog({
       .finally(() => setPriorBuildsLoading(false));
   }, [action, worktreeId]);
 
+  const testToolchain = useTestProductXcode(
+    worktreeId,
+    xcodes,
+    action === "TEST_WITHOUT_BUILDING" &&
+      priorBuilds.some(
+        (build) => build.action === "BUILD_FOR_TESTING" && build.snapshot.xcode,
+      )
+      ? xcodeDeveloperDir
+      : undefined,
+  );
+  const loadingPriorProducts = priorBuildsLoading || testToolchain.loading;
   const compatiblePriorBuilds = useMemo(
     () =>
       priorBuilds.filter((build) => {
         if (build.action !== "BUILD_FOR_TESTING") return false;
         if (build.destinationType !== destinationType) return false;
         if ((build.platform ?? "IOS") !== platform) return false;
-        const snapshotConfiguration = build.snapshot.configuration as
-          | {
-              id?: string;
-              kind?: string;
-              source?: { kind: string; relativePath: string };
-              scheme?: string;
-              buildConfiguration?: string;
-              advancedSettings?: {
-                testPlan?: string | null;
-                xcodeDeveloperDir?: string | null;
-              };
-            }
-          | undefined;
+        const snapshotConfiguration = build.snapshot.configuration;
         const currentTestPlan =
           typeof advanced.testPlan === "string" ? advanced.testPlan : null;
         const priorTestPlan = snapshotConfiguration?.advancedSettings?.testPlan;
-        if (
-          (snapshotConfiguration?.advancedSettings?.xcodeDeveloperDir ??
-            null) !== xcodeDeveloperDir
-        )
-          return false;
+        const matchesXcode = build.snapshot.xcode
+          ? testToolchain.xcode &&
+            sameXcode(build.snapshot.xcode, testToolchain.xcode)
+          : (snapshotConfiguration?.advancedSettings?.xcodeDeveloperDir ??
+              null) === xcodeDeveloperDir;
+        if (!matchesXcode) return false;
         return (
           (configurationId === "__custom__"
             ? snapshotConfiguration?.kind === "CUSTOM" &&
@@ -631,6 +647,7 @@ function StartBuildDialog({
     [
       advanced.testPlan,
       xcodeDeveloperDir,
+      testToolchain.xcode,
       configurationId,
       configuration,
       destinationType,
@@ -638,12 +655,13 @@ function StartBuildDialog({
       priorBuilds,
     ],
   );
-  const selectedPriorBuildId =
-    compatiblePriorBuilds.find(
-      (build) => build.id === advanced.priorBuildForTestingId,
-    )?.id ??
-    compatiblePriorBuilds[0]?.id ??
-    null;
+  const selectedPriorBuildId = loadingPriorProducts
+    ? null
+    : (compatiblePriorBuilds.find(
+        (build) => build.id === advanced.priorBuildForTestingId,
+      )?.id ??
+      compatiblePriorBuilds[0]?.id ??
+      null);
 
   const applyDestinations = (
     next: BuildDestination[],
@@ -1721,7 +1739,7 @@ function StartBuildDialog({
                           <Label>{t("priorBuildForTesting")}</Label>
                           <Select
                             disabled={
-                              priorBuildsLoading ||
+                              loadingPriorProducts ||
                               !compatiblePriorBuilds.length
                             }
                             onValueChange={(value) =>
@@ -1750,15 +1768,16 @@ function StartBuildDialog({
                               ))}
                             </SelectContent>
                           </Select>
-                          {priorBuildsLoading && (
+                          {loadingPriorProducts && (
                             <p className="flex items-center gap-2 text-xs text-muted-foreground">
                               <Spinner /> {t("loading")}
                             </p>
                           )}
-                          {!priorBuildsLoading &&
+                          {!loadingPriorProducts &&
                             !compatiblePriorBuilds.length && (
                               <p className="text-xs text-destructive">
-                                {t("noPriorBuildForTesting")}
+                                {testToolchain.error ??
+                                  t("noPriorBuildForTesting")}
                               </p>
                             )}
                         </div>

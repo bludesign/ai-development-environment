@@ -29,7 +29,9 @@ import { normalizeGitOrigin } from "@ai-development-environment/agent-contract/c
 import { plistDocument } from "@ai-development-environment/agent-contract/plist";
 
 import type { ProcessResult } from "../process-runner.js";
+import * as xcodeTrust from "../xcode-trust.js";
 import {
+  activeXcode,
   installedXcodes,
   requireSelectedXcode,
 } from "../xcode-installations.js";
@@ -47,6 +49,7 @@ import {
   genericBuildDestinations,
   inspectAgentBuildRunDestinations,
   inspectBuildDestinations,
+  inspectInstalledXcodes,
   parseBuildSourceMetadata,
   physicalDestinations,
   parseXcodeDestinations,
@@ -350,7 +353,10 @@ describe("iOS build command construction", () => {
 describe.skipIf(!existsSync("/usr/bin/plutil"))("Xcode selection", () => {
   const signal = new AbortController().signal;
   const noLog = async () => undefined;
-  afterEach(() => vi.unstubAllEnvs());
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+  });
 
   async function installation(
     root: string,
@@ -383,8 +389,63 @@ describe.skipIf(!existsSync("/usr/bin/plutil"))("Xcode selection", () => {
     temporaryDirectories.push(root);
     const first = await installation(root, "27.2");
     const second = await installation(root, "27.10");
+    vi.spyOn(xcodeTrust, "signedXcodeBuild").mockResolvedValue(true);
+    vi.spyOn(xcodeTrust, "signedXcodeBundle").mockResolvedValue(true);
     return { root, first, second };
   }
+
+  async function useFixtureDefault(root: string, bundle: string) {
+    // The macOS git launcher also uses DEVELOPER_DIR. Keep Git on the host
+    // installation while the build and inspection commands use the fixture.
+    await writeFile(
+      join(root, "git"),
+      '#!/bin/sh\nunset DEVELOPER_DIR\nexec /usr/bin/git "$@"\n',
+      { mode: 0o755 },
+    );
+    vi.stubEnv("PATH", `${root}:${process.env.PATH}`);
+    vi.stubEnv("DEVELOPER_DIR", bundle);
+  }
+
+  test("rejects an unsigned executable even with matching Xcode metadata", async () => {
+    const root = await realpath(
+      await mkdtemp(join(tmpdir(), "aide-unsigned-")),
+    );
+    temporaryDirectories.push(root);
+    const bundle = await installation(root, "27.2");
+    vi.stubEnv("HOME", root);
+    vi.stubEnv("DEVELOPER_DIR", bundle);
+    expect(await activeXcode(10_000, signal)).toBeNull();
+    await expect(requireSelectedXcode(bundle, 10_000, signal)).rejects.toThrow(
+      "signature verification",
+    );
+    expect(await installedXcodes(10_000, signal)).not.toContainEqual(
+      expect.objectContaining({
+        developerDir: join(bundle, "Contents/Developer"),
+      }),
+    );
+  });
+
+  test("rejects a broken bundle seal before using tools from a signed Xcode", async () => {
+    const { root, first } = await setup();
+    vi.mocked(xcodeTrust.signedXcodeBundle).mockResolvedValue(false);
+    const input = await worktree(root, "app");
+    vi.stubEnv("DEVELOPER_DIR", first);
+    expect(await activeXcode(10_000, signal)).toBeNull();
+    vi.unstubAllEnvs();
+    await expect(
+      inspectBuildDestinations(
+        { ...input, xcodeDeveloperDir: first },
+        10_000,
+        signal,
+        noLog,
+      ),
+    ).rejects.toThrow("signature verification");
+    expect(xcodeTrust.signedXcodeBundle).toHaveBeenCalledWith(
+      first,
+      10_000,
+      signal,
+    );
+  });
 
   test("finds unindexed apps, labels the active symlink target, and skips incomplete or unrelated apps", async () => {
     const { root, first, second } = await setup();
@@ -442,6 +503,82 @@ describe.skipIf(!existsSync("/usr/bin/plutil"))("Xcode selection", () => {
       artifactDirectory: join(root, "builds", name),
     });
   }
+
+  test("resolves the active Xcode and explicit selection without returning inventory flags", async () => {
+    const { root, first, second } = await setup();
+    await useFixtureDefault(root, first);
+    const input = await worktree(root, "app");
+    for (const [selection, bundle, version] of [
+      [null, first, "27.2"],
+      [second, second, "27.10"],
+    ] as const) {
+      const result = await inspectInstalledXcodes(
+        { ...input, xcodeDeveloperDir: selection },
+        10_000,
+        signal,
+        noLog,
+      );
+      expect(result).toHaveProperty("xcode", {
+        developerDir: join(bundle, "Contents/Developer"),
+        version,
+        buildNumber: "27C47",
+      });
+    }
+  });
+
+  test("captures the default Xcode for testing and rejects a replacement before preflight", async () => {
+    const { root, first } = await setup();
+    await useFixtureDefault(root, first);
+    await writeFile(
+      join(root, "xcrun"),
+      `#!/bin/sh
+printf '%s\\n' "$DEVELOPER_DIR" >> selected.txt
+printf '[]'
+`,
+      { mode: 0o755 },
+    );
+    const input = await worktree(root, "app");
+    const result = await runIosBuild(
+      { ...input, action: "BUILD_FOR_TESTING" },
+      30_000,
+      signal,
+      noLog,
+    );
+    const xcode = {
+      developerDir: join(first, "Contents/Developer"),
+      version: "27.2",
+      buildNumber: "27C47",
+    };
+    expect(result.exitCode).toBe(0);
+    expect(result).toHaveProperty("xcode", xcode);
+    const commands = join(input.folder, "selected.txt");
+    const priorInvocations = await readFile(commands, "utf8");
+    expect(priorInvocations).toContain(xcode.developerDir);
+    const priorTestProductsPath = join(
+      input.artifactDirectory,
+      "test-products.xctestproducts",
+    );
+    await mkdir(priorTestProductsPath, { recursive: true });
+    await expect(
+      runIosBuild(
+        {
+          ...input,
+          buildId: "retest",
+          artifactDirectory: join(root, "builds", "retest"),
+          action: "TEST_WITHOUT_BUILDING",
+          priorXcode: { ...xcode, buildNumber: "27C46" },
+          advancedSettings: {
+            priorTestProductsPath,
+            priorBuildForTestingId: input.buildId,
+          },
+        },
+        30_000,
+        signal,
+        noLog,
+      ),
+    ).rejects.toThrow("same Xcode");
+    expect(await readFile(commands, "utf8")).toBe(priorInvocations);
+  });
 
   test("keeps preflight, compilation, both hooks and artifact inspection isolated across simultaneous builds", async () => {
     const { root, first, second } = await setup();
