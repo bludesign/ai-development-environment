@@ -7,6 +7,7 @@ import {
 } from "./screenshot-time";
 import { stubJiraCacheTicket } from "./jira-cache-stub";
 import { stubWorktreeAgent } from "./worktree-stub";
+import { stubBuildSigning } from "./build-signing-stub";
 import { openRepositoryTransfer } from "./repository-transfer";
 import { openReviewerCapture, stubReviewerCapture } from "./reviewers";
 import {
@@ -89,11 +90,9 @@ async function scrollToLazyTarget(
 ) {
   const target = page.locator(selector);
   const scroller = page.locator("main");
-  for (
-    let attempt = 0;
-    attempt < 20 && (await target.count()) === 0;
-    attempt += 1
-  ) {
+  // Deferred panels expand as they enter the viewport. On a phone, the
+  // Settings form can take more than 20 scrolls to reach the last integration.
+  while ((await target.count()) === 0) {
     const moved = await scroller.evaluate((element) => {
       const before = element.scrollTop;
       element.scrollBy({
@@ -155,6 +154,9 @@ test.describe("app screenshots", () => {
       await setScreenshotTime(page);
       if (route.initScript) await page.addInitScript(route.initScript);
       if (route.stubWorktree) await stubWorktreeAgent(page);
+      const exportArchive = route.buildWorkflow === "export";
+      const configureSigning = route.buildWorkflow === "configuration-signing";
+      if (exportArchive || configureSigning) await stubBuildSigning(page);
       // Demonstrate another opener while keeping the shared My Requests and Comments fixtures.
       if (route.name === "gitlab-worktree-detail") {
         await stubGitLabRequestOpener(page, "detail");
@@ -759,6 +761,39 @@ test.describe("app screenshots", () => {
             exact: true,
           }),
         ).toBeVisible();
+      }
+      if (exportArchive || configureSigning) {
+        const action = {
+          name: exportArchive ? "Export archive" : "Edit build configuration",
+          exact: true,
+        };
+        await page.getByRole("button", action).click();
+        const dialog = page.getByRole("dialog", action);
+        await dialog
+          .getByText("Signing style", { exact: true })
+          .locator("..")
+          .getByRole("combobox")
+          .click();
+        await page.getByRole("option", { name: "Manual", exact: true }).click();
+        if (exportArchive) {
+          await expect(
+            dialog.getByRole("combobox", {
+              name: "Provisioning profile for com.acme.mobile.crashes",
+            }),
+          ).toContainText("AcmeCrashReporter Development");
+          await expect(dialog.getByRole("button", action)).toBeEnabled();
+        } else {
+          await dialog
+            .getByRole("button", { name: "Parse project", exact: true })
+            .click();
+          await expect(
+            dialog.getByText(/AcmeApp App Store/).first(),
+          ).toBeVisible();
+          await expect(
+            dialog.getByText("Several profiles match. Select one by UUID."),
+          ).toBeVisible();
+        }
+        await page.mouse.move(0, 0);
       }
       if (route.buildWorkflow === "configuration-platforms") {
         await page

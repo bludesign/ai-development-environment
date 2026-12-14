@@ -1878,6 +1878,8 @@ export type SigningProfile = {
   expiresAt: string | null;
   expired: boolean;
   xcodeManaged: boolean;
+  /** Allowed App Groups. Older agents did not report entitlement information. */
+  appGroups?: string[] | null;
   /**
    * SHA-1 fingerprints of the certificates embedded in the profile, matching the
    * identifiers `security find-identity` reports. Export fails outright when the
@@ -1893,7 +1895,134 @@ export type ArchiveBundle = {
   relativePath: string;
   embeddedProfileUuid: string | null;
   embeddedProfileName: string | null;
+  /** App Groups claimed by the signed executable, independent of its profile. */
+  appGroups?: string[] | null;
+  /** Nested products can target a different platform from the host app. */
+  platform?: string | null;
+  /** macOS entitlements requiring a profile, apart from team-dependent App Groups. */
+  hasRestrictedEntitlements?: boolean | null;
 };
+
+function macAppGroupTeamId(group: string): string | undefined {
+  return /^([A-Z0-9]{10})\..+/.exec(group)?.[1];
+}
+
+/**
+ * macOS authorizes groups prefixed with the signing team's ID. New Mac
+ * profiles include a `TeamID.*` grant, while older profiles may omit it.
+ * Registered identifiers starting with `group.` require an explicit grant.
+ */
+export function appGroupsRequiringProfile(
+  appGroups: readonly string[],
+  platform: string | null | undefined,
+  teamId: string | null | undefined,
+): string[] {
+  if (platform !== "macOS" || !teamId) return [...appGroups];
+  return appGroups.filter((group) => macAppGroupTeamId(group) !== teamId);
+}
+
+/** A manual Mac export may omit the team. Use a unique local group prefix
+ * only when the agent also has a profile or identity for that team. */
+export function inferMacAppGroupTeam(
+  bundles: readonly ArchiveBundle[],
+  inventory: Pick<BuildSigningInspection, "identities" | "profiles">,
+): string | null {
+  let team: string | undefined;
+  for (const bundle of bundles) {
+    if (bundle.platform && bundle.platform !== "macOS") continue;
+    for (const group of bundle.appGroups ?? []) {
+      const prefix = macAppGroupTeamId(group);
+      if (!prefix) continue;
+      if (team && team !== prefix) return null;
+      team = prefix;
+    }
+  }
+  if (
+    team &&
+    (inventory.identities.some(({ teamId }) => teamId === team) ||
+      inventory.profiles.some(({ teamId }) => teamId === team))
+  )
+    return team;
+  return null;
+}
+
+/** Native Mac App Store products can ship unprovisioned unless their
+ * entitlements or a TestFlight export require provisioning (Apple TN3125). */
+export function archiveProfileRequired(
+  bundle: ArchiveBundle,
+  platform: BuildPlatform,
+  settings: Pick<
+    BuildExportSettings,
+    "method" | "teamId" | "testFlightInternalTestingOnly"
+  >,
+): boolean {
+  if (
+    settings.method === "DEVELOPER_ID" ||
+    EXPORT_METHOD_PROFILE_TYPES[settings.method] === null
+  )
+    return false;
+  if (
+    settings.method !== "APP_STORE_CONNECT" ||
+    platform !== "MACOS" ||
+    (bundle.platform && bundle.platform !== "macOS") ||
+    settings.testFlightInternalTestingOnly
+  )
+    return true;
+
+  // Older agents only reported whether the bundle had an embedded profile.
+  if (bundle.hasRestrictedEntitlements ?? Boolean(bundle.embeddedProfileUuid))
+    return true;
+  return (
+    appGroupsRequiringProfile(bundle.appGroups ?? [], "macOS", settings.teamId)
+      .length > 0
+  );
+}
+
+/** Shared by the archive picker and the exporting agent. An older agent may
+ * omit entitlement metadata. Only the exporting agent can verify identities. */
+export function signingProfileIssues(
+  profile: SigningProfile,
+  bundle: ArchiveBundle,
+  method: BuildExportMethod,
+  teamId: string | null,
+  platform: BuildPlatform,
+): string[] {
+  const issues: string[] = [];
+  if (!profileCoversBundle(profile.bundleId, bundle.bundleId))
+    issues.push(`covers ${profile.bundleId} instead of ${bundle.bundleId}`);
+  if (profile.expired) issues.push("expired");
+  const type = EXPORT_METHOD_PROFILE_TYPES[method];
+  if (type && profile.type !== type) issues.push(`requires a ${type} profile`);
+  if (teamId && profile.teamId !== teamId)
+    issues.push(`requires team ${teamId}`);
+  const target =
+    bundle.platform ?? buildXcodePlatform(platform, "PHYSICAL_DEVICE");
+  const aliases =
+    target === "macOS"
+      ? platform === "MAC_CATALYST"
+        ? ["macOS", "OSX", "Mac Catalyst"]
+        : ["macOS", "OSX"]
+      : target === "visionOS"
+        ? ["visionOS", "xrOS"]
+        : target === "watchOS"
+          ? ["watchOS", "iOS"]
+          : [target];
+  if (
+    profile.platforms.length &&
+    !aliases.some((name) => profile.platforms.includes(name))
+  )
+    issues.push(`does not support ${target}`);
+  const grants = profile.appGroups;
+  if (grants != null && bundle.appGroups?.length) {
+    const missing = appGroupsRequiringProfile(
+      bundle.appGroups,
+      target,
+      profile.teamId,
+    ).filter((group) => !grants.includes(group));
+    if (missing.length) issues.push(`missing App Groups ${missing.join(", ")}`);
+  }
+  return issues;
+}
 
 export type BuildSigningRequirement = {
   bundleId: string;

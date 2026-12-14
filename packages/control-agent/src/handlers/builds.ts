@@ -85,6 +85,8 @@ import {
 import type { ProcessResult } from "../process-runner.js";
 import type { AgentJobHandler, AgentJobHandlerContext } from "./index.js";
 import { inspectAutoBuildState } from "./worktrees.js";
+import { needsExportProfiles, resolveExportSigning } from "./export-signing.js";
+import { inspectSigningAssets } from "./signing.js";
 import type { OperationResource } from "@ai-development-environment/agent-contract/operation-resources";
 
 const successfulProcess = {
@@ -611,6 +613,7 @@ function requiresProvisioningProfile(productType: unknown): boolean {
     typeof productType === "string" &&
     (productType.includes("application") ||
       productType.includes("app-extension") ||
+      productType === "com.apple.product-type.extensionkit-extension" ||
       productType.includes("watchkit"))
   );
 }
@@ -4874,11 +4877,49 @@ export const exportIosArchive: AgentJobHandler = async (
   await mkdir(exportDirectory, { recursive: true, mode: 0o700 });
   const plistPath = join(exportDirectory, "ExportOptions.plist");
   const logPath = join(exportDirectory, "export.log");
-  await writeFile(plistPath, exportPlist(input.settings, input.platform), {
-    mode: 0o600,
-  });
   const logger = new BuildLogger(input.buildId, context, logPath, process.env);
   try {
+    let settings = input.settings;
+    if (needsExportProfiles(settings)) {
+      try {
+        const inspection = await inspectSigningAssets(
+          archivePath,
+          timeoutMs,
+          signal,
+          { forExport: true },
+        );
+        settings = resolveExportSigning(
+          settings,
+          input.platform ?? "IOS",
+          inspection,
+        );
+      } catch (error) {
+        signal.throwIfAborted();
+        const message = `Export signing check failed. ${cleanError(error)}`;
+        logger.emit("EXPORT", "SYSTEM", message, "EXPORT", input.exportId);
+        throw new Error(message, { cause: error });
+      }
+      for (const [bundle, uuid] of Object.entries(
+        settings.provisioningProfiles,
+      )) {
+        const source = Object.hasOwn(
+          input.settings.provisioningProfiles,
+          bundle,
+        )
+          ? "configured"
+          : "inferred";
+        logger.emit(
+          "EXPORT",
+          "SYSTEM",
+          `Provisioning profile for ${bundle} (${source}): ${uuid}`,
+          "EXPORT",
+          input.exportId,
+        );
+      }
+    }
+    await writeFile(plistPath, exportPlist(settings, input.platform), {
+      mode: 0o600,
+    });
     const result = await runLoggedCommand({
       command: "xcrun",
       args: [
@@ -4909,7 +4950,14 @@ export const exportIosArchive: AgentJobHandler = async (
       cancelled: result.cancelled,
       outputRelativePath: relative(input.artifactDirectory, exportDirectory),
       sizeBytes: result.exitCode === 0 ? await pathSize(exportDirectory) : null,
-      error: result.exitCode === 0 ? null : cleanError(result.output),
+      error:
+        result.exitCode === 0
+          ? null
+          : cleanError(
+              result.output
+                .match(/^\s*error: exportArchive [^\r\n]+/im)?.[0]
+                .trim() || result.output,
+            ),
       artifacts:
         result.exitCode === 0
           ? await exportedArtifacts(input, exportDirectory, archivePath, signal)

@@ -335,6 +335,28 @@ type EnrichmentReporter = (
   preserveFields?: GitLabMergeRequestSummaryField[],
 ) => void;
 
+function inventoryCutoffs(observedAt: Date | null): Prisma.CodebaseWhereInput {
+  // An undated legacy scan is only safe before any dated scan or deletion.
+  if (!observedAt)
+    return { worktreeInventoryObservedAt: null, lastWorktreeDeletedAt: null };
+  return {
+    AND: [
+      {
+        OR: [
+          { worktreeInventoryObservedAt: null },
+          { worktreeInventoryObservedAt: { lt: observedAt } },
+        ],
+      },
+      {
+        OR: [
+          { lastWorktreeDeletedAt: null },
+          { lastWorktreeDeletedAt: { lt: observedAt } },
+        ],
+      },
+    ],
+  };
+}
+
 /** Whether writing these values would change the stored row. */
 function storedValuesDiffer(
   stored: Record<string, unknown>,
@@ -2255,8 +2277,10 @@ export class WorktreesService {
       }
       const observedAt = report.observedAt ? new Date(report.observedAt) : null;
       if (
-        codebase.worktreeInventoryObservedAt &&
-        (!observedAt || observedAt <= codebase.worktreeInventoryObservedAt)
+        [
+          codebase.worktreeInventoryObservedAt,
+          codebase.lastWorktreeDeletedAt,
+        ].some((cutoff) => cutoff && (!observedAt || observedAt <= cutoff))
       )
         continue;
       const inventory = report.worktrees
@@ -2272,7 +2296,7 @@ export class WorktreesService {
       const reportedGitDirectories = new Set(
         inventory.map((item) => item.gitDirectory),
       );
-      deploymentTargetsChanged ||=
+      const targetsChanged =
         inventory.some((item) => {
           const known = previousByGitDirectory.get(item.gitDirectory);
           return (
@@ -2290,19 +2314,6 @@ export class WorktreesService {
       // something different from what is stored.
       let changed = false;
       await prisma.$transaction(async (transaction) => {
-        if (observedAt) {
-          const accepted = await transaction.codebase.updateMany({
-            where: {
-              id: codebase.id,
-              OR: [
-                { worktreeInventoryObservedAt: null },
-                { worktreeInventoryObservedAt: { lt: observedAt } },
-              ],
-            },
-            data: { worktreeInventoryObservedAt: observedAt },
-          });
-          if (!accepted.count) return;
-        }
         const codebaseData = {
           defaultBranch: report.defaultBranch,
           localBranchesJson: JSON.stringify(report.localBranches),
@@ -2319,11 +2330,14 @@ export class WorktreesService {
               ? { lastFetchError: report.fetchError }
               : {}),
         };
-        if (storedValuesDiffer(codebase, codebaseData)) changed = true;
-        await transaction.codebase.update({
-          where: { id: codebase.id },
-          data: codebaseData,
+        // A deletion or a newer report may have committed since the initial read.
+        const accepted = await transaction.codebase.updateMany({
+          where: { id: codebase.id, ...inventoryCutoffs(observedAt) },
+          data: { ...codebaseData, worktreeInventoryObservedAt: observedAt },
         });
+        if (!accepted.count) return;
+        deploymentTargetsChanged ||= targetsChanged;
+        if (storedValuesDiffer(codebase, codebaseData)) changed = true;
         const identities: string[] = [];
         for (const item of inventory) {
           identities.push(item.gitDirectory);
@@ -5223,8 +5237,15 @@ export class WorktreesService {
     resultJson?: string | null;
   }) {
     let cleanupWarnings: string[] = [];
+    let deletedAt: Date | null = null;
     try {
       const result = JSON.parse(job.resultJson ?? "{}");
+      if (
+        typeof result?.deletedAt === "string" &&
+        !Number.isNaN(Date.parse(result.deletedAt))
+      ) {
+        deletedAt = new Date(result.deletedAt);
+      }
       if (Array.isArray(result?.buildDataCleanup?.warnings)) {
         cleanupWarnings = result.buildDataCleanup.warnings.filter(
           (warning: unknown): warning is string =>
@@ -5232,7 +5253,7 @@ export class WorktreesService {
         );
       }
     } catch {
-      // Older agents do not report build-data cleanup results.
+      // Older agents may omit deletion details.
     }
     const payload: unknown = JSON.parse(job.payloadJson);
     const moveId =
@@ -5243,6 +5264,25 @@ export class WorktreesService {
         ? String((payload as Record<string, unknown>).moveId)
         : null;
     const prisma = await getPrismaClient();
+    // A deletion invalidates older scans without observing other checkouts or
+    // branches. Keep their observation timestamp available for delayed jobs.
+    const deletionQueries = (worktreeId: string, codebaseId?: string) => [
+      ...(deletedAt && codebaseId
+        ? [
+            prisma.codebase.updateMany({
+              where: {
+                id: codebaseId,
+                OR: [
+                  { lastWorktreeDeletedAt: null },
+                  { lastWorktreeDeletedAt: { lt: deletedAt } },
+                ],
+              },
+              data: { lastWorktreeDeletedAt: deletedAt },
+            }),
+          ]
+        : []),
+      prisma.worktree.deleteMany({ where: { id: worktreeId } }),
+    ];
     if (moveId) {
       const move = await prisma.worktreeMove.findUnique({
         where: { id: moveId },
@@ -5271,7 +5311,7 @@ export class WorktreesService {
         return;
       }
       await prisma.$transaction([
-        prisma.worktree.deleteMany({ where: { id: move.sourceWorktreeId } }),
+        ...deletionQueries(move.sourceWorktreeId, move.sourceCodebaseId),
         prisma.worktreeMove.update({
           where: { id: move.id },
           data: {
@@ -5291,7 +5331,9 @@ export class WorktreesService {
       where: { id: job.worktreeId },
       select: { codebaseId: true, branch: true, highlightColor: true },
     });
-    await prisma.worktree.deleteMany({ where: { id: job.worktreeId } });
+    await prisma.$transaction(
+      deletionQueries(job.worktreeId, worktree?.codebaseId),
+    );
     this.publish(job.worktreeId, worktree?.codebaseId ?? null);
     if (cleanupWarnings.length && this.notifications) {
       try {

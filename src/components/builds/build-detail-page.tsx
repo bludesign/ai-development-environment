@@ -1319,7 +1319,7 @@ export function BuildDetailPage({
                     </p>
                   )}
                   {entry.error && (
-                    <p className="mt-1 text-xs text-destructive">
+                    <p className="mt-1 text-xs whitespace-pre-wrap text-destructive [overflow-wrap:anywhere]">
                       {entry.error}
                     </p>
                   )}
@@ -1334,7 +1334,7 @@ export function BuildDetailPage({
           </Card>
         </div>
       </div>
-      {exportOpen && build.platform !== "ANDROID" && (
+      {build.platform !== "ANDROID" && (
         <ExportArchiveDialog
           buildId={build.id}
           platform={build.platform ?? undefined}

@@ -183,7 +183,8 @@ const build = {
       settings: {},
       commandSummary: "export archive",
       outputRelativePath: null,
-      error: "Export failed",
+      error:
+        "No compatible provisioning profile for Reporter (com.example.app.reporter).\nMissing App Groups group.example.shared.",
       createdAt: now,
       startedAt: now,
       finishedAt: now,
@@ -436,6 +437,9 @@ describe("BuildDetailPage", () => {
     render(<BuildDetailPage buildId="build-1" publicOrigin={null} />);
 
     expect(await screen.findByText("Development")).toBeDefined();
+    expect(
+      screen.getByText(/com\.example\.app\.reporter.*group\.example\.shared/),
+    ).toBeDefined();
     expect(
       screen.getByText(
         "Xcode 27.2 (27B52) · /Applications/Xcode.app/Contents/Developer",

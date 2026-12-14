@@ -77,6 +77,7 @@ describe("worktree build data cleanup", () => {
     expect(result).toMatchObject({
       exitCode: 0,
       deleted: true,
+      deletedAt: expect.any(String),
       buildDataCleanup: {
         warnings: [expect.stringContaining("Cleanup filesystem unavailable")],
       },

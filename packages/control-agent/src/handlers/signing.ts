@@ -68,6 +68,24 @@ function stringList(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((v) => typeof v === "string") : [];
 }
 
+/** A missing key means no App Groups. Malformed entitlements are unknown. */
+function appGroups(entitlements: unknown): string[] | null {
+  if (
+    !entitlements ||
+    typeof entitlements !== "object" ||
+    Array.isArray(entitlements)
+  ) {
+    return null;
+  }
+  const groups = (entitlements as Record<string, unknown>)[
+    "com.apple.security.application-groups"
+  ];
+  if (groups === undefined) return [];
+  if (!Array.isArray(groups) || groups.some((group) => !text(group)))
+    return null;
+  return [...new Set<string>(groups)].sort();
+}
+
 /** Decodes the CMS envelope a provisioning profile is wrapped in. */
 async function decodeProfile(
   path: string,
@@ -102,6 +120,7 @@ function assertCommandSucceeded(
     timedOut: boolean;
     cancelled: boolean;
     stderr: string;
+    outputTruncated: boolean;
   },
   action: string,
 ): void {
@@ -113,6 +132,8 @@ function assertCommandSucceeded(
       `${action} failed${detail ? `: ${detail}` : ` with exit code ${String(result.exitCode)}`}`,
     );
   }
+  if (result.outputTruncated)
+    throw new Error(`${action} returned incomplete output`);
 }
 
 function toProfile(
@@ -132,11 +153,10 @@ function toProfile(
   const teamId =
     stringList(raw.TeamIdentifier)[0] ??
     text(entitlements["com.apple.developer.team-identifier"]);
-  // The application identifier is prefixed with the team, which is not part of
-  // the bundle identifier Xcode matches against.
-  const bundleId = applicationIdentifier
-    ? applicationIdentifier.replace(/^[A-Z0-9]+\./, "")
-    : "*";
+  // A missing identifier grants no bundle coverage. Only an explicit
+  // wildcard in the App ID can stand in for an entire team's apps.
+  const bundleId = applicationIdentifier?.replace(/^[A-Z0-9]+\./, "");
+  if (!bundleId) return null;
   const expiresAt = text(raw.ExpirationDate);
   const expiry = expiresAt ? Date.parse(expiresAt) : Number.NaN;
   return {
@@ -172,6 +192,7 @@ function toProfile(
     expired: Number.isFinite(expiry) ? expiry < now : false,
     xcodeManaged: raw.IsXcodeManaged === true,
     certificateSha1s: certificateFingerprints(raw.DeveloperCertificates),
+    appGroups: appGroups(raw.Entitlements),
   };
 }
 
@@ -224,9 +245,7 @@ async function readProfiles(
       }
     }
   }
-  return dedupeProfiles([...profiles.values()]).sort((left, right) =>
-    left.name.localeCompare(right.name),
-  );
+  return [...profiles.values()];
 }
 
 async function decodedProfiles(
@@ -308,9 +327,13 @@ function profileAsset(
  * expiry but fresh UUIDs. They differ only in an identifier nobody recognises,
  * so offering all of them makes the choice harder rather than more complete.
  * Only entries matching on every selection-relevant attribute, including their
- * accepted signing certificates, are merged, keeping the one that expires last.
+ * accepted signing certificates and App Groups, are merged. Keep the one that
+ * expires last and any installed UUID that actually signed this archive.
  */
-export function dedupeProfiles(profiles: SigningProfile[]): SigningProfile[] {
+export function dedupeProfiles(
+  profiles: SigningProfile[],
+  embeddedUuids?: Set<string>,
+): SigningProfile[] {
   const best = new Map<string, SigningProfile>();
   for (const profile of profiles) {
     const key = [
@@ -320,6 +343,7 @@ export function dedupeProfiles(profiles: SigningProfile[]): SigningProfile[] {
       profile.teamId ?? "",
       [...profile.platforms].sort().join(","),
       [...profile.certificateSha1s].sort().join(","),
+      JSON.stringify(profile.appGroups ? [...profile.appGroups].sort() : null),
     ].join("\0");
     const existing = best.get(key);
     if (
@@ -331,7 +355,10 @@ export function dedupeProfiles(profiles: SigningProfile[]): SigningProfile[] {
       best.set(key, profile);
     }
   }
-  return [...best.values()];
+  const selected = new Set(best.values());
+  return profiles.filter(
+    (profile) => selected.has(profile) || embeddedUuids?.has(profile.uuid),
+  );
 }
 
 const IDENTITY_PATTERN = /^\s*\d+\)\s+([0-9A-F]{40})\s+"(.+)"\s*$/i;
@@ -451,7 +478,7 @@ async function readCertificates(
 }
 
 /**
- * Collects the bundles inside an archive that need their own profile.
+ * Collects the bundles inside an archive that can have their own profile.
  *
  * Only apps and app extensions are signed with a profile; the resource bundles
  * that Swift packages emit sit alongside them and must not be offered.
@@ -460,6 +487,7 @@ async function readArchiveBundles(
   archivePath: string,
   timeoutMs: number,
   signal: AbortSignal,
+  forExport: boolean,
 ): Promise<ArchiveBundle[]> {
   const products = join(archivePath, "Products");
   const bundles: ArchiveBundle[] = [];
@@ -470,8 +498,10 @@ async function readArchiveBundles(
     let entries;
     try {
       entries = await readdir(current, { withFileTypes: true });
-    } catch {
-      continue;
+    } catch (error) {
+      throw new Error(
+        `Could not inspect archive directory ${relative(archivePath, current)}: ${String(error)}`,
+      );
     }
     for (const entry of entries) {
       if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
@@ -482,51 +512,145 @@ async function readArchiveBundles(
         if (!/\.[A-Za-z0-9]+$/.test(entry.name)) queue.push(path);
         continue;
       }
-      const bundleId = await bundleIdentifier(path, timeoutMs, signal);
-      if (bundleId) {
-        bundles.push({
-          bundleId,
-          name: basename(entry.name).replace(/\.(app|appex)$/, ""),
-          relativePath: relative(archivePath, path).split(sep).join("/"),
-          ...(await embeddedProfile(path, timeoutMs, signal)),
-        });
-      }
-      // Nested apps and extensions each need their own profile.
+      const { bundleId, platform } = await bundleProperties(
+        path,
+        timeoutMs,
+        signal,
+      );
+      const [entitlements, profile] = await Promise.all([
+        signedEntitlements(
+          path,
+          !forExport && platform === "macOS",
+          timeoutMs,
+          signal,
+        ),
+        embeddedProfile(path, timeoutMs, signal),
+      ]);
+      const groups = appGroups(entitlements);
+      if (entitlements && !groups)
+        throw new Error(
+          `Invalid App Groups in signed entitlements for ${entry.name}`,
+        );
+      bundles.push({
+        bundleId,
+        platform,
+        appGroups: groups,
+        ...(platform === "macOS" &&
+          entitlements && {
+            // App Sandbox, Hardened Runtime and get-task-allow do not require
+            // provisioning. App Groups are checked against the export team.
+            hasRestrictedEntitlements: Object.keys(entitlements).some(
+              (key) => !key.startsWith("com.apple.security."),
+            ),
+          }),
+        name: basename(entry.name).replace(/\.(app|appex)$/, ""),
+        relativePath: relative(archivePath, path).split(sep).join("/"),
+        ...profile,
+      });
+      // Nested apps and extensions have independent signing requirements.
       queue.push(path);
     }
+  }
+  if (!bundles.length) {
+    throw new Error(
+      "Could not inspect archive signing requirements: no app or extension bundles found in Products",
+    );
   }
   return bundles.sort((left, right) =>
     left.relativePath.localeCompare(right.relativePath),
   );
 }
 
-async function bundleIdentifier(
+async function fileExists(path: string): Promise<boolean> {
+  try {
+    await stat(path);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+}
+
+function archiveDictionary(
+  xml: string,
+  description: string,
+): Record<string, unknown> {
+  try {
+    const value = parsePlist(xml);
+    if (value && typeof value === "object" && !Array.isArray(value)) {
+      return value as Record<string, unknown>;
+    }
+  } catch {
+    // Include the bundle in the error instead of exposing the raw plist.
+  }
+  throw new Error(`Could not parse ${description}`);
+}
+
+const ARCHIVE_PLATFORMS = new Map([
+  ["iphoneos", "iOS"],
+  ["watchos", "watchOS"],
+  ["appletvos", "tvOS"],
+  ["xros", "visionOS"],
+  ["visionos", "visionOS"],
+  ["macosx", "macOS"],
+]);
+
+async function bundleProperties(
   bundlePath: string,
   timeoutMs: number,
   signal: AbortSignal,
-): Promise<string | null> {
-  for (const name of ["Info.plist", "Contents/Info.plist"]) {
-    try {
-      const result = await captureCommand({
-        command: "/usr/bin/plutil",
-        args: [
-          "-extract",
-          "CFBundleIdentifier",
-          "raw",
-          "-o",
-          "-",
-          join(bundlePath, name),
-        ],
-        timeoutMs: Math.min(timeoutMs, 5_000),
-        signal,
-      });
-      const value = result.stdout.trim();
-      if (result.exitCode === 0 && value) return value;
-    } catch {
-      continue;
-    }
+): Promise<{ bundleId: string; platform: string | null }> {
+  const flat = await fileExists(join(bundlePath, "Info.plist"));
+  const path = join(bundlePath, flat ? "Info.plist" : "Contents/Info.plist");
+  const description = `Info.plist for ${basename(bundlePath)}`;
+  const result = await captureCommand({
+    command: "/usr/bin/plutil",
+    args: ["-convert", "xml1", "-o", "-", path],
+    timeoutMs: Math.min(timeoutMs, 5_000),
+    signal,
+  });
+  assertCommandSucceeded(result, `Reading ${description}`);
+  const info = archiveDictionary(result.stdout, description);
+  const bundleId = text(info.CFBundleIdentifier);
+  if (!bundleId)
+    throw new Error(`Missing CFBundleIdentifier in ${description}`);
+  const platforms = [
+    text(info.DTPlatformName),
+    ...stringList(info.CFBundleSupportedPlatforms),
+  ];
+  const platform = platforms
+    .map((name) => name && ARCHIVE_PLATFORMS.get(name.toLowerCase()))
+    .find(Boolean);
+  return { bundleId, platform: platform ?? (flat ? null : "macOS") };
+}
+
+/** A profile grants capabilities. Only the signature tells us which groups
+ * this bundle actually requested, which may be a subset of that grant. */
+async function signedEntitlements(
+  bundlePath: string,
+  allowUnsignedMac: boolean,
+  timeoutMs: number,
+  signal: AbortSignal,
+): Promise<Record<string, unknown> | null> {
+  const description = `signed entitlements for ${basename(bundlePath)}`;
+  const result = await captureCommand({
+    command: "/usr/bin/codesign",
+    args: ["-d", "--entitlements", "-", "--xml", bundlePath],
+    timeoutMs: Math.min(timeoutMs, 10_000),
+    signal,
+  });
+  if (
+    allowUnsignedMac &&
+    result.exitCode === 1 &&
+    /code object is not signed at all/i.test(result.stderr)
+  ) {
+    return null;
   }
-  return null;
+  assertCommandSucceeded(result, `Reading ${description}`);
+  // codesign exits successfully with no output for a signature with no entitlements.
+  return result.stdout.trim()
+    ? archiveDictionary(result.stdout, description)
+    : {};
 }
 
 async function embeddedProfile(
@@ -543,18 +667,16 @@ async function embeddedProfile(
     "Contents/embedded.provisionprofile",
   ]) {
     const path = join(bundlePath, name);
-    try {
-      await stat(path);
-    } catch {
-      continue;
-    }
-    const raw = await decodeProfile(path, timeoutMs, signal);
-    if (raw) {
-      return {
-        embeddedProfileUuid: text(raw.UUID),
-        embeddedProfileName: text(raw.Name),
-      };
-    }
+    if (!(await fileExists(path))) continue;
+    const raw = await decodeProfile(path, timeoutMs, signal, true);
+    if (!raw)
+      throw new Error(
+        `Could not read embedded profile for ${basename(bundlePath)}`,
+      );
+    return {
+      embeddedProfileUuid: text(raw.UUID),
+      embeddedProfileName: text(raw.Name),
+    };
   }
   return { embeddedProfileUuid: null, embeddedProfileName: null };
 }
@@ -587,12 +709,33 @@ export async function inspectSigningAssets(
   archivePath: string,
   timeoutMs: number,
   signal: AbortSignal,
+  { forExport = false }: { forExport?: boolean } = {},
 ): Promise<BuildSigningInspection> {
-  const [profiles, identities, bundles] = await Promise.all([
+  // Do not start a full profile scan if the archive cannot be inspected.
+  const bundles = await readArchiveBundles(
+    archivePath,
+    timeoutMs,
+    signal,
+    forExport,
+  );
+  const [installed, identities] = await Promise.all([
     readProfiles(timeoutMs, signal),
-    readIdentities(timeoutMs, signal),
-    readArchiveBundles(archivePath, timeoutMs, signal),
+    readIdentities(timeoutMs, signal, forExport),
   ]);
+  signal.throwIfAborted();
+  // A saved export may reference any installed UUID, including an older copy
+  // that the interactive picker normally hides.
+  const profiles = forExport
+    ? installed
+    : dedupeProfiles(
+        installed.filter((profile) => profile.appGroups != null),
+        new Set(
+          bundles.flatMap(
+            ({ embeddedProfileUuid }) => embeddedProfileUuid ?? [],
+          ),
+        ),
+      );
+  profiles.sort((left, right) => left.name.localeCompare(right.name));
   return {
     teams: teamsFrom(profiles, identities),
     identities,
