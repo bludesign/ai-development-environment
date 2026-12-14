@@ -14,7 +14,9 @@ import {
 import {
   buildDestinationSpecifier,
   genericBuildDestinations,
+  IOS_XCODES_INSPECT_JOB_KIND,
   XCODE_MULTIPLATFORM_BUILD_CAPABILITY,
+  xcodeCommandPrefix,
   type BuildSigningRequirement,
 } from "@ai-development-environment/agent-contract/builds";
 import {
@@ -91,6 +93,13 @@ import { BuildDestinationPicker } from "./destination-picker";
 import { CollectDsymsSelect } from "./collect-dsyms-select";
 import { ConfigurationIcon } from "./configuration-icon";
 import {
+  XcodePicker,
+  resolveXcode,
+  useBuildXcodes,
+  withoutXcode,
+  xcodeChoice,
+} from "./xcode-picker";
+import {
   DEFAULT_EXPORT_SETTINGS,
   ExportSettingsForm,
   exportSettingsForPlatform,
@@ -122,6 +131,7 @@ type PlatformBuildDraft = {
   action: BuildAction;
   destination?: BuildDestination;
   advanced: Record<string, unknown>;
+  xcodeDeveloperDir: string | null | undefined;
   overrides: string;
   exportWhenComplete: boolean;
   exportSettings: ExportSettingsValue;
@@ -373,6 +383,10 @@ function StartBuildDialog({
   const deviceId = useId();
   const [project, setProject] = useState<IosAppProject | null>(null);
   const [agent, setAgent] = useState<BuildAgent | null>(null);
+  const xcodes = useBuildXcodes(
+    worktreeId,
+    Boolean(agent?.capabilities?.includes(IOS_XCODES_INSPECT_JOB_KIND)),
+  );
   const [priorBuilds, setPriorBuilds] = useState<PriorBuildForTesting[]>([]);
   const [priorBuildsLoading, setPriorBuildsLoading] = useState(false);
   const [configurationId, setConfigurationId] = useState("");
@@ -435,6 +449,7 @@ function StartBuildDialog({
     null,
   );
   const destinationRequest = useRef(0);
+  const sourceRequest = useRef(0);
   const destinationTypeRef = useRef<BuildDestination["type"]>("SIMULATOR");
   const destinationIdRef = useRef("");
   const priorBuildsLoaded = useRef(false);
@@ -450,9 +465,29 @@ function StartBuildDialog({
     ? settingsForPlatform(baseConfiguration, platform)
     : null;
   const selectedConfigurationId = customOpen ? "__custom__" : configurationId;
+  const inheritedXcode = xcodeChoice(configuration?.advancedSettings);
+  const xcodeOverride = xcodeChoice(advanced);
+  const overridesXcode = xcodeOverride !== undefined;
+  const xcodeDeveloperDir = resolveXcode(xcodeOverride, inheritedXcode);
+  const xcodeAvailable =
+    xcodeDeveloperDir !== undefined &&
+    (!xcodeDeveloperDir || xcodes.status !== "unsupported");
+  const inspectionKey = JSON.stringify({
+    worktreeId,
+    configurationId,
+    platform,
+    source: configuration?.source,
+    scheme: configuration?.scheme,
+    buildConfiguration: configuration?.buildConfiguration,
+    xcodeDeveloperDir,
+  });
+  const inspectingOverride =
+    overridesXcode ||
+    xcodeDeveloperDir !==
+      resolveXcode(xcodeChoice(baseConfiguration?.advancedSettings));
   const observation = configuration
-    ? (observations[`${configuration.id}:${platform}`] ??
-      configuration.observation)
+    ? (observations[inspectionKey] ??
+      (inspectingOverride ? null : configuration.observation))
     : null;
 
   useEffect(() => {
@@ -490,7 +525,7 @@ function StartBuildDialog({
           setPlatform(firstPlatform);
           setSelectedPlatforms([firstPlatform]);
           setAction(coverageMode ? "TEST" : settings.defaultAction);
-          setAdvanced(settings.advancedSettings ?? {});
+          setAdvanced(withoutXcode(settings.advancedSettings));
           setOverrides(
             JSON.stringify(
               settings.advancedSettings?.buildSettingOverrides ?? {},
@@ -563,12 +598,20 @@ function StartBuildDialog({
               source?: { kind: string; relativePath: string };
               scheme?: string;
               buildConfiguration?: string;
-              advancedSettings?: { testPlan?: string | null };
+              advancedSettings?: {
+                testPlan?: string | null;
+                xcodeDeveloperDir?: string | null;
+              };
             }
           | undefined;
         const currentTestPlan =
           typeof advanced.testPlan === "string" ? advanced.testPlan : null;
         const priorTestPlan = snapshotConfiguration?.advancedSettings?.testPlan;
+        if (
+          (snapshotConfiguration?.advancedSettings?.xcodeDeveloperDir ??
+            null) !== xcodeDeveloperDir
+        )
+          return false;
         return (
           (configurationId === "__custom__"
             ? snapshotConfiguration?.kind === "CUSTOM" &&
@@ -587,6 +630,7 @@ function StartBuildDialog({
       }),
     [
       advanced.testPlan,
+      xcodeDeveloperDir,
       configurationId,
       configuration,
       destinationType,
@@ -646,12 +690,30 @@ function StartBuildDialog({
     selectedAction: BuildAction,
   ) => {
     const request = ++destinationRequest.current;
+    if (!xcodeAvailable) {
+      setDestinationsLoading(false);
+      setDestinations([]);
+      setDestinationId("");
+      return;
+    }
     setDestinationsLoading(true);
-    const input = selectionInput(selected);
+    const input = {
+      ...selectionInput(selected),
+      ...(overridesXcode || selected.id === "__custom__"
+        ? { xcodeDeveloperDir }
+        : {}),
+    };
     const legacyIos =
       platform === "IOS" &&
+      !xcodeDeveloperDir &&
       !agent?.capabilities?.includes(XCODE_MULTIPLATFORM_BUILD_CAPABILITY);
-    const cacheKey = `${worktreeId}:${JSON.stringify(input)}:${platform}:${selectedAction}`;
+    const cacheKey = JSON.stringify([
+      worktreeId,
+      input,
+      platform,
+      selectedAction,
+      xcodeDeveloperDir,
+    ]);
     const cached = destinationCache.get(cacheKey);
     if (cached && cached.expiresAt <= Date.now()) {
       destinationCache.delete(cacheKey);
@@ -735,7 +797,12 @@ function StartBuildDialog({
     }
   };
 
-  const reparse = async (selected: BuildConfiguration) => {
+  const reparse = async (
+    selected: BuildConfiguration,
+    refreshDestinations = true,
+  ) => {
+    if (!xcodeAvailable) return;
+    const request = ++sourceRequest.current;
     const currentRequest = destinationRequest.current;
     setReparsing(true);
     setError(null);
@@ -743,7 +810,9 @@ function StartBuildDialog({
       let nextObservation: BuildSourceObservation;
       if (
         baseConfiguration &&
-        (platform !== "IOS" ||
+        (selected.id === "__custom__" ||
+          inspectingOverride ||
+          platform !== "IOS" ||
           availablePlatforms[0]?.platform !== platform ||
           selected.source.kind !== baseConfiguration.source.kind ||
           selected.source.relativePath !==
@@ -771,6 +840,7 @@ function StartBuildDialog({
               sourcePath: selected.source.relativePath,
               scheme: selected.scheme,
               configuration: selected.buildConfiguration,
+              xcodeDeveloperDir,
               platform,
               requestId: createClientId(),
             },
@@ -811,25 +881,30 @@ function StartBuildDialog({
         );
         nextObservation = parsed.reparseBuildConfiguration;
       }
+      if (request !== sourceRequest.current) return;
       setObservations((current) => ({
         ...current,
-        [`${selected.id}:${platform}`]: nextObservation,
+        [inspectionKey]: nextObservation,
+        ...(!inspectingOverride && selected.id !== "__custom__"
+          ? { [`${selected.id}:${platform}`]: nextObservation }
+          : {}),
       }));
       if (nextObservation.status !== "VALID") {
         throw new Error(nextObservation.error || t("configurationInvalid"));
       }
-      if (destinationRequest.current === currentRequest)
+      if (refreshDestinations && destinationRequest.current === currentRequest)
         void prepare(baseConfiguration ?? selected, action);
     } catch (value) {
-      if (destinationRequest.current === currentRequest)
+      if (request === sourceRequest.current)
         setError(value instanceof Error ? value.message : String(value));
     } finally {
-      setReparsing(false);
+      if (request === sourceRequest.current) setReparsing(false);
     }
   };
 
   const parseSigningRequirements = async () => {
     if (!configuration) throw new Error(t("selectSigningSourceFirst"));
+    if (!xcodeAvailable) throw new Error(t("xcodePathInvalid"));
     const data = await controlPlaneRequest<{
       inspectBuildSource: {
         signingRequirements: BuildSigningRequirement[];
@@ -849,6 +924,7 @@ function StartBuildDialog({
           sourcePath: configuration.source.relativePath,
           scheme: configuration.scheme,
           configuration: configuration.buildConfiguration,
+          xcodeDeveloperDir,
           ...(platform !== "IOS" ? { platform } : {}),
           requestId: createClientId(),
         },
@@ -868,9 +944,33 @@ function StartBuildDialog({
       window.clearTimeout(timer);
       destinationRequest.current += 1;
     };
-    // Prepare only when the selected configuration/action changes.
+    // Prepare only when the effective destination inputs change.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [configurationId, customConfiguration, action, loading, platform]);
+  }, [
+    worktreeId,
+    configurationId,
+    customConfiguration,
+    action,
+    loading,
+    platform,
+    xcodeDeveloperDir,
+    xcodeAvailable,
+    overridesXcode,
+  ]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      if (configuration && inspectingOverride && xcodeAvailable && !observation)
+        void reparse(configuration, false);
+      else setReparsing(false);
+    }, 0);
+    return () => {
+      window.clearTimeout(timer);
+      sourceRequest.current += 1;
+    };
+    // A run override must never write to a saved configuration's observation.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [inspectionKey, inspectingOverride, xcodeAvailable]);
 
   const filteredDestinations = useMemo(
     () =>
@@ -886,6 +986,7 @@ function StartBuildDialog({
     action,
     destination,
     advanced,
+    xcodeDeveloperDir,
     overrides,
     exportWhenComplete,
     exportSettings,
@@ -913,7 +1014,7 @@ function StartBuildDialog({
       "SIMULATOR";
     setPlatform(entry);
     setAction(nextAction);
-    setAdvanced(existing?.advanced ?? settings.advancedSettings);
+    setAdvanced(existing?.advanced ?? withoutXcode(settings.advancedSettings));
     setOverrides(
       existing?.overrides ??
         JSON.stringify(settings.advancedSettings?.buildSettingOverrides ?? {}),
@@ -949,9 +1050,10 @@ function StartBuildDialog({
     setPlatformDrafts((current) => ({ ...current, [platform]: currentDraft }));
     editPlatform(entry, baseConfiguration, true);
   };
-  const preview = configuration
-    ? `xcrun xcodebuild ${configuration.source.kind === "PROJECT" ? `-project ${configuration.source.relativePath}` : configuration.source.kind === "WORKSPACE" ? `-workspace ${configuration.source.relativePath}` : ""} -scheme ${JSON.stringify(configuration.scheme)} -configuration ${JSON.stringify(configuration.buildConfiguration)} -destination ${JSON.stringify(destination ? buildDestinationSpecifier(destination) : "<destination>")} -hideShellScriptEnvironment ${action.toLowerCase().replaceAll("_", "-")}${action === "TEST_WITHOUT_BUILDING" && selectedPriorBuildId ? ` · ${t("priorBuildSummary", { id: selectedPriorBuildId })}` : ""}`
-    : "";
+  const preview =
+    configuration && xcodeAvailable
+      ? `${xcodeCommandPrefix(xcodeDeveloperDir)}xcrun xcodebuild ${configuration.source.kind === "PROJECT" ? `-project ${configuration.source.relativePath}` : configuration.source.kind === "WORKSPACE" ? `-workspace ${configuration.source.relativePath}` : ""} -scheme ${JSON.stringify(configuration.scheme)} -configuration ${JSON.stringify(configuration.buildConfiguration)} -destination ${JSON.stringify(destination ? buildDestinationSpecifier(destination) : "<destination>")} -hideShellScriptEnvironment ${action.toLowerCase().replaceAll("_", "-")}${action === "TEST_WITHOUT_BUILDING" && selectedPriorBuildId ? ` · ${t("priorBuildSummary", { id: selectedPriorBuildId })}` : ""}`
+      : "";
 
   const pendingPlatforms = selectedPlatforms.filter(
     (entry) => !completedPlatforms.includes(entry),
@@ -962,7 +1064,12 @@ function StartBuildDialog({
     pendingPlatforms.length > 0 &&
     pendingPlatforms.every((entry) => {
       const draft = draftFor(entry);
-      if (!draft) return false;
+      if (
+        !draft ||
+        draft.xcodeDeveloperDir === undefined ||
+        (draft.xcodeDeveloperDir && xcodes.status === "unsupported")
+      )
+        return false;
       const { destination } = draft;
       if (!destination || destination.available === false) return false;
       if (draft.action === "ARCHIVE" && !destination.generic) return false;
@@ -1079,7 +1186,11 @@ function StartBuildDialog({
           destination: draft.destination!,
           action: draft.action,
           advancedSettings: {
-            ...draft.advanced,
+            ...withoutXcode(draft.advanced),
+            ...(xcodeChoice(draft.advanced) !== undefined ||
+            baseConfiguration.id === "__custom__"
+              ? { xcodeDeveloperDir: draft.xcodeDeveloperDir }
+              : {}),
             buildSettingOverrides,
             ...(coverageMode
               ? { codeCoverage: true, parseTestResults: true }
@@ -1274,6 +1385,7 @@ function StartBuildDialog({
                   inline
                   codebaseId={codebaseId}
                   worktreeId={worktreeId}
+                  xcodes={xcodes}
                   configuration={customConfiguration}
                   open={customOpen}
                   onOpenChange={setCustomOpen}
@@ -1367,6 +1479,31 @@ function StartBuildDialog({
                       </div>
                     </fieldset>
                   )}
+                  <XcodePicker
+                    catalog={xcodes}
+                    inherit="configuration"
+                    inherited={inheritedXcode}
+                    value={xcodeOverride}
+                    onChange={(value) => {
+                      if (
+                        resolveXcode(value, inheritedXcode) !==
+                          xcodeDeveloperDir ||
+                        (value !== undefined) !== overridesXcode
+                      ) {
+                        destinationRequest.current += 1;
+                        setDestinations([]);
+                        setDestinationId("");
+                        setDestinationWarning(null);
+                        setError(null);
+                      }
+                      setAdvanced((current) => ({
+                        ...withoutXcode(current),
+                        ...(value !== undefined
+                          ? { xcodeDeveloperDir: value }
+                          : {}),
+                      }));
+                    }}
+                  />
                   <div className="grid gap-4 sm:grid-cols-2">
                     <div className="space-y-2">
                       <Label>{t("destinationType")}</Label>
@@ -1509,12 +1646,8 @@ function StartBuildDialog({
                                 )}
                               </div>
                               <Button
-                                disabled={reparsing}
-                                onClick={() =>
-                                  configuration.id === "__custom__"
-                                    ? setCustomOpen(true)
-                                    : void reparse(configuration)
-                                }
+                                disabled={reparsing || !xcodeAvailable}
+                                onClick={() => void reparse(configuration)}
                                 size="sm"
                                 type="button"
                                 variant="outline"
@@ -1546,7 +1679,7 @@ function StartBuildDialog({
                           }}
                           value={action}
                         >
-                          <SelectTrigger>
+                          <SelectTrigger aria-label={t("action")}>
                             <SelectValue />
                           </SelectTrigger>
                           <SelectContent>
@@ -1571,7 +1704,7 @@ function StartBuildDialog({
                           </label>
                           {exportWhenComplete && (
                             <ExportSettingsForm
-                              key={`${configurationId}:${platform}`}
+                              key={inspectionKey}
                               onChange={setExportSettings}
                               onParseSigningRequirements={
                                 parseSigningRequirements

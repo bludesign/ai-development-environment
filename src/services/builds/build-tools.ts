@@ -48,6 +48,7 @@ export const GetBuildDestinationsInputSchema = z.union([
     worktreeId: z.string().min(1),
     configurationId: z.string().min(1).optional(),
     customConfiguration: CustomBuildConfigurationSchema.optional(),
+    xcodeDeveloperDir: z.string().nullable().optional(),
     action: z.string().optional(),
     requestId: z.string().min(1),
   }),

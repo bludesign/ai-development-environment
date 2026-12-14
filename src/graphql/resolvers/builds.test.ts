@@ -143,9 +143,21 @@ describe("build resolver authorization", () => {
       builds: vi.fn().mockResolvedValue({ items: [], nextCursor: null }),
       startBuild: vi.fn().mockResolvedValue({ id: "build-1" }),
       rebuildBuild: vi.fn().mockResolvedValue({ id: "build-2" }),
+      discoverXcodes: vi.fn().mockResolvedValue([]),
     } as unknown as BuildsService;
     const resolvers = createBuildResolvers(service);
 
+    const discovery = { worktreeId: "worktree-1", requestId: "xcodes-1" };
+    expect(() =>
+      resolvers.Mutation.discoverBuildXcodes({}, discovery, context("agent-1")),
+    ).toThrow("cannot perform control-plane operations");
+    await expect(
+      resolvers.Mutation.discoverBuildXcodes({}, discovery, context(null)),
+    ).resolves.toEqual([]);
+    expect(service.discoverXcodes).toHaveBeenCalledWith(
+      "worktree-1",
+      "xcodes-1",
+    );
     expect(() =>
       resolvers.Query.builds({}, {} as never, context("agent-1")),
     ).toThrow("cannot perform control-plane operations");

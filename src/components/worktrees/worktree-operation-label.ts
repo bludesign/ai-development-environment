@@ -80,6 +80,7 @@ const kindLabels: Record<string, string> = {
   [workflows.WORKFLOW_GIT_CHECKPOINT_JOB_KIND]: "gitCheckpoint",
   [builds.IOS_BUILD_JOB_KIND]: "build",
   [builds.IOS_SOURCE_DISCOVER_JOB_KIND]: "findBuildSources",
+  [builds.IOS_XCODES_INSPECT_JOB_KIND]: "findBuildXcodes",
   [builds.IOS_SOURCE_PARSE_JOB_KIND]: "readBuildConfiguration",
   [builds.IOS_DESTINATIONS_JOB_KIND]: "findBuildDestinations",
   [builds.IOS_RUN_DESTINATIONS_JOB_KIND]: "findRunDestinations",

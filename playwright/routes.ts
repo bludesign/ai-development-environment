@@ -45,6 +45,7 @@ export type RouteEntry = {
   clickTab?: string;
   buildWorkflow?:
     | "start"
+    | "start-xcode"
     | "custom"
     | "script"
     | "project"
@@ -380,6 +381,13 @@ export const routes: RouteEntry[] = [
     path: `/dashboard/apps/${ids.apps.mobileSuite}`,
     stubWorktree: true,
     buildWorkflow: "start",
+  },
+  {
+    name: "build-start-xcode",
+    path: `/dashboard/apps/${ids.apps.mobileSuite}`,
+    stubWorktree: true,
+    buildWorkflow: "start-xcode",
+    desktopOnly: true,
   },
   {
     name: "build-start-devices",

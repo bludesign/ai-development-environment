@@ -12,6 +12,8 @@ import {
   genericBuildDestinations,
   parseBuildAgentRunDestinationsPayload,
   parseBuildDestination,
+  parseBuildDestinationsPayload,
+  parseBuildExportPayload,
   DEFAULT_BUILD_ADVANCED_SETTINGS,
   parseBuildAdvancedSettings,
   parseBuildArtifactDownloadPayload,
@@ -20,7 +22,9 @@ import {
   parseBuildReportPayload,
   parseBuildSource,
   parseBuildSourceParsePayload,
+  parseXcodeDeveloperDir,
   resolveCollectDsyms,
+  xcodeCommandPrefix,
 } from "./builds.js";
 
 const destination = {
@@ -53,6 +57,75 @@ function buildPayload() {
 }
 
 describe("iOS build agent contract", () => {
+  test("quotes paths with apostrophes in command previews", () => {
+    const path = parseXcodeDeveloperDir("/Applications/Pat's Xcode.app");
+    expect(xcodeCommandPrefix(path)).toBe(
+      "DEVELOPER_DIR='/Applications/Pat'\\''s Xcode.app/Contents/Developer' ",
+    );
+    expect(xcodeCommandPrefix(null)).toBe("");
+  });
+
+  test("inherits the agent's Xcode by default and normalizes full Xcode selections", () => {
+    expect(parseBuildAdvancedSettings({}).xcodeDeveloperDir).toBeNull();
+    expect(parseXcodeDeveloperDir(null)).toBeNull();
+    const bundle = "/Applications/Xcode 27 RC.app";
+    const developerDir = `${bundle}/Contents/Developer`;
+    expect(parseXcodeDeveloperDir(` ${bundle}/ `)).toBe(developerDir);
+    expect(parseXcodeDeveloperDir(`${developerDir}/`)).toBe(developerDir);
+    const input = { ...buildPayload(), xcodeDeveloperDir: bundle };
+    expect(parseBuildSourceParsePayload(input).xcodeDeveloperDir).toBe(
+      developerDir,
+    );
+    expect(parseBuildDestinationsPayload(input).xcodeDeveloperDir).toBe(
+      developerDir,
+    );
+    expect(
+      parseBuildJobPayload({
+        ...buildPayload(),
+        advancedSettings: { xcodeDeveloperDir: bundle },
+      }).advancedSettings.xcodeDeveloperDir,
+    ).toBe(developerDir);
+    expect(
+      parseBuildReportPayload({
+        ...input,
+        reportKind: "TEST_RESULTS",
+        source: "MANUAL",
+      }).xcodeDeveloperDir,
+    ).toBe(developerDir);
+    expect(
+      parseBuildExportPayload({
+        ...input,
+        exportId: "export-1",
+        archiveRelativePath: "archive.xcarchive",
+        settings: {
+          method: "DEBUGGING",
+          signingStyle: "AUTOMATIC",
+          uploadSymbols: false,
+          manageAppVersionAndBuildNumber: false,
+          testFlightInternalTestingOnly: false,
+        },
+      }).xcodeDeveloperDir,
+    ).toBe(developerDir);
+  });
+
+  test.each([
+    true,
+    "",
+    "Xcode.app",
+    "~/Applications/Xcode.app",
+    "/Applications/../Xcode.app",
+    "/Applications/./Xcode.app",
+    "/Applications//Xcode.app",
+    "/Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild",
+    "/Library/Developer/CommandLineTools",
+    "/Applications/Xcode\0.app",
+    "/Applications/Xcode.app\n",
+  ])("rejects an invalid or incomplete Xcode path %j", (xcodeDeveloperDir) => {
+    expect(() => parseBuildAdvancedSettings({ xcodeDeveloperDir })).toThrow(
+      "Xcode",
+    );
+  });
+
   test("encodes platform-specific destinations and keeps legacy iOS inputs valid", () => {
     expect(buildDestinationSpecifier(parseBuildDestination(destination))).toBe(
       "platform=iOS Simulator,id=SIMULATOR-1",

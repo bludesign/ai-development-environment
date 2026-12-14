@@ -342,6 +342,153 @@ describe("iOS project source card", () => {
     expect(reparse.disabled).toBe(false);
   });
 
+  test("saves a shared Xcode and independent tvOS override, keeping the picker authoritative over raw JSON", async () => {
+    const current = "/Applications/Xcode.app/Contents/Developer";
+    const beta = "/Applications/Xcode Beta.app/Contents/Developer";
+    const fallback = request.getMockImplementation()!;
+    request.mockImplementation(async (query, variables) => {
+      if (query.includes("query IosProjectSection")) {
+        const data = (await fallback(query, variables)) as {
+          iosAppProject: {
+            configurations: Array<{
+              advancedSettings: Record<string, unknown>;
+            }>;
+          };
+          worktreeOverview: {
+            agents: Array<{ agent: { capabilities: string[] } }>;
+          };
+        };
+        data.worktreeOverview.agents[0]!.agent = {
+          capabilities: ["ios.xcodes.inspect"],
+        };
+        data.iosAppProject.configurations[0]!.advancedSettings.xcodeDeveloperDir =
+          current;
+        return data as never;
+      }
+      if (query.includes("mutation DiscoverBuildXcodes")) {
+        return {
+          discoverBuildXcodes: [
+            {
+              version: "26.3",
+              buildNumber: "26C1",
+              developerDir: current,
+              isDefault: true,
+            },
+            {
+              version: "27.1",
+              buildNumber: "27B1",
+              developerDir: beta,
+              isDefault: false,
+            },
+          ],
+        } as never;
+      }
+      if (query.includes("mutation InspectBuildSource")) {
+        return {
+          inspectBuildSource: {
+            source: { kind: "WORKSPACE", relativePath: "App.xcworkspace" },
+            schemes: ["RemovedScheme"],
+            configurations: ["LegacyDebug"],
+            platforms: ["IOS", "TVOS"],
+            testPlans: [],
+          },
+        } as never;
+      }
+      if (query.includes("mutation SaveBuildConfiguration"))
+        return { saveBuildConfiguration: { id: "configuration-1" } } as never;
+      if (query.includes("mutation ReparseSavedBuildConfiguration"))
+        return {
+          reparseBuildConfiguration: { id: "observation-1", status: "VALID" },
+        } as never;
+      return fallback(query, variables);
+    });
+    render(<IosProjectSection codebaseId="codebase-1" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
+    const editor = within(await screen.findByRole("dialog"));
+    const json = editor.getByLabelText<HTMLTextAreaElement>(
+      "Normalized advanced settings (JSON)",
+    );
+    expect(json.value).not.toContain("xcodeDeveloperDir");
+    fireEvent.change(json, {
+      target: {
+        value: JSON.stringify({
+          xcodeDeveloperDir: "/tmp/Hidden.app",
+          codeCoverage: true,
+        }),
+      },
+    });
+    const shared = editor.getByRole("combobox", { name: "Xcode" });
+    await waitFor(() => expect(shared.textContent).toContain("Xcode 26.3"));
+    fireEvent.click(shared);
+    fireEvent.click(
+      await screen.findByRole("option", { name: /^Xcode 27\.1/ }),
+    );
+    await waitFor(() =>
+      expect(request).toHaveBeenCalledWith(
+        expect.stringContaining("mutation InspectBuildSource"),
+        {
+          input: expect.objectContaining({ xcodeDeveloperDir: beta }),
+        },
+        expect.anything(),
+      ),
+    );
+    fireEvent.click(editor.getByRole("checkbox", { name: "tvOS" }));
+    fireEvent.click(editor.getByRole("button", { name: "Edit tvOS settings" }));
+    const platform = within(
+      await screen.findByRole("dialog", { name: "Edit tvOS settings" }),
+    );
+    const picker = platform.getByRole("combobox", { name: "Xcode" });
+    expect(picker.textContent).toContain("Use shared");
+    expect(picker.textContent).toContain(beta);
+    fireEvent.click(picker);
+    fireEvent.click(
+      await screen.findByRole("option", { name: /^Agent default/ }),
+    );
+    await waitFor(() =>
+      expect(request).toHaveBeenCalledWith(
+        expect.stringContaining("mutation InspectBuildSource"),
+        {
+          input: expect.objectContaining({
+            xcodeDeveloperDir: null,
+            platform: "TVOS",
+          }),
+        },
+        expect.anything(),
+      ),
+    );
+    const use = platform.getByRole<HTMLButtonElement>("button", {
+      name: "Use settings",
+    });
+    await waitFor(() => expect(use.disabled).toBe(false));
+    fireEvent.click(use);
+    fireEvent.click(await editor.findByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(request).toHaveBeenCalledWith(
+        expect.stringContaining("mutation SaveBuildConfiguration"),
+        {
+          input: expect.objectContaining({
+            advancedSettings: expect.objectContaining({
+              xcodeDeveloperDir: beta,
+              codeCoverage: true,
+            }),
+            platformConfigurations: [
+              { platform: "IOS" },
+              {
+                platform: "TVOS",
+                advancedSettings: { xcodeDeveloperDir: null },
+              },
+            ],
+          }),
+        },
+      ),
+    );
+    expect(
+      request.mock.calls.filter(([query]) =>
+        query.includes("mutation DiscoverBuildXcodes"),
+      ),
+    ).toHaveLength(1);
+  });
+
   test("saves a tvOS scheme override independently of the shared scheme", async () => {
     const original = request.getMockImplementation()!;
     request.mockImplementation(async (query, variables) => {

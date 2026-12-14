@@ -1049,6 +1049,18 @@ export function BuildDetailPage({
                       value={configuration?.buildConfiguration ?? "—"}
                       mono
                     />
+                    {build.destinationType !== "HOST" && (
+                      <Detail
+                        label={t("xcode")}
+                        value={
+                          typeof configuration?.advancedSettings
+                            ?.xcodeDeveloperDir === "string"
+                            ? configuration.advancedSettings.xcodeDeveloperDir
+                            : t("xcodeAgentDefault")
+                        }
+                        mono
+                      />
+                    )}
                   </>
                 )}
                 <Detail
@@ -1377,7 +1389,11 @@ function AdvancedSettingsCard({
         ...Object.keys(settings)
           .filter((key) => !known.has(key))
           .sort(),
-      ].filter((key) => advancedSettingHasValue(key, settings[key]))
+      ].filter(
+        (key) =>
+          key !== "xcodeDeveloperDir" &&
+          advancedSettingHasValue(key, settings[key]),
+      )
     : [];
   if (!settings || !keys.length) return null;
   return (

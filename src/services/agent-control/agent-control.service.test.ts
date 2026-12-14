@@ -5,6 +5,7 @@ import {
   ANDROID_BUILD_JOB_KIND,
   IOS_ARTIFACT_DOWNLOAD_JOB_KIND,
   IOS_BUILD_JOB_KIND,
+  IOS_DESTINATIONS_JOB_KIND,
 } from "@ai-development-environment/agent-contract/builds";
 import { CODEBASE_BRANCHES_DELETE_JOB_KIND } from "@ai-development-environment/agent-contract/codebases";
 import {
@@ -737,6 +738,36 @@ describe("AgentControlService protected cancellation", () => {
 
 describe("AgentControlService.claimJob", () => {
   beforeEach(() => vi.clearAllMocks());
+
+  test.each([IOS_BUILD_JOB_KIND, IOS_DESTINATIONS_JOB_KIND])(
+    "rejects a queued %s pin if an older agent reconnects",
+    async (kind) => {
+      const pin = {
+        xcodeDeveloperDir: "/Applications/Xcode.app/Contents/Developer",
+      };
+      getPrismaClient.mockResolvedValue({
+        derivedDataCleanupLease: { deleteMany: vi.fn() },
+        agent: {
+          findUnique: vi
+            .fn()
+            .mockResolvedValue({ capabilitiesJson: JSON.stringify([kind]) }),
+        },
+        agentJob: {
+          findUnique: vi.fn().mockResolvedValue({
+            agentId: "agent-1",
+            status: "QUEUED",
+            kind,
+            payloadJson: JSON.stringify(
+              kind === IOS_BUILD_JOB_KIND ? { advancedSettings: pin } : pin,
+            ),
+          }),
+        },
+      });
+      await expect(
+        new AgentControlService().claimJob("agent-1", "pinned"),
+      ).rejects.toThrow("selected Xcode");
+    },
+  );
 
   test("does not expire a cleanup lease after it is linked to a job", async () => {
     const deleteMany = vi.fn().mockResolvedValue({ count: 0 });

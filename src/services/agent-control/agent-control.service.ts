@@ -85,6 +85,7 @@ import {
   IOS_COVERAGE_REPORT_JOB_KIND,
   IOS_RUN_DESTINATIONS_JOB_KIND,
   IOS_SOURCE_DISCOVER_JOB_KIND,
+  IOS_XCODES_INSPECT_JOB_KIND,
   IOS_SOURCE_PARSE_JOB_KIND,
   parseBuildDeploymentPayload,
   parseBuildDestinationsPayload,
@@ -547,7 +548,10 @@ export function validateJob(kind: string, payload: unknown): void {
     signingIdentityDeletePayload(payload);
     return;
   }
-  if (kind === IOS_SOURCE_DISCOVER_JOB_KIND) {
+  if (
+    kind === IOS_SOURCE_DISCOVER_JOB_KIND ||
+    kind === IOS_XCODES_INSPECT_JOB_KIND
+  ) {
     parseBuildSourceDiscoverPayload(payload);
     return;
   }
@@ -1576,6 +1580,39 @@ export class AgentControlService {
       throw new Error(
         "This job requires a resource-aware agent execution token; update the agent before claiming it",
       );
+    // An older agent may reconnect after a job was queued. It would silently
+    // ignore the pin and run the job with the Mac's default Xcode.
+    if (
+      queued.status === "QUEUED" &&
+      (queued.kind === IOS_BUILD_JOB_KIND ||
+        queued.kind === IOS_SOURCE_PARSE_JOB_KIND ||
+        queued.kind === IOS_DESTINATIONS_JOB_KIND ||
+        queued.kind === IOS_EXPORT_JOB_KIND ||
+        queued.kind === IOS_TEST_RESULTS_JOB_KIND ||
+        queued.kind === IOS_COVERAGE_REPORT_JOB_KIND)
+    ) {
+      const payload = JSON.parse(queued.payloadJson) as {
+        xcodeDeveloperDir?: string | null;
+        advancedSettings?: { xcodeDeveloperDir?: string | null };
+      };
+      if (
+        payload.xcodeDeveloperDir ||
+        payload.advancedSettings?.xcodeDeveloperDir
+      ) {
+        const agent = await prisma.agent.findUnique({
+          where: { id: agentId },
+          select: { capabilitiesJson: true },
+        });
+        if (
+          !agentCapabilities(agent?.capabilitiesJson ?? "[]").includes(
+            IOS_XCODES_INSPECT_JOB_KIND,
+          )
+        )
+          throw new Error(
+            "Update the build agent to use a selected Xcode installation",
+          );
+      }
+    }
     if (
       queued.status === "QUEUED" &&
       (queued.kind === BUILD_DATA_SCAN_JOB_KIND ||
