@@ -1878,6 +1878,8 @@ export type SigningProfile = {
   expiresAt: string | null;
   expired: boolean;
   xcodeManaged: boolean;
+  /** Allowed App Groups. Older agents did not report entitlement information. */
+  appGroups?: string[] | null;
   /**
    * SHA-1 fingerprints of the certificates embedded in the profile, matching the
    * identifiers `security find-identity` reports. Export fails outright when the
@@ -1893,7 +1895,54 @@ export type ArchiveBundle = {
   relativePath: string;
   embeddedProfileUuid: string | null;
   embeddedProfileName: string | null;
+  /** App Groups claimed by the signed executable, independent of its profile. */
+  appGroups?: string[] | null;
+  /** Nested products can target a different platform from the host app. */
+  platform?: string | null;
 };
+
+/** Shared by the archive picker and the exporting agent. An older agent may
+ * omit entitlement metadata. Only the exporting agent can verify identities. */
+export function signingProfileIssues(
+  profile: SigningProfile,
+  bundle: ArchiveBundle,
+  method: BuildExportMethod,
+  teamId: string | null,
+  platform: BuildPlatform,
+): string[] {
+  const issues: string[] = [];
+  if (!profileCoversBundle(profile.bundleId, bundle.bundleId))
+    issues.push(`covers ${profile.bundleId} instead of ${bundle.bundleId}`);
+  if (profile.expired) issues.push("expired");
+  const type = EXPORT_METHOD_PROFILE_TYPES[method];
+  if (type && profile.type !== type) issues.push(`requires a ${type} profile`);
+  if (teamId && profile.teamId !== teamId)
+    issues.push(`requires team ${teamId}`);
+  const target =
+    bundle.platform ?? buildXcodePlatform(platform, "PHYSICAL_DEVICE");
+  const aliases =
+    target === "macOS"
+      ? platform === "MAC_CATALYST"
+        ? ["macOS", "OSX", "Mac Catalyst"]
+        : ["macOS", "OSX"]
+      : target === "visionOS"
+        ? ["visionOS", "xrOS"]
+        : target === "watchOS"
+          ? ["watchOS", "iOS"]
+          : [target];
+  if (
+    profile.platforms.length &&
+    !aliases.some((name) => profile.platforms.includes(name))
+  )
+    issues.push(`does not support ${target}`);
+  if (profile.appGroups != null && bundle.appGroups?.length) {
+    const missing = bundle.appGroups.filter(
+      (group) => !profile.appGroups!.includes(group),
+    );
+    if (missing.length) issues.push(`missing App Groups ${missing.join(", ")}`);
+  }
+  return issues;
+}
 
 export type BuildSigningRequirement = {
   bundleId: string;

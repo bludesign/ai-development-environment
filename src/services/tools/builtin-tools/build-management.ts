@@ -30,6 +30,7 @@ const SigningOptions = z.object({
       expired: z.boolean(),
       xcodeManaged: z.boolean(),
       certificateSha1s: z.array(z.string()),
+      appGroups: z.array(z.string()).nullish(),
     }),
   ),
   bundles: z.array(
@@ -39,6 +40,8 @@ const SigningOptions = z.object({
       relativePath: z.string(),
       embeddedProfileUuid: z.string().nullable(),
       embeddedProfileName: z.string().nullable(),
+      appGroups: z.array(z.string()).nullish(),
+      platform: z.string().nullish(),
     }),
   ),
 });

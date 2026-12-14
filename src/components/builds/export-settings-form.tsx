@@ -121,6 +121,28 @@ type SigningInventory = {
   }>;
 };
 
+export function signingProfileLabels(
+  profiles: Pick<
+    SigningInventory["profiles"][number],
+    "uuid" | "name" | "expiresAt"
+  >[],
+  locale: string,
+) {
+  const names = new Map<string, number>();
+  for (const { name } of profiles) {
+    names.set(name, (names.get(name) ?? 0) + 1);
+  }
+  return new Map(
+    profiles.map(({ uuid, name, expiresAt }) => {
+      const expiry = expiresAt
+        ? formatDateValue(expiresAt, "short", { locale, showTime: false })
+        : null;
+      const label = expiry ? `${name} — ${expiry}` : name;
+      return [uuid, names.get(name)! > 1 ? `${label} · ${uuid}` : label];
+    }),
+  );
+}
+
 type RefreshJob = {
   id: string;
   agentId: string;
@@ -155,7 +177,7 @@ export function ExportSettingsForm({
   onChange,
   onParseSigningRequirements,
   platform,
-  disabled = false,
+  disabled: parentDisabled = false,
 }: {
   value: ExportSettingsValue;
   onChange: (value: ExportSettingsValue) => void;
@@ -186,6 +208,8 @@ export function ExportSettingsForm({
     };
   }, []);
   const [parsingRequirements, setParsingRequirements] = useState(false);
+  // Parsing merges the current draft with newly discovered requirements.
+  const disabled = parentDisabled || parsingRequirements;
   const [requirementsError, setRequirementsError] = useState<string | null>(
     null,
   );
@@ -369,6 +393,13 @@ export function ExportSettingsForm({
   const selectedCertificate = inventory?.certificates.find(
     (certificate) => certificate.sha1 === value.signingCertificate,
   );
+  const profileLabels = useMemo(
+    () => signingProfileLabels(inventory?.profiles ?? [], locale),
+    [inventory, locale],
+  );
+  const profilesRequired =
+    EXPORT_METHOD_PROFILE_TYPES[value.method] !== null &&
+    value.method !== "DEVELOPER_ID";
   const selectedProfileIds = Object.values(value.provisioningProfiles);
   const selectedProfiles = selectedProfileIds.flatMap((uuid) => {
     const profile = inventory?.profiles.find((entry) => entry.uuid === uuid);
@@ -415,6 +446,12 @@ export function ExportSettingsForm({
           !profile.expired &&
           profileCoversBundle(profile.bundleId, requirement.bundleId) &&
           profileSupportsPlatform(profile.platforms, requirement.platform) &&
+          (!selectedCertificate ||
+            !profile.certificateSha1s.length ||
+            profile.certificateSha1s.some(
+              (sha1) =>
+                sha1.toUpperCase() === selectedCertificate.sha1.toUpperCase(),
+            )) &&
           (!teamId || !profile.teamId || profile.teamId === teamId),
       )
       .sort((left, right) =>
@@ -462,6 +499,13 @@ export function ExportSettingsForm({
     setManualBundleId("");
   };
 
+  const setProfile = (bundleId: string, uuid: string) => {
+    const provisioningProfiles = { ...value.provisioningProfiles };
+    if (uuid) provisioningProfiles[bundleId] = uuid;
+    else delete provisioningProfiles[bundleId];
+    update("provisioningProfiles", provisioningProfiles);
+  };
+
   const removeManualBundleId = (bundleId: string) => {
     setRequirements((current) =>
       current.filter((requirement) => requirement.bundleId !== bundleId),
@@ -471,9 +515,7 @@ export function ExportSettingsForm({
       next.delete(bundleId);
       return next;
     });
-    const provisioningProfiles = { ...value.provisioningProfiles };
-    delete provisioningProfiles[bundleId];
-    update("provisioningProfiles", provisioningProfiles);
+    setProfile(bundleId, "");
   };
 
   const parseRequirements = async () => {
@@ -487,18 +529,18 @@ export function ExportSettingsForm({
       const parsedBundleIds = new Set(
         parsed.map((requirement) => requirement.bundleId),
       );
+      // An incomplete parse must not erase saved or manually selected mappings.
+      // Keep omitted rows removable, just like bundle IDs added by hand.
       const preservedManualRequirements = requirements.filter(
         (requirement) =>
-          manualBundleIds.has(requirement.bundleId) &&
+          (manualBundleIds.has(requirement.bundleId) ||
+            Object.hasOwn(value.provisioningProfiles, requirement.bundleId)) &&
           !parsedBundleIds.has(requirement.bundleId),
       );
       const mergedRequirements = [...parsed, ...preservedManualRequirements];
       setRequirements(mergedRequirements);
       setManualBundleIds(
-        (current) =>
-          new Set(
-            [...current].filter((bundleId) => !parsedBundleIds.has(bundleId)),
-          ),
+        new Set(preservedManualRequirements.map(({ bundleId }) => bundleId)),
       );
       setRequirementsParsed(true);
       const parsedTeams = [
@@ -506,32 +548,23 @@ export function ExportSettingsForm({
       ];
       const nextTeamId =
         value.teamId ?? (parsedTeams.length === 1 ? parsedTeams[0]! : null);
-      const provisioningProfiles = Object.fromEntries(
-        mergedRequirements.flatMap((requirement) => {
-          const candidates = matchingProfiles(requirement, nextTeamId);
-          const existing = value.provisioningProfiles[requirement.bundleId];
-          const configured = requirement.provisioningProfileSpecifier;
-          const selected =
-            (existing
-              ? (inventory?.profiles.find(
-                  (profile) => profile.uuid === existing && !profile.expired,
-                ) ?? existing)
-              : null) ??
-            candidates.find(
-              (profile) =>
-                profile.uuid === configured || profile.name === configured,
-            ) ??
-            candidates[0];
-          return selected
-            ? ([
-                [
-                  requirement.bundleId,
-                  typeof selected === "string" ? selected : selected.uuid,
-                ],
-              ] as const)
-            : [];
-        }),
-      );
+      const provisioningProfiles = { ...value.provisioningProfiles };
+      for (const requirement of mergedRequirements) {
+        if (Object.hasOwn(provisioningProfiles, requirement.bundleId)) continue;
+        const candidates = matchingProfiles(requirement, nextTeamId);
+        const configured = requirement.provisioningProfileSpecifier;
+        const named = candidates.filter(
+          (profile) => profile.name === configured,
+        );
+        // Multiple profiles with the same name can grant different App Groups.
+        // Leave uncertain rows open for the user or the archive inspection.
+        const selected =
+          candidates.find((profile) => profile.uuid === configured) ??
+          (named.length === 1 ? named[0] : undefined) ??
+          (candidates.length === 1 ? candidates[0] : undefined);
+        if (selected)
+          provisioningProfiles[requirement.bundleId] = selected.uuid;
+      }
       onChange({
         ...value,
         teamId: nextTeamId,
@@ -544,15 +577,6 @@ export function ExportSettingsForm({
     } finally {
       setParsingRequirements(false);
     }
-  };
-
-  const profileLabel = (
-    profile: NonNullable<typeof inventory>["profiles"][number],
-  ) => {
-    const expiry = profile.expiresAt
-      ? formatDateValue(profile.expiresAt, "short", { locale, showTime: false })
-      : null;
-    return expiry ? `${profile.name} — ${expiry}` : profile.name;
   };
 
   return (
@@ -694,15 +718,15 @@ export function ExportSettingsForm({
               <p className="mt-1 text-xs text-muted-foreground">
                 {t("parseProvisioningProfilesHelp")}
               </p>
+              {profilesRequired && (
+                <p className="mt-1 text-xs text-muted-foreground">
+                  {t("archiveProfileCheck")}
+                </p>
+              )}
             </div>
             <div className="flex flex-wrap gap-2">
               <Button
-                disabled={
-                  disabled ||
-                  parsingRequirements ||
-                  refreshingInventory ||
-                  !inventory
-                }
+                disabled={disabled || refreshingInventory || !inventory}
                 onClick={() => void refreshInventory()}
                 size="sm"
                 type="button"
@@ -715,12 +739,7 @@ export function ExportSettingsForm({
               </Button>
               {onParseSigningRequirements && (
                 <Button
-                  disabled={
-                    disabled ||
-                    parsingRequirements ||
-                    refreshingInventory ||
-                    !inventory
-                  }
+                  disabled={disabled || refreshingInventory || !inventory}
                   onClick={() => void parseRequirements()}
                   size="sm"
                   type="button"
@@ -848,13 +867,11 @@ export function ExportSettingsForm({
                   ariaLabel={t("profileForBundle", {
                     bundleId: requirement.bundleId,
                   })}
+                  clearLabel={t("clearProfile")}
                   disabled={disabled || !inventory}
                   emptyMessage={t("noMatchingOptions")}
-                  onValueChange={(profileId) =>
-                    update("provisioningProfiles", {
-                      ...value.provisioningProfiles,
-                      [requirement.bundleId]: profileId,
-                    })
+                  onValueChange={(uuid) =>
+                    setProfile(requirement.bundleId, uuid)
                   }
                   options={[
                     ...(selected && !selectedAvailable
@@ -867,7 +884,7 @@ export function ExportSettingsForm({
                       : []),
                     ...profiles.map((profile) => ({
                       value: profile.uuid,
-                      label: profileLabel(profile),
+                      label: profileLabels.get(profile.uuid) ?? profile.name,
                       description: candidateIds.has(profile.uuid)
                         ? undefined
                         : t("profileMayNotMatch"),
@@ -879,9 +896,13 @@ export function ExportSettingsForm({
                   showSelectedDetails
                   value={selected}
                 />
-                {!candidates.length && (
+                {profilesRequired && inventory && !selected && (
                   <p className="mt-1 text-xs text-destructive">
-                    {t("noMatchingProfiles")}
+                    {!candidates.length
+                      ? t("noMatchingProfiles")
+                      : candidates.length > 1
+                        ? t("multipleMatchingProfiles")
+                        : t("profileUnassigned")}
                   </p>
                 )}
               </div>

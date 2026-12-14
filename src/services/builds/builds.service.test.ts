@@ -1877,6 +1877,48 @@ describe("BuildsService", () => {
     }
   });
 
+  test.each([
+    [
+      "Process exited with code 70",
+      "error: exportArchive Missing profile for com.example.app.widget",
+      "error: exportArchive Missing profile for com.example.app.widget",
+    ],
+    [
+      "Export signing check failed. Missing App Groups for Widget",
+      null,
+      "Export signing check failed. Missing App Groups for Widget",
+    ],
+    ["Process exited with code 70", "", "Process exited with code 70"],
+  ])(
+    "shows archive signing diagnostics on the failed export (%s)",
+    async (error, detail, message) => {
+      const update = vi.fn();
+      getPrismaClient.mockResolvedValue({
+        buildExport: {
+          findFirst: vi
+            .fn()
+            .mockResolvedValue({ id: "export-1", buildId: "build-1" }),
+          update,
+        },
+      });
+      const agent = control();
+      new BuildsService(agent);
+      const handler = vi
+        .mocked(agent.registerCompletionHandler)
+        .mock.calls.find(([kind]) => kind === IOS_EXPORT_JOB_KIND)![1];
+      await handler({
+        id: "job-1",
+        status: "FAILED",
+        error,
+        resultJson: JSON.stringify({ error: detail }),
+      } as never);
+      expect(update).toHaveBeenCalledWith({
+        where: { id: "export-1" },
+        data: expect.objectContaining({ status: "FAILED", error: message }),
+      });
+    },
+  );
+
   test("queues one automatic export from the immutable build snapshot", async () => {
     let completeBuild:
       | Parameters<AgentControlService["registerCompletionHandler"]>[1]

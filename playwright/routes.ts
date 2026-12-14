@@ -46,10 +46,12 @@ export type RouteEntry = {
   buildWorkflow?:
     | "start"
     | "start-xcode"
+    | "export"
     | "custom"
     | "script"
     | "project"
     | "configuration-platforms"
+    | "configuration-signing"
     | "android-configuration"
     | "android-start"
     | "android-run"
@@ -370,6 +372,15 @@ export const routes: RouteEntry[] = [
     buildWorkflow: "configuration-platforms",
     desktopOnly: true,
   },
+  {
+    name: "build-configuration-signing",
+    path: `/dashboard/builds/configurations/${ids.buildConfigurations.release}`,
+    stubWorktree: true,
+    buildWorkflow: "configuration-signing",
+    screenshotTarget:
+      'div:has(> div > div > label:text-is("Provisioning profiles"))',
+    desktopOnly: true,
+  },
   { name: "build-custom-detail", path: "/dashboard/builds/build-ios-custom" },
   {
     name: "build-script-editor",
@@ -395,6 +406,13 @@ export const routes: RouteEntry[] = [
     stubWorktree: true,
     buildWorkflow: "start",
     destinationPicker: "start",
+    desktopOnly: true,
+  },
+  {
+    name: "build-export-archive",
+    path: `/dashboard/builds/${ids.builds.archive}`,
+    buildWorkflow: "export",
+    screenshotTarget: '[role="dialog"]',
     desktopOnly: true,
   },
   {

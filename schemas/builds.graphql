@@ -1167,6 +1167,8 @@ type SigningProfile {
   xcodeManaged: Boolean!
   "SHA-1 fingerprints of the certificates this profile accepts."
   certificateSha1s: [String!]!
+  "App Groups authorized by the profile, when known."
+  appGroups: [String!]
 }
 
 "A bundle inside an archive that needs its own provisioning profile."
@@ -1181,6 +1183,10 @@ type ArchiveBundle {
   embeddedProfileUuid: String
   "The embedded profile name associated with this archive bundle. May be null when unavailable or not applicable."
   embeddedProfileName: String
+  "App Groups claimed by the bundle's signature, when known."
+  appGroups: [String!]
+  "Platform of this bundle, which may differ from the archive's host app."
+  platform: String
 }
 
 "A signable target discovered from Xcode build settings before an archive exists."

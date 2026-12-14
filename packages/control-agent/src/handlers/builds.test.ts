@@ -30,6 +30,7 @@ import { plistDocument } from "@ai-development-environment/agent-contract/plist"
 
 import type { ProcessResult } from "../process-runner.js";
 import * as xcodeTrust from "../xcode-trust.js";
+import * as signing from "./signing.js";
 import {
   activeXcode,
   installedXcodes,
@@ -630,6 +631,54 @@ export default () => appendFile("selected.txt", process.env.DEVELOPER_DIR + "\\n
     expect(process.env.DEVELOPER_DIR).toBe(inherited);
   });
 
+  test("logs an incomplete manual signing inspection and stops before xcodebuild", async () => {
+    const { root, first } = await setup();
+    const input = await worktree(root, "app");
+    const archive = join(input.artifactDirectory, "archive.xcarchive");
+    await mkdir(archive, { recursive: true });
+    await writeFile(
+      join(root, "xcrun"),
+      '#!/bin/sh\ntouch "$PWD/export-ran"\n',
+      { mode: 0o755 },
+    );
+    vi.stubEnv("PATH", `${root}:${process.env.PATH}`);
+    const inspect = vi
+      .spyOn(signing, "inspectSigningAssets")
+      .mockRejectedValue(
+        new Error("Missing CFBundleIdentifier in Reporter.appex"),
+      );
+    await expect(
+      exportIosArchive(
+        {
+          ...input,
+          xcodeDeveloperDir: first,
+          exportId: "incomplete",
+          archiveRelativePath: "archive.xcarchive",
+          settings: {
+            method: "DEBUGGING",
+            signingStyle: "MANUAL",
+            provisioningProfiles: { "com.example.app": "App Development" },
+            uploadSymbols: false,
+            manageAppVersionAndBuildNumber: false,
+            testFlightInternalTestingOnly: false,
+          },
+        },
+        10_000,
+        signal,
+        noLog,
+      ),
+    ).rejects.toThrow(/Export signing check failed.*Reporter.appex/);
+    expect(inspect).toHaveBeenCalledWith(archive, 10_000, signal, {
+      forExport: true,
+    });
+    const directory = join(input.artifactDirectory, "exports", "incomplete");
+    expect(await readFile(join(directory, "export.log"), "utf8")).toContain(
+      "Missing CFBundleIdentifier in Reporter.appex",
+    );
+    expect(existsSync(join(directory, "ExportOptions.plist"))).toBe(false);
+    expect(existsSync(join(input.folder, "export-ran"))).toBe(false);
+  });
+
   test("uses the selected Xcode for metadata, destination inventories and subsequent export and report jobs", async () => {
     const { root, first } = await setup();
     const input = {
@@ -785,7 +834,14 @@ esac
               isa: "PBXNativeTarget",
               name: "Server iOS",
               productType: "com.apple.product-type.application",
-              dependencies: ["WATCH_DEP", "LIB_DEP"],
+              dependencies: ["WATCH_DEP", "LIB_DEP", "CRASH_DEP"],
+            },
+            CRASH_DEP: { isa: "PBXTargetDependency", target: "CRASH" },
+            CRASH: {
+              isa: "PBXNativeTarget",
+              name: "Server Crash Reporter",
+              productType: "com.apple.product-type.extensionkit-extension",
+              dependencies: [],
             },
             WATCH_DEP: { isa: "PBXTargetDependency", target: "WATCH" },
             LIB_DEP: { isa: "PBXTargetDependency", target: "LIB" },
@@ -815,7 +871,7 @@ esac
         },
         ["Server iOS"],
       ),
-    ).toEqual(["Server watchOS App", "Server Widget"]);
+    ).toEqual(["Server Crash Reporter", "Server watchOS App", "Server Widget"]);
   });
 
   test("extracts signable application and extension requirements", () => {
@@ -842,10 +898,29 @@ esac
           },
         },
         {
+          target: "CrashReporter",
+          buildSettings: {
+            PRODUCT_BUNDLE_IDENTIFIER: "com.example.app.crashes",
+            PRODUCT_NAME: "Example Crash Reporter",
+            PRODUCT_TYPE: "com.apple.product-type.extensionkit-extension",
+            PLATFORM_NAME: "iphoneos",
+            DEVELOPMENT_TEAM: "TEAM123",
+            PROVISIONING_PROFILE_SPECIFIER:
+              "Example Crash Reporter Development",
+          },
+        },
+        {
           target: "AppTests",
           buildSettings: {
             PRODUCT_BUNDLE_IDENTIFIER: "com.example.app.tests",
             PRODUCT_TYPE: "com.apple.product-type.bundle.unit-test",
+          },
+        },
+        {
+          target: "AppResources",
+          buildSettings: {
+            PRODUCT_BUNDLE_IDENTIFIER: "com.example.app.resources",
+            PRODUCT_TYPE: "com.apple.product-type.bundle",
           },
         },
       ]),
@@ -857,6 +932,14 @@ esac
         platform: "iOS",
         teamId: "TEAM123",
         provisioningProfileSpecifier: "Example Development",
+      },
+      {
+        bundleId: "com.example.app.crashes",
+        name: "Example Crash Reporter",
+        target: "CrashReporter",
+        platform: "iOS",
+        teamId: "TEAM123",
+        provisioningProfileSpecifier: "Example Crash Reporter Development",
       },
       {
         bundleId: "com.example.app.widget",

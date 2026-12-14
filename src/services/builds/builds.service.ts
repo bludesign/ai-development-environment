@@ -6024,12 +6024,17 @@ export class BuildsService {
     });
     if (!row) return;
     const result = objectValue(parseJson(job.resultJson, {}), "export result");
+    const detail = typeof result.error === "string" ? result.error.trim() : "";
     await prisma.buildExport.update({
       where: { id: row.id },
       data: {
         status: buildStatusFromJob(job.status),
         error:
-          job.error ?? (typeof result.error === "string" ? result.error : null),
+          job.status === "FAILED" &&
+          detail &&
+          (!job.error || /^Process exited with code /.test(job.error))
+            ? detail
+            : (job.error ?? (detail || null)),
         outputRelativePath:
           typeof result.outputRelativePath === "string"
             ? result.outputRelativePath
