@@ -5,10 +5,21 @@ import {
   subscribeIntegrationConfiguration,
 } from "@/lib/integration-configuration";
 import { Fragment, useEffect, useState, type ReactNode } from "react";
-import { Blocks, LogOut, PanelLeft, PanelRight, X } from "lucide-react";
+import {
+  Blocks,
+  ChevronsUpDown,
+  CircleUser,
+  LogOut,
+  PanelLeft,
+  PanelRight,
+  Settings,
+  X,
+} from "lucide-react";
 import { useLocale, useTranslations } from "next-intl";
 
 import { ActionCenterProvider } from "@/components/action-center/action-center-provider";
+import { useAppearance } from "@/components/appearance/appearance-provider";
+import { AccountAvatar } from "@/components/auth/account-avatar";
 import { SidebarStatusFooter } from "@/components/disk-space/sidebar-status";
 import { GitHubPipelineStatusProvider } from "@/components/github/pipeline-status-provider";
 import { ActiveAgentProvider } from "@/components/active-agent/active-agent-provider";
@@ -29,6 +40,14 @@ import {
   BreadcrumbSeparator,
 } from "@/components/ui/breadcrumb";
 import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import {
   Sidebar,
   SidebarContent,
@@ -167,9 +186,11 @@ function AppShellFrame({
   rightDefaultOpen,
 }: AppShellProps) {
   const features = useNavigationFeatures(currentUser.email);
+  const appearance = useAppearance();
   return (
     <SidebarProvider
       className="h-dvh min-h-0 overflow-hidden"
+      data-pure-black={appearance?.pureBlack}
       cookieName={LEFT_SIDEBAR_COOKIE}
       defaultOpen={leftDefaultOpen}
     >
@@ -263,7 +284,10 @@ function AppHeader({
     : rightSidebar.open;
 
   return (
-    <header className="sticky top-0 z-30 shrink-0 bg-background/90 backdrop-blur-xl backdrop-saturate-150 supports-backdrop-filter:bg-background/70">
+    <header
+      data-slot="app-header"
+      className="sticky top-0 z-30 shrink-0 bg-background/90 backdrop-blur-xl backdrop-saturate-150 supports-backdrop-filter:bg-background/70"
+    >
       {/* @container so the search trigger sizes off the header's own width,
           which shrinks as the sidebars open, rather than off the viewport. */}
       <div className="app-toolbar @container gap-2 pr-[max(0.75rem,env(safe-area-inset-right))] pl-[max(0.75rem,env(safe-area-inset-left))] sm:pr-[max(1rem,env(safe-area-inset-right))] sm:pl-[max(1rem,env(safe-area-inset-left))]">
@@ -441,46 +465,76 @@ function UserAccountControl({ user }: { user: CurrentUser }) {
   const t = useTranslations("shell");
   const locale = useLocale();
   const [signingOut, setSigningOut] = useState(false);
-  const initials = user.name
-    .split(/\s+/)
-    .map((part) => part[0])
-    .join("")
-    .slice(0, 2)
-    .toUpperCase();
+  const { isMobile, setOpenMobile } = useSidebar();
+  const identity = (
+    <>
+      <AccountAvatar user={user} />
+      <span className="grid min-w-0 flex-1 text-left text-sm leading-tight">
+        <span className="truncate font-medium">{user.name}</span>
+        <span className="truncate text-xs text-muted-foreground">
+          {user.email}
+        </span>
+      </span>
+    </>
+  );
+
+  function signOut() {
+    setSigningOut(true);
+    void authClient
+      .signOut({
+        fetchOptions: {
+          onSuccess: () => {
+            // A document reload clears session-scoped caches after sign-out.
+            // eslint-disable-next-line @next/next/no-location-assign-relative-destination
+            window.location.assign(`/${locale}/sign-in`);
+          },
+          onError: () => setSigningOut(false),
+        },
+      })
+      .catch(() => setSigningOut(false));
+  }
 
   return (
-    <div className="flex items-center gap-2 border-t border-sidebar-border p-2">
-      <div className="flex size-8 shrink-0 items-center justify-center rounded-full bg-sidebar-accent text-xs font-semibold">
-        {initials || user.email[0]?.toUpperCase()}
-      </div>
-      <div className="min-w-0 flex-1">
-        <p className="truncate text-xs font-medium">{user.name}</p>
-        <p className="truncate text-[11px] text-sidebar-foreground/65">
-          {user.email}
-        </p>
-      </div>
-      <Button
-        aria-label={t("signOut")}
-        disabled={signingOut}
-        onClick={() => {
-          setSigningOut(true);
-          void authClient.signOut({
-            fetchOptions: {
-              onSuccess: () => {
-                // A document reload clears session-scoped caches after sign-out.
-                // eslint-disable-next-line @next/next/no-location-assign-relative-destination
-                window.location.assign(`/${locale}/sign-in`);
-              },
-              onError: () => setSigningOut(false),
-            },
-          });
-        }}
-        size="icon-sm"
-        title={t("signOut")}
-        variant="ghost"
-      >
-        <LogOut />
-      </Button>
+    <div className="border-t border-sidebar-border p-2">
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <SidebarMenuButton
+            size="lg"
+            disabled={signingOut}
+            className="data-[state=open]:bg-sidebar-accent"
+          >
+            {identity}
+            <ChevronsUpDown />
+          </SidebarMenuButton>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent
+          side={isMobile ? "top" : "right"}
+          align="end"
+          className="min-w-56"
+        >
+          <DropdownMenuLabel className="flex items-center gap-2 font-normal text-popover-foreground">
+            {identity}
+          </DropdownMenuLabel>
+          <DropdownMenuSeparator />
+          <DropdownMenuItem asChild onSelect={() => setOpenMobile(false)}>
+            <Link href="/profile">
+              <CircleUser />
+              {t("profile")}
+            </Link>
+          </DropdownMenuItem>
+          <DropdownMenuItem asChild onSelect={() => setOpenMobile(false)}>
+            <Link href="/system/settings">
+              <Settings />
+              {t("settings")}
+            </Link>
+          </DropdownMenuItem>
+          <DropdownMenuSeparator />
+          <DropdownMenuItem disabled={signingOut} onSelect={signOut}>
+            <LogOut />
+            {t("signOut")}
+          </DropdownMenuItem>
+        </DropdownMenuContent>
+      </DropdownMenu>
     </div>
   );
 }
@@ -555,9 +609,11 @@ function NavigationSidebar({
           );
         })}
       </SidebarContent>
-      <SidebarFooter className="gap-0 p-0">
+      <SidebarFooter className="gap-0 p-0 pb-[env(safe-area-inset-bottom)]">
+        <div className="max-h-[45dvh] overflow-y-auto">
+          <SidebarStatusFooter features={features} />
+        </div>
         <UserAccountControl user={currentUser} />
-        <SidebarStatusFooter features={features} />
       </SidebarFooter>
     </Sidebar>
   );

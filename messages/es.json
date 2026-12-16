@@ -112,6 +112,7 @@
     "users": "Usuarios",
     "apiKeys": "Claves API",
     "settings": "Configuración",
+    "profile": "Perfil",
     "signOut": "Cerrar sesión",
     "costs": "Costes",
     "newWorkflow": "Nuevo flujo de trabajo",
@@ -2475,6 +2476,17 @@
     "setupStep3": "Selecciona estos eventos: {events}",
     "setupStep4": "Define un filtro JQL como {jql} para que solo envíen entregas los proyectos que automatizas.",
     "webhookDocs": "Documentación de webhooks de Jira"
+  },
+  "profile": {
+    "title": "Perfil",
+    "accountDetails": "Datos de la cuenta",
+    "memberSince": "Miembro desde"
+  },
+  "appearance": {
+    "title": "Apariencia",
+    "pureBlack": "Negro puro",
+    "description": "Usa fondos de color negro puro en el modo oscuro para pantallas OLED.",
+    "saveError": "No se pudo guardar la preferencia de apariencia. Inténtalo de nuevo."
   },
   "settings": {
     "title": "Configuración",

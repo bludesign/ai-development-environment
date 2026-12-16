@@ -9,6 +9,7 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
+import { AppearanceProvider } from "@/components/appearance/appearance-provider";
 import { controlPlaneRequest } from "@/lib/control-plane-client";
 
 import { githubAppSettingsUrl, SettingsPage } from "./settings-page";
@@ -99,7 +100,11 @@ describe("SettingsPage", () => {
       throw new Error(`Unexpected operation: ${query}`);
     });
 
-    render(<SettingsPage />);
+    render(
+      <AppearanceProvider initialPureBlack={false}>
+        <SettingsPage />
+      </AppearanceProvider>,
+    );
 
     const tokenInput = (await screen.findByLabelText(
       "GitHub personal access token",
@@ -240,7 +245,11 @@ describe("SettingsPage", () => {
       throw new Error(`Unexpected operation: ${query}`);
     });
 
-    render(<SettingsPage />);
+    render(
+      <AppearanceProvider initialPureBlack={false}>
+        <SettingsPage />
+      </AppearanceProvider>,
+    );
 
     const appId = await screen.findByLabelText("GitHub App ID");
     const installationId = screen.getByLabelText("Installation ID");
@@ -405,7 +414,11 @@ describe("SettingsPage", () => {
       throw new Error(`Unexpected operation: ${query}`);
     });
 
-    render(<SettingsPage />);
+    render(
+      <AppearanceProvider initialPureBlack={false}>
+        <SettingsPage />
+      </AppearanceProvider>,
+    );
 
     await screen.findByLabelText("GitHub App ID");
     if (webhookConfigured) {

@@ -112,7 +112,8 @@
     "users": "Users",
     "apiKeys": "API Keys",
     "settings": "Settings",
-    "signOut": "Sign out",
+    "profile": "Profile",
+    "signOut": "Log out",
     "costs": "Costs",
     "newWorkflow": "New Workflow",
     "newCommand": "New Command",
@@ -2475,6 +2476,17 @@
     "setupStep3": "Select these events: {events}",
     "setupStep4": "Set a JQL filter such as {jql} so only the projects you automate send deliveries.",
     "webhookDocs": "Jira webhook documentation"
+  },
+  "profile": {
+    "title": "Profile",
+    "accountDetails": "Account details",
+    "memberSince": "Member since"
+  },
+  "appearance": {
+    "title": "Appearance",
+    "pureBlack": "Pure Black",
+    "description": "Use pure black backgrounds in dark mode for OLED displays.",
+    "saveError": "Could not save your appearance preference. Please try again."
   },
   "settings": {
     "title": "Settings",

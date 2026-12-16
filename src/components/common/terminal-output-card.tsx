@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 
+import { useAppearance } from "@/components/appearance/appearance-provider";
 import { Button } from "@/components/ui/button";
 import { Card, CardAction, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -24,6 +25,14 @@ export type TerminalOutputEntry = {
 };
 
 const INITIAL_SCROLLBACK = 100_000;
+
+function terminalBackground(element: HTMLElement) {
+  return (
+    getComputedStyle(element)
+      .getPropertyValue("--terminal-background")
+      .trim() || "#09090b"
+  );
+}
 
 function reserveScrollback(
   terminal: import("@xterm/xterm").Terminal,
@@ -101,6 +110,26 @@ export function TerminalOutputCard({
     null,
   );
   const terminalRef = useRef<import("@xterm/xterm").Terminal | null>(null);
+  const pureBlack = useAppearance()?.pureBlack;
+  // Update the canvas in place without losing the terminal's scrollback.
+  useEffect(() => {
+    if (!terminalElement) return;
+    const mode = window.matchMedia("(prefers-color-scheme: dark)");
+    const syncBackground = () => {
+      const terminal = terminalRef.current;
+      if (!terminal) return;
+      terminal.options.theme = {
+        ...terminal.options.theme,
+        background: terminalBackground(terminalElement),
+      };
+    };
+    syncBackground();
+    if (pureBlack) {
+      mode.addEventListener("change", syncBackground);
+      return () => mode.removeEventListener("change", syncBackground);
+    }
+  }, [terminalElement, pureBlack]);
+
   const fitRef = useRef<{ fit: () => void } | null>(null);
   const searchRef = useRef<import("@xterm/addon-search").SearchAddon | null>(
     null,
@@ -250,7 +279,7 @@ export function TerminalOutputCard({
         fontSize: 13,
         scrollback: INITIAL_SCROLLBACK,
         theme: {
-          background: "#09090b",
+          background: terminalBackground(terminalElement),
           foreground: "#fafafa",
           cursor: "#a1a1aa",
           selectionBackground: "#3f3f46",
@@ -513,7 +542,7 @@ export function TerminalOutputCard({
         </CardAction>
       </CardHeader>
       {open && (
-        <div className="relative bg-[#09090b]">
+        <div className="relative bg-[var(--terminal-background,#09090b)]">
           <div
             aria-label={ariaLabel}
             className="h-[min(60dvh,42rem)] px-2 pb-2"

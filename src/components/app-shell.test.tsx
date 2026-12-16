@@ -18,6 +18,11 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { controlPlaneRequest } from "@/lib/control-plane-client";
 import { LEFT_SIDEBAR_COOKIE, RIGHT_SIDEBAR_COOKIE } from "@/lib/sidebar-state";
 
+const signOut = vi.hoisted(() => vi.fn());
+vi.mock("@/services/auth/auth-client", () => ({
+  authClient: { signOut },
+}));
+
 const navigation = vi.hoisted(() => ({
   pathname: "/dashboard/action-center",
   push: vi.fn(),
@@ -194,6 +199,23 @@ describe("AppShell", () => {
   afterEach(() => {
     cleanup();
     clearCookies();
+  });
+
+  test("offers profile, settings and logout from the account row and recovers if logout fails", async () => {
+    renderShell();
+    const trigger = screen.getByRole("button", { name: /Screenshot User/ });
+    fireEvent.keyDown(trigger, { key: "Enter" });
+    const menu = within(await screen.findByRole("menu"));
+    expect(
+      menu.getByRole("menuitem", { name: "Profile" }).getAttribute("href"),
+    ).toBe("/profile");
+    expect(
+      menu.getByRole("menuitem", { name: "Settings" }).getAttribute("href"),
+    ).toBe("/system/settings");
+    signOut.mockRejectedValueOnce(new Error("Offline"));
+    fireEvent.click(menu.getByRole("menuitem", { name: "Log out" }));
+    expect(signOut).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(trigger.hasAttribute("disabled")).toBe(false));
   });
 
   test("opens both sidebars on desktop by default and toggles them independently", async () => {

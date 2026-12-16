@@ -54,6 +54,7 @@ const webOnly = new Set([
   "/debugging/sse/storage",
   "/github/cache/entries/[id]",
   "/jira/cache/tickets/[issueKey]",
+  "/profile",
   "/system/devices/enroll",
 ]);
 

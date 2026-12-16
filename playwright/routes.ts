@@ -104,6 +104,7 @@ const buildDataCapture = {
 } satisfies Omit<RouteEntry, "name">;
 
 export const routes: RouteEntry[] = [
+  { name: "profile", path: "/profile" },
   {
     name: "settings-worktrees",
     path: "/system/settings",

@@ -112,6 +112,7 @@
     "users": "Utilisateurs",
     "apiKeys": "Clés API",
     "settings": "Paramètres",
+    "profile": "Profil",
     "signOut": "Se déconnecter",
     "costs": "Coûts",
     "newWorkflow": "Nouveau workflow",
@@ -2475,6 +2476,17 @@
     "setupStep3": "Sélectionnez ces événements : {events}",
     "setupStep4": "Définissez un filtre JQL tel que {jql} pour que seuls les projets automatisés envoient des livraisons.",
     "webhookDocs": "Documentation des webhooks Jira"
+  },
+  "profile": {
+    "title": "Profil",
+    "accountDetails": "Détails du compte",
+    "memberSince": "Membre depuis le"
+  },
+  "appearance": {
+    "title": "Apparence",
+    "pureBlack": "Noir pur",
+    "description": "Utilisez des arrière-plans noir pur en mode sombre pour les écrans OLED.",
+    "saveError": "Impossible d’enregistrer votre préférence d’apparence. Réessayez."
   },
   "settings": {
     "title": "Paramètres",

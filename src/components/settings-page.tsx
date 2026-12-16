@@ -1,4 +1,5 @@
 "use client";
+import { AppearanceSettingsCard } from "@/components/appearance/appearance-settings-card";
 import { ActionCenterSettingsCard } from "@/components/action-center/action-center-settings";
 import { WorktreeSettingsCard } from "@/components/worktrees/worktree-settings-card";
 import { ServerUrlsSettingsCard } from "@/components/server-urls/server-urls-settings-card";
@@ -111,6 +112,7 @@ export function SettingsPage() {
         <h1 className="text-2xl font-semibold tracking-tight">{t("title")}</h1>
         <p className="mt-1 text-sm text-muted-foreground">{t("description")}</p>
       </div>
+      <AppearanceSettingsCard />
       <div className="grid items-start gap-6 xl:grid-cols-2">
         <div className="flex min-w-0 flex-col gap-8">
           <SettingsGroup

@@ -17,6 +17,7 @@ datasource db {
 }
 
 model User {
+  appearancePreference AppearancePreference?
   iosIntentReceipts IosIntentReceipt[]
   iosStatusSubscriptions IosStatusSubscription[]
   mcpAuthorizations McpAuthorization[]
@@ -42,6 +43,12 @@ model User {
   apiKeys       ApiKey[]
 
   @@map("user")
+}
+
+model AppearancePreference {
+  userId    String  @id
+  pureBlack Boolean @default(false)
+  user      User    @relation(fields: [userId], references: [id], onDelete: Cascade)
 }
 
 model Session {

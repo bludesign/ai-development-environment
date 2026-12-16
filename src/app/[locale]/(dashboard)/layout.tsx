@@ -1,10 +1,11 @@
-import { cookies, headers } from "next/headers";
-import { redirect } from "next/navigation";
+import { cookies } from "next/headers";
 
 import { AppShell } from "@/components/app-shell";
-import { returnPathHeader, signInPath } from "@/lib/auth-return";
-import { getAuth } from "@/services/auth";
+import { AppearanceProvider } from "@/components/appearance/appearance-provider";
 import { LEFT_SIDEBAR_COOKIE, RIGHT_SIDEBAR_COOKIE } from "@/lib/sidebar-state";
+import { getAppearance } from "@/services/appearance";
+
+import { getDashboardUser } from "./current-user";
 
 export default async function DashboardLayout({
   children,
@@ -13,30 +14,31 @@ export default async function DashboardLayout({
   children: React.ReactNode;
   params: Promise<{ locale: string }>;
 }>) {
-  const [{ locale }, requestHeaders, cookieStore, auth] = await Promise.all([
-    params,
-    headers(),
+  const { locale } = await params;
+  const [user, cookieStore] = await Promise.all([
+    getDashboardUser(locale),
     cookies(),
-    getAuth(),
   ]);
-  const session = await auth.api.getSession({ headers: requestHeaders });
-  if (!session)
-    redirect(signInPath(locale, requestHeaders.get(returnPathHeader)));
+  const { pureBlack } = await getAppearance(user.id);
 
   return (
-    <AppShell
-      currentUser={{
-        id: session.user.id,
-        name: session.user.name,
-        email: session.user.email,
-        image: session.user.image ?? null,
-      }}
-      leftDefaultOpen={cookieStore.get(LEFT_SIDEBAR_COOKIE)?.value !== "false"}
-      rightDefaultOpen={
-        cookieStore.get(RIGHT_SIDEBAR_COOKIE)?.value !== "false"
-      }
-    >
-      {children}
-    </AppShell>
+    <AppearanceProvider key={user.id} initialPureBlack={pureBlack}>
+      <AppShell
+        currentUser={{
+          id: user.id,
+          name: user.name,
+          email: user.email,
+          image: user.image ?? null,
+        }}
+        leftDefaultOpen={
+          cookieStore.get(LEFT_SIDEBAR_COOKIE)?.value !== "false"
+        }
+        rightDefaultOpen={
+          cookieStore.get(RIGHT_SIDEBAR_COOKIE)?.value !== "false"
+        }
+      >
+        {children}
+      </AppShell>
+    </AppearanceProvider>
   );
 }

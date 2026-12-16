@@ -184,6 +184,33 @@
     --coverage-covered: oklch(0.68 0.15 150);
     --coverage-uncovered: oklch(0.62 0.19 22);
   }
+
+  /* The signed-in shell supplies the preference on first paint. Apply tokens
+     to the root so portaled menus and dialogs inherit the same palette. */
+  :root:has([data-pure-black="true"]) {
+    --background: #000000;
+    --sidebar: #0a0a0a;
+    --card: #0a0a0a;
+    --popover: #141414;
+    --secondary: #1c1c1c;
+    --accent: #1c1c1c;
+    --sidebar-accent: #1c1c1c;
+    --muted: #262626;
+    --border: #262626;
+    --sidebar-border: #262626;
+    --terminal-background: #000000;
+    background-color: var(--background);
+  }
+
+  [data-pure-black="true"] [data-slot="sidebar-inset"] > :is(header, main) {
+    background-color: var(--background);
+    backdrop-filter: none;
+  }
+
+  :root:has([data-pure-black="true"])
+    [data-sidebar="menu-button"][data-active="true"] {
+    background-color: var(--muted);
+  }
 }
 
 @layer components {
