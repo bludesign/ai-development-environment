@@ -263,11 +263,10 @@ function AppHeader({
     : rightSidebar.open;
 
   return (
-    <header className="sticky top-0 z-30 shrink-0 border-b bg-background/90 backdrop-blur-xl backdrop-saturate-150 supports-backdrop-filter:bg-background/70">
-      <div aria-hidden="true" className="h-[env(safe-area-inset-top)]" />
+    <header className="sticky top-0 z-30 shrink-0 bg-background/90 backdrop-blur-xl backdrop-saturate-150 supports-backdrop-filter:bg-background/70">
       {/* @container so the search trigger sizes off the header's own width,
           which shrinks as the sidebars open, rather than off the viewport. */}
-      <div className="@container flex h-14 items-center gap-2 pr-[max(0.75rem,env(safe-area-inset-right))] pl-[max(0.75rem,env(safe-area-inset-left))] sm:pr-[max(1rem,env(safe-area-inset-right))] sm:pl-[max(1rem,env(safe-area-inset-left))]">
+      <div className="app-toolbar @container gap-2 pr-[max(0.75rem,env(safe-area-inset-right))] pl-[max(0.75rem,env(safe-area-inset-left))] sm:pr-[max(1rem,env(safe-area-inset-right))] sm:pl-[max(1rem,env(safe-area-inset-left))]">
         <SidebarToggle
           expanded={leftOpen}
           hideLabel={t("hideNavigation")}
@@ -504,8 +503,8 @@ function NavigationSidebar({
       mobileTitle={t("navigation")}
       side="left"
     >
-      <SidebarHeader className="border-b border-sidebar-border pt-[max(0.5rem,env(safe-area-inset-top))] md:pt-2">
-        <div className="flex min-h-10 items-center gap-2 px-2">
+      <SidebarHeader className="shrink-0 p-0">
+        <div className="app-toolbar gap-2 px-4">
           <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-sidebar-primary text-sidebar-primary-foreground">
             <Blocks className="size-4" />
           </div>
