@@ -1,5 +1,10 @@
+import {
+  isDefaultBranch,
+  parseDefaultBranchPatterns,
+} from "@ai-development-environment/agent-contract/codebases";
 import type { PrismaClient } from "@/generated/prisma/client";
 
+import type { VerifiedWorktree } from "./action-center-requests";
 import { FAILED_REQUEST_PIPELINE_STATUSES } from "./request-pipeline-status";
 
 export type ActionCenterIndexCursor = {
@@ -13,6 +18,7 @@ export type ActionCenterIndexRow = {
   resourceKind: string;
   resourceId: string;
   reason: string;
+  secondaryReason?: "WORKTREE_WITHOUT_REQUEST";
   key: string;
   priority: number | bigint;
   updatedAt: string;
@@ -188,6 +194,21 @@ const CANDIDATES_SQL = `
       AND worktree.availability = 'AVAILABLE'
       AND (worktree.hasStagedChanges OR worktree.hasUnstagedChanges)
   ),
+  worktrees_without_request AS (
+    SELECT
+      'WORKTREE' AS resourceKind,
+      worktree.id AS resourceId,
+      'WORKTREE:' || worktree.id AS key,
+      'WORKTREE_WITHOUT_REQUEST' AS reason,
+      strftime('%Y-%m-%dT%H:%M:%fZ', worktree.createdAt) AS updatedAt,
+      NULL AS failureFingerprint
+    FROM json_each(?) AS verified
+    JOIN Worktree AS worktree ON worktree.id = verified.value
+    WHERE NOT EXISTS (
+      SELECT 1 FROM dirty_worktree_candidates AS dirty
+      WHERE dirty.resourceId = worktree.id
+    )
+  ),
   request_candidates AS (
     SELECT request.resourceKind, request.id AS resourceId, request.resourceKind || ':' || request.id AS key,
       CASE WHEN ${FAILED_REQUEST_PIPELINE_SQL} THEN 'FAILED' ELSE request.reason END AS reason,
@@ -217,6 +238,8 @@ const CANDIDATES_SQL = `
     SELECT * FROM request_candidates
     UNION ALL
     SELECT * FROM dirty_worktree_candidates
+    UNION ALL
+    SELECT * FROM worktrees_without_request
   ),
   visible AS (
     SELECT
@@ -229,6 +252,7 @@ const CANDIDATES_SQL = `
         WHEN 'REVIEW_REQUIRED' THEN 4
         WHEN 'READY_TO_MERGE' THEN 5
         WHEN 'DIRTY_WORKTREE' THEN 6
+        WHEN 'WORKTREE_WITHOUT_REQUEST' THEN 6
         ELSE 7
       END AS priority
     FROM candidates AS candidate
@@ -247,6 +271,74 @@ function countValue(value: number | bigint | undefined): number {
   return Number(value ?? 0);
 }
 
+// Recheck the verified branch against the same local snapshot as both index
+// queries. A checkout, branch policy or request link can change between polls.
+async function visibleWorktreesWithoutRequest(
+  prisma: Pick<PrismaClient, "$queryRawUnsafe">,
+  verified: VerifiedWorktree[],
+  sidebar: number,
+) {
+  const rows = await prisma.$queryRawUnsafe<
+    Array<{
+      id: string;
+      branch: string;
+      defaultBranch: string | null;
+      defaultBranchPatternsJson: string;
+    }>
+  >(
+    `SELECT w.id, w.branch, c.defaultBranch, r.defaultBranchPatternsJson
+     FROM ActionCenterSettings AS settings CROSS JOIN json_each(?) AS verified
+     JOIN Worktree AS w ON w.id = json_extract(verified.value, '$.id')
+     JOIN Codebase AS c ON c.id = w.codebaseId
+     JOIN CodebaseRepository AS r ON r.id = c.repositoryId
+     WHERE settings.id = 'default'
+       AND settings.showWorktreesWithoutRequestInActionCenter = 1
+       AND (? = 0 OR settings.showWorktreesWithoutRequestInSidebar = 1)
+       AND w.missingAt IS NULL AND w.availability = 'AVAILABLE'
+       AND w.baseAhead > 0 AND w.branch <> ''
+       AND w.branch = json_extract(verified.value, '$.branch')
+       AND r.canonicalOrigin = json_extract(verified.value, '$.canonicalOrigin') COLLATE NOCASE
+       AND w.pullRequestLookupAt IS NOT NULL
+       AND w.pullRequestLookupBranch = w.branch
+       AND w.pullRequestLookupOrigin = r.canonicalOrigin COLLATE NOCASE
+       AND NOT EXISTS (
+         SELECT 1 FROM WorktreePullRequest AS pr
+         WHERE pr.worktreeId = w.id AND pr.headRefName = w.branch AND pr.state = 'OPEN'
+       )
+       AND NOT EXISTS (
+         SELECT 1 FROM WorktreeGitLabMergeRequest AS mr
+         WHERE mr.worktreeId = w.id AND mr.sourceBranch = w.branch AND mr.state = 'OPENED'
+       )
+       -- Request discovery may see a new PR/MR before a cached branch lookup.
+       -- Even a request hidden by the account's sidebar filters takes precedence.
+       AND NOT EXISTS (
+         SELECT 1 FROM ActionCenterRequest AS request
+         WHERE json_extract(request.payloadJson, '$.request.branch') = w.branch
+           AND (
+             json_extract(request.payloadJson, '$.worktreeId') = w.id
+             OR (request.provider = 'GITHUB' AND
+               'github.com/' || json_extract(request.payloadJson, '$.request.repositoryName') = r.canonicalOrigin COLLATE NOCASE)
+             OR (request.provider = 'GITLAB' AND
+               instr(lower(json_extract(request.payloadJson, '$.request.url')), '://' || lower(r.canonicalOrigin) || '/-/merge_requests/') > 0)
+           )
+       )`,
+    JSON.stringify(verified),
+    sidebar,
+  );
+  return new Set(
+    rows
+      .filter(
+        (row) =>
+          !isDefaultBranch(
+            row.branch,
+            row.defaultBranch,
+            parseDefaultBranchPatterns(row.defaultBranchPatternsJson),
+          ),
+      )
+      .map((row) => row.id),
+  );
+}
+
 export async function queryActionCenterIndex(
   prisma: Pick<PrismaClient, "$queryRawUnsafe">,
   input: {
@@ -254,6 +346,7 @@ export async function queryActionCenterIndex(
     cursor: ActionCenterIndexCursor | null;
     surface?: string | null;
     resourceKinds?: string[] | null;
+    verifiedWorktrees?: VerifiedWorktree[];
   },
 ) {
   const cursor = input.cursor;
@@ -263,6 +356,15 @@ export async function queryActionCenterIndex(
     ? ` AND resourceKind IN (${kinds.map(() => "?").join(",")})`
     : "";
   const surface = input.surface === "SIDEBAR" ? 1 : 0;
+  const verifiedIds =
+    input.verifiedWorktrees?.length && (!kinds || kinds.includes("WORKTREE"))
+      ? await visibleWorktreesWithoutRequest(
+          prisma,
+          input.verifiedWorktrees,
+          surface,
+        )
+      : new Set<string>();
+  const verifiedJson = JSON.stringify([...verifiedIds]);
   const [rows, countRows] = await Promise.all([
     prisma.$queryRawUnsafe<ActionCenterIndexRow[]>(
       `${CANDIDATES_SQL}
@@ -279,6 +381,7 @@ export async function queryActionCenterIndex(
        LIMIT ?`,
       now,
       surface,
+      verifiedJson,
       cursor ? 1 : 0,
       cursor?.priority ?? 0,
       cursor?.priority ?? 0,
@@ -299,12 +402,17 @@ export async function queryActionCenterIndex(
        FROM visible WHERE 1 = 1 ${filter}`,
       now,
       surface,
+      verifiedJson,
       ...(kinds ?? []),
     ),
   ]);
   const counts = countRows[0];
   const totalCount = countValue(counts?.totalCount);
   const needsAttentionCount = countValue(counts?.needsAttentionCount);
+  for (const row of rows) {
+    if (row.reason === "DIRTY_WORKTREE" && verifiedIds.has(row.resourceId))
+      row.secondaryReason = "WORKTREE_WITHOUT_REQUEST";
+  }
 
   return {
     rows,

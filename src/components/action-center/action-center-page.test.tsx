@@ -260,7 +260,7 @@ describe("ActionCenterPage", () => {
     ).toBe("/dashboard/worktrees/worktree-1");
     expect(screen.getByText("xcodebuild failed")).toBeDefined();
     expect(
-      screen.getByRole("heading", { name: "Needs attention" }),
+      screen.getByRole("heading", { name: "needs attention" }),
     ).toBeDefined();
     expect(
       document.querySelector('[data-slot="action-center-items"]')?.className,
@@ -464,7 +464,7 @@ describe("MiniActionCenter", () => {
   });
 });
 
-describe("Action Center dirty worktrees", () => {
+describe("Action Center worktrees", () => {
   const worktree = {
     ...question.worktree,
     codebaseRepositoryId: "local-repo",
@@ -484,6 +484,25 @@ describe("Action Center dirty worktrees", () => {
     phase: null,
     worktree,
   };
+  const withoutRequest = {
+    ...dirty,
+    reason: "WORKTREE_WITHOUT_REQUEST",
+    status: "NO_OPEN_REQUEST",
+  };
+  const dirtyCase = { card: dirty, badges: ["Dirty"] };
+  const worktreeCases = [
+    dirtyCase,
+    { card: withoutRequest, badges: ["No open PR/MR"] },
+    {
+      card: { ...dirty, secondaryReason: withoutRequest.reason },
+      badges: ["Dirty", "No open PR/MR"],
+    },
+  ];
+  const badgeLabels = (card: Element) =>
+    Array.from(
+      card.querySelectorAll('[data-slot="badge"]'),
+      (badge) => badge.textContent,
+    );
   const dirtyPage = {
     ...page,
     items: [dirty],
@@ -530,13 +549,18 @@ describe("Action Center dirty worktrees", () => {
   });
 
   test.each([
-    { branch: worktree.branch, headSha: worktree.headSha, choice: null },
-    { branch: null, headSha: worktree.headSha, choice: "review" },
-    { branch: worktree.branch, headSha: null, choice: null },
+    ...worktreeCases.map((example) => ({
+      ...example,
+      branch: worktree.branch,
+      headSha: worktree.headSha,
+      choice: null,
+    })),
+    { ...dirtyCase, branch: null, headSha: worktree.headSha, choice: "review" },
+    { ...dirtyCase, branch: worktree.branch, headSha: null, choice: null },
   ])(
-    "launches a standard workflow with the displayed checkout ($branch, $headSha)",
-    async ({ branch, headSha, choice }) => {
-      const item = { ...dirty, worktree: { ...worktree, branch, headSha } };
+    "launches a standard workflow with the displayed checkout ($badges, $branch, $headSha)",
+    async ({ card, badges, branch, headSha, choice }) => {
+      const item = { ...card, worktree: { ...worktree, branch, headSha } };
       const workflow = {
         id: "review-changes",
         name: "Check changes",
@@ -569,14 +593,14 @@ describe("Action Center dirty worktrees", () => {
 
       const button = await screen.findByRole("button", { name: menuName });
       const attention = within(
-        screen.getByRole("region", { name: "Needs attention" }),
+        screen.getByRole("region", { name: "needs attention" }),
       );
       const title = attention.getByRole("link", { name: dirty.label });
       expect(title.getAttribute("href")).toBe(dirty.href);
-      expect(title.closest('[data-slot="card"]')?.className).toContain(
-        "bg-blue-500/10",
-      );
-      expect(attention.getByText("Dirty")).toBeDefined();
+      const displayed = title.closest('[data-slot="card"]')!;
+      expect(displayed.className).toContain("bg-blue-500/10");
+      expect(badgeLabels(displayed)).toEqual(badges);
+      expect(request.mock.calls[0]?.[0]).toContain("secondaryReason");
       expect(
         attention.getByText("Studio Mac · projects/feature-aide"),
       ).toBeDefined();
@@ -617,7 +641,7 @@ describe("Action Center dirty worktrees", () => {
           },
         },
       );
-      await waitFor(() => expect(screen.queryByText("Dirty")).toBeNull());
+      await waitFor(() => expect(screen.queryByText(dirty.label)).toBeNull());
     },
   );
 
@@ -685,24 +709,29 @@ describe("Action Center dirty worktrees", () => {
     expect(screen.queryByRole("button", { name: menuName })).toBeNull();
   });
 
-  test("shows the compact worktree without requesting or rendering quick actions", async () => {
-    request.mockResolvedValue(both(dirtyPage) as never);
-    render(<MiniActionCenter />);
-    expect(await screen.findByText("Dirty")).toBeDefined();
-    expect(
-      screen.getByRole("link", { name: dirty.label }).getAttribute("href"),
-    ).toBe(dirty.href);
-    expect(
-      screen.getByText("Studio Mac · projects/feature-aide"),
-    ).toBeDefined();
-    expect(screen.getByText(worktree.branch)).toBeDefined();
-    expect(screen.queryByRole("button", { name: menuName })).toBeNull();
-    expect(
-      request.mock.calls.some(([query]) =>
-        query.includes("workflowQuickActions"),
-      ),
-    ).toBe(false);
-  });
+  test.each(worktreeCases)(
+    "shows compact worktree badges without quick actions ($badges)",
+    async ({ card, badges }) => {
+      request.mockResolvedValue(both({ ...dirtyPage, items: [card] }) as never);
+      render(<MiniActionCenter />);
+      const title = await screen.findByRole("link", { name: card.label });
+      expect(title.getAttribute("href")).toBe(card.href);
+      const displayed = title.closest(
+        '[data-slot="action-center-compact-item"]',
+      )!;
+      expect(badgeLabels(displayed)).toEqual(badges);
+      expect(
+        screen.getByText("Studio Mac · projects/feature-aide"),
+      ).toBeDefined();
+      expect(screen.getByText(worktree.branch)).toBeDefined();
+      expect(screen.queryByRole("button", { name: menuName })).toBeNull();
+      expect(
+        request.mock.calls.some(([query]) =>
+          query.includes("workflowQuickActions"),
+        ),
+      ).toBe(false);
+    },
+  );
 });
 
 describe("Action Center requests", () => {
@@ -799,7 +828,7 @@ describe("Action Center requests", () => {
         screen.getByRole("region", { name: "Active" }),
       );
       const attention = within(
-        screen.getByRole("region", { name: "Needs attention" }),
+        screen.getByRole("region", { name: "needs attention" }),
       );
       expect(activeSection.getByText("Pending")).toBeDefined();
       expect(activeSection.getByText("1")).toBeDefined();
@@ -820,7 +849,7 @@ describe("Action Center requests", () => {
     ["GITHUB", "PULL_REQUEST", "NONE"],
     ["GITLAB", "MERGE_REQUEST", "NOT_REQUIRED"],
   ] as const)(
-    "shows a neutral no-decision badge and Merge under Needs attention for %s",
+    "shows a neutral no-decision badge and Merge under needs attention for %s",
     async (provider, resourceKind, approvalStatus) => {
       request.mockResolvedValue(
         both({
@@ -836,7 +865,7 @@ describe("Action Center requests", () => {
       );
       renderPage();
       const attention = within(
-        await screen.findByRole("region", { name: "Needs attention" }),
+        await screen.findByRole("region", { name: "needs attention" }),
       );
       expect(attention.getByText("No decision").className).not.toContain(
         "amber",
@@ -844,7 +873,7 @@ describe("Action Center requests", () => {
       expect(attention.getByRole("button", { name: "Merge" })).toBeDefined();
     },
   );
-  test("shows failed request CI under Needs attention and colors missing required approval amber", async () => {
+  test("shows failed request CI under needs attention and colors missing required approval amber", async () => {
     request.mockResolvedValue(
       both({
         ...page,
@@ -864,7 +893,7 @@ describe("Action Center requests", () => {
     );
     renderPage();
     const attention = within(
-      await screen.findByRole("region", { name: "Needs attention" }),
+      await screen.findByRole("region", { name: "needs attention" }),
     );
     expect(attention.getByRole("link", { name: "Failure" })).toBeDefined();
     expect(attention.getByText("Not approved").className).toContain("amber");

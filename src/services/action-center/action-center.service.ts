@@ -10,6 +10,7 @@ import {
 import { randomUUID } from "node:crypto";
 
 import { getPrismaClient } from "@/data/prisma-client";
+import type { PrismaClient } from "@/generated/prisma/client";
 import { filterAsyncIterator } from "@/lib/filter-async-iterator";
 import {
   agentEventBus,
@@ -46,6 +47,7 @@ export type ActionCenterReason =
   | "REVIEW_REQUIRED"
   | "READY_TO_MERGE"
   | "DIRTY_WORKTREE"
+  | "WORKTREE_WITHOUT_REQUEST"
   | "ACTIVE";
 
 export type ActionCenterQuestionBatchView = {
@@ -75,6 +77,7 @@ export type ActionCenterItemView = {
   key: string;
   resourceKind: ActionCenterResourceKind;
   reason: ActionCenterReason;
+  secondaryReason?: ActionCenterReason;
   resourceId: string;
   href: string;
   displayNumber: number | null;
@@ -130,6 +133,30 @@ const worktreeInclude = {
     },
   },
 } as const;
+
+async function loadWorktrees(
+  prisma: Pick<PrismaClient, "worktree">,
+  ids: string[],
+) {
+  if (!ids.length) return [];
+  return prisma.worktree.findMany({
+    where: { id: { in: ids } },
+    select: {
+      id: true,
+      folder: true,
+      branch: true,
+      highlightColor: true,
+      headSha: true,
+      createdAt: true,
+      codebase: {
+        select: {
+          ...worktreeInclude.codebase.select,
+          repository: { select: { name: true } },
+        },
+      },
+    },
+  });
+}
 
 function iso(value: Date): string {
   return value.toISOString();
@@ -270,6 +297,8 @@ export class ActionCenterService {
     showWorktreeCountsInSidebar?: boolean | null;
     showDirtyWorktreesInActionCenter?: boolean | null;
     showDirtyWorktreesInSidebar?: boolean | null;
+    showWorktreesWithoutRequestInActionCenter?: boolean | null;
+    showWorktreesWithoutRequestInSidebar?: boolean | null;
   }) {
     if (
       !Number.isInteger(input.maximumRequestAgeDays) ||
@@ -293,6 +322,10 @@ export class ActionCenterService {
         input.showDirtyWorktreesInActionCenter ?? undefined,
       showDirtyWorktreesInSidebar:
         input.showDirtyWorktreesInSidebar ?? undefined,
+      showWorktreesWithoutRequestInActionCenter:
+        input.showWorktreesWithoutRequestInActionCenter ?? undefined,
+      showWorktreesWithoutRequestInSidebar:
+        input.showWorktreesWithoutRequestInSidebar ?? undefined,
     };
     const result = await prisma.actionCenterSettings.upsert({
       where: { id: "default" },
@@ -332,15 +365,16 @@ export class ActionCenterService {
       input.surface ?? "FULL",
       [...(input.resourceKinds ?? [])].sort(),
     ]);
-    // Read request data with the index so a concurrent push cannot change
+    // Read requests and worktree cards with the index so a concurrent push cannot change
     // section counts, sidebar visibility or cursor order during hydration.
-    const { index, selectedRows, records } = await prisma.$transaction(
-      async (transaction) => {
+    const { index, selectedRows, records, worktreeRows, worktrees } =
+      await prisma.$transaction(async (transaction) => {
         const index = await queryActionCenterIndex(transaction, {
           first,
           surface: input.surface,
           resourceKinds: input.resourceKinds,
           cursor: decodeCursor(input.after, scope),
+          verifiedWorktrees: this.requests?.worktreesWithoutRequest(),
         });
         const selectedRows = index.rows.slice(0, first);
         const requestIds = selectedRows
@@ -355,9 +389,15 @@ export class ActionCenterService {
               where: { id: { in: requestIds } },
             })
           : [];
-        return { index, selectedRows, records };
-      },
-    );
+        const worktreeRows = selectedRows.filter(
+          (row) => row.resourceKind === "WORKTREE",
+        );
+        const worktrees = await loadWorktrees(
+          transaction,
+          worktreeRows.map((row) => row.resourceId),
+        );
+        return { index, selectedRows, records, worktreeRows, worktrees };
+      });
     const runIds = selectedRows.flatMap((row) =>
       row.resourceKind === "PLAN" || row.resourceKind === "SESSION"
         ? [row.resourceId]
@@ -416,65 +456,47 @@ export class ActionCenterService {
         : Promise.resolve([]),
     ]);
 
-    const dirtyWorktrees = selectedRows.filter(
-      (row) => row.resourceKind === "WORKTREE",
-    );
-    const worktreeIds = new Set(dirtyWorktrees.map((row) => row.resourceId));
-    for (const run of workflowRuns) {
-      const id = workflowWorktreeId(run.sessionDataJson);
-      if (id) worktreeIds.add(id);
-    }
-    const worktrees = worktreeIds.size
-      ? await prisma.worktree.findMany({
-          where: { id: { in: [...worktreeIds] } },
-          select: {
-            id: true,
-            folder: true,
-            branch: true,
-            highlightColor: true,
-            headSha: true,
-            availability: true,
-            missingAt: true,
-            hasStagedChanges: true,
-            hasUnstagedChanges: true,
-            createdAt: true,
-            codebase: {
-              select: {
-                ...worktreeInclude.codebase.select,
-                repository: { select: { name: true } },
-              },
-            },
-          },
-        })
-      : [];
     const worktreeById = new Map(
       worktrees.map((worktree) => [worktree.id, worktree]),
     );
+    const workflowWorktreeIds = new Set<string>();
+    for (const run of workflowRuns) {
+      const id = workflowWorktreeId(run.sessionDataJson);
+      if (id && !worktreeById.has(id)) workflowWorktreeIds.add(id);
+    }
+    for (const worktree of await loadWorktrees(prisma, [
+      ...workflowWorktreeIds,
+    ]))
+      worktreeById.set(worktree.id, worktree);
 
     const indexedReasons = new Map(
       selectedRows.map((row) => [row.key, row.reason as ActionCenterReason]),
     );
     const hydratedItems: ActionCenterItemView[] = [];
-    for (const { resourceId: id, key, updatedAt } of dirtyWorktrees) {
+    for (const {
+      resourceId: id,
+      key,
+      updatedAt,
+      reason,
+      secondaryReason,
+    } of worktreeRows) {
       const worktree = worktreeById.get(id);
-      // A scan can change the checkout between the index read and hydration.
       if (
         !worktree ||
-        worktree.missingAt ||
-        worktree.availability !== "AVAILABLE" ||
-        !(worktree.hasStagedChanges || worktree.hasUnstagedChanges)
+        (reason !== "DIRTY_WORKTREE" && reason !== "WORKTREE_WITHOUT_REQUEST")
       )
         continue;
       hydratedItems.push({
         key,
         resourceKind: "WORKTREE",
         resourceId: id,
-        reason: "DIRTY_WORKTREE",
+        reason,
+        secondaryReason,
         href: `/dashboard/worktrees/${encodeURIComponent(id)}`,
         displayNumber: null,
         label: worktree.codebase.repository.name,
         summary: worktree.codebase.agent.name,
-        status: "DIRTY",
+        status: reason === "DIRTY_WORKTREE" ? "DIRTY" : "NO_OPEN_REQUEST",
         phase: null,
         error: null,
         createdAt: iso(worktree.createdAt),
@@ -871,6 +893,7 @@ export class ActionCenterService {
       | {
           actionCenterSettingsChanged: {
             showDirtyWorktreesInActionCenter: boolean;
+            showWorktreesWithoutRequestInActionCenter: boolean;
           };
         }
       | { worktreeOverviewChanged: unknown }
@@ -879,23 +902,27 @@ export class ActionCenterService {
       ACTION_CENTER_SETTINGS_CHANGED_TOPIC,
       WORKTREE_CHANGED_TOPIC,
     ]);
-    let showDirtyWorktrees: boolean | undefined;
+    let showWorktrees: boolean | undefined;
     const changes = filterAsyncIterator(events, async (event) => {
       if ("actionCenterChanged" in event) return true;
       if ("actionCenterSettingsChanged" in event) {
         // saveSettings also sends the ordinary Action Center change signal.
-        showDirtyWorktrees =
-          event.actionCenterSettingsChanged.showDirtyWorktreesInActionCenter;
+        const settings = event.actionCenterSettingsChanged;
+        showWorktrees =
+          settings.showDirtyWorktreesInActionCenter ||
+          settings.showWorktreesWithoutRequestInActionCenter;
         return false;
       }
-      // The same overview event can add a dirty card or remove a clean one.
-      if (showDirtyWorktrees === undefined) {
+      if (showWorktrees === undefined) {
         // A transient read failure should not end the subscription. The index
         // still enforces visibility, so invalidate and retry on the next scan.
         const settings = await this.settings().catch(() => null);
-        showDirtyWorktrees = settings?.showDirtyWorktreesInActionCenter;
+        if (settings)
+          showWorktrees =
+            settings.showDirtyWorktreesInActionCenter ||
+            settings.showWorktreesWithoutRequestInActionCenter;
       }
-      return showDirtyWorktrees ?? true;
+      return showWorktrees ?? true;
     });
     return {
       ...changes,

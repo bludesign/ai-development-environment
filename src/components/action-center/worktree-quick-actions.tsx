@@ -86,7 +86,7 @@ export function WorktreeQuickActions(props: WorktreeQuickActionsProps) {
   const label = t(
     kind === "FAILING_PIPELINE"
       ? "failedPipelineActionsNamed"
-      : "dirtyWorktreeActionsNamed",
+      : "worktreeActionsNamed",
     { name },
   );
   return (

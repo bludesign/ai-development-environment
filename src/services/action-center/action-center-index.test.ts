@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { PrismaClient } from "@/generated/prisma/client";
 
 import { queryActionCenterIndex } from "./action-center-index";
+import type { ActionCenterRequests } from "./action-center-requests";
 import { ActionCenterService } from "./action-center.service";
 
 const getPrismaClient = vi.hoisted(() => vi.fn());
@@ -19,7 +20,9 @@ const TABLES = [
     hideUnapprovedRequestsInSidebar BOOLEAN DEFAULT 0,
     hideRunningPipelineRequestsInSidebar BOOLEAN DEFAULT 0,
     showDirtyWorktreesInActionCenter BOOLEAN DEFAULT 0,
-    showDirtyWorktreesInSidebar BOOLEAN DEFAULT 1
+    showDirtyWorktreesInSidebar BOOLEAN DEFAULT 1,
+    showWorktreesWithoutRequestInActionCenter BOOLEAN DEFAULT 0,
+    showWorktreesWithoutRequestInSidebar BOOLEAN DEFAULT 1
   )`,
   `CREATE TABLE ActionCenterRequest (id TEXT PRIMARY KEY, provider TEXT DEFAULT 'GITHUB', accountKey TEXT DEFAULT 'alice', resourceKind TEXT, reason TEXT, isMine BOOLEAN, requiresMyApproval BOOLEAN, createdAt DATETIME, updatedAt DATETIME, payloadJson TEXT DEFAULT '{"request":{"pipelineStatus":"SUCCESS","approvalStatus":"APPROVED"}}')`,
   `CREATE TABLE AgentRun (
@@ -60,8 +63,22 @@ const TABLES = [
     updatedAt DATETIME NOT NULL,
     finishedAt DATETIME
   )`,
+  `CREATE TABLE Agent (id TEXT PRIMARY KEY, name TEXT, baseRepoDirectory TEXT)`,
+  `CREATE TABLE CodebaseRepository (id TEXT PRIMARY KEY, name TEXT, canonicalOrigin TEXT, defaultBranchPatternsJson TEXT)`,
+  `CREATE TABLE Codebase (id TEXT PRIMARY KEY, repositoryId TEXT, agentId TEXT, defaultBranch TEXT)`,
+  `CREATE TABLE WorktreePullRequest (worktreeId TEXT PRIMARY KEY, headRefName TEXT, state TEXT)`,
+  `CREATE TABLE WorktreeGitLabMergeRequest (worktreeId TEXT PRIMARY KEY, sourceBranch TEXT, state TEXT)`,
   `CREATE TABLE Worktree (
     id TEXT PRIMARY KEY,
+    codebaseId TEXT,
+    folder TEXT,
+    branch TEXT,
+    headSha TEXT,
+    highlightColor TEXT,
+    baseAhead INTEGER,
+    pullRequestLookupAt DATETIME,
+    pullRequestLookupBranch TEXT,
+    pullRequestLookupOrigin TEXT,
     missingAt DATETIME,
     availability TEXT NOT NULL,
     hasStagedChanges BOOLEAN DEFAULT 0,
@@ -230,6 +247,297 @@ describe("Action Center index", () => {
       "UPDATE ActionCenterSettings SET showDirtyWorktreesInSidebar = 0",
     );
     expect(await counts()).toEqual([1, 0]);
+  });
+
+  describe("worktrees without an open request", () => {
+    const canonicalOrigin = "github.com/acme/demo";
+    const verified = (id: string, branch = "feature") => ({
+      id,
+      branch,
+      canonicalOrigin,
+    });
+    const list = (ids: string[], surface = "FULL") =>
+      queryActionCenterIndex(prisma, {
+        first: 10,
+        cursor: null,
+        surface,
+        verifiedWorktrees: ids.map((id) => verified(id)),
+      });
+    async function addCheckout(
+      id: string,
+      branch = "feature",
+      baseAhead: number | null = 1,
+    ) {
+      await prisma.$executeRawUnsafe(
+        `INSERT INTO Worktree (id, codebaseId, folder, availability, branch, headSha, baseAhead, pullRequestLookupAt, pullRequestLookupBranch, pullRequestLookupOrigin, createdAt)
+         VALUES (?, 'code', '/repos/demo', 'AVAILABLE', ?, 'sha', ?, ?, ?, ?, ?)`,
+        id,
+        branch,
+        baseAhead,
+        timestamp(10),
+        branch,
+        canonicalOrigin.toUpperCase(),
+        timestamp(7),
+      );
+    }
+    beforeEach(async () => {
+      await prisma.$executeRawUnsafe(
+        "INSERT INTO Agent VALUES ('agent', 'Studio Mac', '/repos')",
+      );
+      await prisma.$executeRawUnsafe(
+        `INSERT INTO CodebaseRepository VALUES ('repo', 'Demo', ?, '["release/*"]')`,
+        canonicalOrigin,
+      );
+      await prisma.$executeRawUnsafe(
+        "INSERT INTO Codebase VALUES ('code', 'repo', 'agent', 'develop')",
+      );
+      await prisma.$executeRawUnsafe(
+        "INSERT INTO ActionCenterSettings (id, showWorktreesWithoutRequestInActionCenter) VALUES ('default', 1)",
+      );
+    });
+
+    test("uses only verified, available off-main branches ahead of base and rejects outdated lookups", async () => {
+      for (const id of [
+        "good",
+        "unknown",
+        "switched",
+        "moved",
+        "missing",
+        "error",
+        "detached",
+        "unverified",
+      ])
+        await addCheckout(id);
+      await addCheckout("base", "develop");
+      await addCheckout("release", "release/next");
+      await addCheckout("zero", "feature", 0);
+      await addCheckout("unknown-count", "feature", null);
+      await prisma.$executeRawUnsafe(
+        "UPDATE Worktree SET pullRequestLookupAt = NULL WHERE id = 'unknown'",
+      );
+      await prisma.$executeRawUnsafe(
+        "UPDATE Worktree SET pullRequestLookupBranch = 'other' WHERE id = 'switched'",
+      );
+      await prisma.$executeRawUnsafe(
+        "UPDATE Worktree SET pullRequestLookupOrigin = 'old' WHERE id = 'moved'",
+      );
+      await prisma.$executeRawUnsafe(
+        "UPDATE Worktree SET missingAt = ? WHERE id = 'missing'",
+        timestamp(8),
+      );
+      await prisma.$executeRawUnsafe(
+        "UPDATE Worktree SET availability = 'ERROR' WHERE id = 'error'",
+      );
+      await prisma.$executeRawUnsafe(
+        "UPDATE Worktree SET branch = NULL WHERE id = 'detached'",
+      );
+      const result = await queryActionCenterIndex(prisma, {
+        first: 1,
+        cursor: null,
+        verifiedWorktrees: [
+          ...[
+            "good",
+            "unknown",
+            "switched",
+            "moved",
+            "missing",
+            "error",
+            "detached",
+            "zero",
+            "unknown-count",
+          ].map((id) => verified(id)),
+          verified("base", "develop"),
+          verified("release", "release/next"),
+          verified("unverified", "old-branch"),
+          {
+            ...verified("unverified"),
+            canonicalOrigin: "github.com/acme/other",
+          },
+        ],
+      });
+      expect(result).toMatchObject({
+        totalCount: 1,
+        needsAttentionCount: 1,
+        activeCount: 0,
+        rows: [{ key: "WORKTREE:good", reason: "WORKTREE_WITHOUT_REQUEST" }],
+      });
+      expect((await list([])).totalCount).toBe(0);
+    });
+
+    test("a PR or MR attached after verification hides the card unless closed or on another branch", async () => {
+      await addCheckout("pr");
+      await addCheckout("mr");
+      const ids = ["pr", "mr"];
+      await prisma.$executeRawUnsafe(
+        "INSERT INTO WorktreePullRequest VALUES ('pr', 'feature', 'OPEN')",
+      );
+      await prisma.$executeRawUnsafe(
+        "INSERT INTO WorktreeGitLabMergeRequest VALUES ('mr', 'feature', 'OPENED')",
+      );
+      expect((await list(ids)).totalCount).toBe(0);
+      await prisma.$executeRawUnsafe(
+        "UPDATE WorktreePullRequest SET state = 'CLOSED'",
+      );
+      await prisma.$executeRawUnsafe(
+        "UPDATE WorktreeGitLabMergeRequest SET state = 'MERGED'",
+      );
+      expect((await list(ids)).totalCount).toBe(2);
+      await prisma.$executeRawUnsafe(
+        "UPDATE WorktreeGitLabMergeRequest SET sourceBranch = 'other', state = 'OPENED'",
+      );
+      expect((await list(ids)).totalCount).toBe(2);
+    });
+
+    test("newly discovered open requests override cached empty lookups even when the request card is hidden", async () => {
+      await addCheckout("wt");
+      const setRequest = async (
+        branch: string,
+        provider: string,
+        worktreeId: string | null,
+        repositoryName: string,
+      ) => {
+        await prisma.$executeRawUnsafe(
+          `INSERT OR REPLACE INTO ActionCenterRequest (id, provider, isMine, requiresMyApproval, payloadJson)
+           VALUES ('open', ?, 0, 0, ?)`,
+          provider,
+          JSON.stringify({
+            worktreeId,
+            request: {
+              branch,
+              repositoryName,
+              url: `https://gitlab.dev/${repositoryName}/-/merge_requests/1`,
+            },
+          }),
+        );
+      };
+      await setRequest("other", "GITHUB", "wt", "acme/demo");
+      expect((await list(["wt"])).totalCount).toBe(1);
+      await setRequest("feature", "GITHUB", null, "acme/other");
+      expect((await list(["wt"])).totalCount).toBe(1);
+      await setRequest("feature", "GITHUB", null, "acme/demo");
+      expect((await list(["wt"])).totalCount).toBe(0);
+      await setRequest("feature", "GITLAB", "wt", "acme/demo");
+      expect((await list(["wt"])).totalCount).toBe(0);
+      const origin = "gitlab.dev/acme/demo";
+      await prisma.$executeRawUnsafe(
+        "UPDATE CodebaseRepository SET canonicalOrigin = ?",
+        origin,
+      );
+      await prisma.$executeRawUnsafe(
+        "UPDATE Worktree SET pullRequestLookupOrigin = ?",
+        origin,
+      );
+      await setRequest("feature", "GITLAB", null, "acme/demo");
+      const input = {
+        first: 10,
+        cursor: null,
+        verifiedWorktrees: [{ ...verified("wt"), canonicalOrigin: origin }],
+      };
+      expect((await queryActionCenterIndex(prisma, input)).totalCount).toBe(0);
+      await setRequest("feature", "GITLAB", null, "acme/other");
+      expect((await queryActionCenterIndex(prisma, input)).totalCount).toBe(1);
+    });
+
+    test("combines visible badges per surface and hydrates a single checkout for quick actions", async () => {
+      await addCheckout("both");
+      await prisma.$executeRawUnsafe(
+        "UPDATE Worktree SET hasStagedChanges = 1, dirtySince = ?",
+        timestamp(10),
+      );
+      await prisma.$executeRawUnsafe(
+        "UPDATE ActionCenterSettings SET showDirtyWorktreesInActionCenter = 1, showDirtyWorktreesInSidebar = 0",
+      );
+      const requests = {
+        worktreesWithoutRequest: () => [verified("both")],
+        getWarnings: () => [],
+      };
+      getPrismaClient.mockResolvedValue(prisma);
+      const center = new ActionCenterService(
+        requests as unknown as ActionCenterRequests,
+      );
+      await expect(center.list()).resolves.toMatchObject({
+        totalCount: 1,
+        needsAttentionCount: 1,
+        activeCount: 0,
+        items: [
+          {
+            key: "WORKTREE:both",
+            reason: "DIRTY_WORKTREE",
+            secondaryReason: "WORKTREE_WITHOUT_REQUEST",
+            updatedAt: timestamp(10),
+          },
+        ],
+      });
+      const sidebar = () => center.list({ surface: "SIDEBAR" });
+      const page = await sidebar();
+      expect(page).toMatchObject({
+        totalCount: 1,
+        needsAttentionCount: 1,
+        items: [
+          {
+            reason: "WORKTREE_WITHOUT_REQUEST",
+            status: "NO_OPEN_REQUEST",
+            label: "Demo",
+            summary: "Studio Mac",
+            worktree: {
+              id: "both",
+              branch: "feature",
+              headSha: "sha",
+              codebaseRepositoryId: "repo",
+            },
+          },
+        ],
+      });
+      expect(page.items[0]?.secondaryReason).toBeUndefined();
+      await prisma.$executeRawUnsafe(
+        "UPDATE ActionCenterSettings SET showWorktreesWithoutRequestInSidebar = 0",
+      );
+      expect((await sidebar()).totalCount).toBe(0);
+      await prisma.$executeRawUnsafe(
+        "UPDATE ActionCenterSettings SET showDirtyWorktreesInSidebar = 1",
+      );
+      const dirty = await sidebar();
+      expect(dirty.items[0]?.reason).toBe("DIRTY_WORKTREE");
+      expect(dirty.items[0]?.secondaryReason).toBeUndefined();
+      await prisma.$executeRawUnsafe(
+        "UPDATE ActionCenterSettings SET showWorktreesWithoutRequestInActionCenter = 0, showDirtyWorktreesInActionCenter = 0",
+      );
+      expect((await center.list()).totalCount).toBe(0);
+    });
+
+    test("keeps cursors stable across repeated verification and counts each worktree once", async () => {
+      await addCheckout("a");
+      await addCheckout("b");
+      await addBuild({ id: "running", hour: 14, status: "RUNNING" });
+      const input = {
+        first: 1,
+        verifiedWorktrees: [verified("b"), verified("a")],
+      };
+      const page = await queryActionCenterIndex(prisma, {
+        ...input,
+        cursor: null,
+      });
+      expect(page).toMatchObject({
+        totalCount: 3,
+        needsAttentionCount: 2,
+        activeCount: 1,
+      });
+      const first = page.rows[0]!;
+      expect(first.key).toBe("WORKTREE:a");
+      await prisma.$executeRawUnsafe(
+        "UPDATE Worktree SET updatedAt = ?, pullRequestLookupAt = ? WHERE id = 'b'",
+        timestamp(11),
+        timestamp(11),
+      );
+      const next = await queryActionCenterIndex(prisma, {
+        ...input,
+        cursor: { ...first, priority: Number(first.priority) },
+      });
+      expect(next.rows.map((row) => row.key)).toEqual([
+        "WORKTREE:b",
+        "BUILD:running",
+      ]);
+    });
   });
 
   test("counts each available dirty worktree once and removes clean worktrees", async () => {

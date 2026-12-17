@@ -32,6 +32,8 @@ enum ActionCenterReason {
   UNRUN_BUILD
   "The worktree has staged or unstaged changes."
   DIRTY_WORKTREE
+  "The worktree has commits ahead of its base on a non-default branch and the provider confirmed there is no open pull or merge request."
+  WORKTREE_WITHOUT_REQUEST
   "Indicates active as the reason."
   ACTIVE
 }
@@ -120,6 +122,8 @@ type ActionCenterItem {
   resourceKind: ActionCenterResourceKind!
   "The reason associated with this action center item."
   reason: ActionCenterReason!
+  "An additional visible reason when a worktree matches both preferences."
+  secondaryReason: ActionCenterReason
   "Identifier of the related resource."
   resourceId: ID!
   "Application URL for this action center item."
@@ -320,6 +324,10 @@ type ActionCenterSettings {
   showDirtyWorktreesInActionCenter: Boolean!
   "Also include dirty worktrees in the sidebar when enabled in Action Center."
   showDirtyWorktreesInSidebar: Boolean!
+  "Show non-default branches with commits ahead of their base and no open pull or merge request, as verified by the provider."
+  showWorktreesWithoutRequestInActionCenter: Boolean!
+  "Also include these worktrees without an open request in the sidebar when enabled in Action Center."
+  showWorktreesWithoutRequestInSidebar: Boolean!
   "Exclude requests created more than this many days ago; zero disables the cutoff."
   maximumRequestAgeDays: Int!
   "Include the connected account’s open requests in the sidebar."
@@ -344,6 +352,10 @@ input SaveActionCenterSettingsInput {
   showDirtyWorktreesInActionCenter: Boolean
   "Also include dirty worktrees in the sidebar when enabled in Action Center."
   showDirtyWorktreesInSidebar: Boolean
+  "Show non-default branches with commits ahead of their base and no open pull or merge request, as verified by the provider."
+  showWorktreesWithoutRequestInActionCenter: Boolean
+  "Also include these worktrees without an open request in the sidebar when enabled in Action Center."
+  showWorktreesWithoutRequestInSidebar: Boolean
   "Exclude requests created more than this many days ago; zero disables the cutoff."
   maximumRequestAgeDays: Int!
   "Include the connected account’s open requests in the sidebar."

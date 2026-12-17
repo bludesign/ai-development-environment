@@ -1183,28 +1183,33 @@ export class WorktreesService {
     };
   }
 
-  private async storePullRequest(
+  private async storeBranchRequest(
     worktreeId: string,
     canonicalOrigin: string,
     branch: string,
-    pullRequest: GitHubPullRequestView | null,
+    request: GitHubPullRequestView | GitLabMergeRequestView | null,
+    expectedLookupAt?: Date | null,
   ): Promise<void> {
     const prisma = await getPrismaClient();
-    const lookupAt = new Date();
     await prisma.$transaction(async (transaction) => {
       await transaction.worktree.update({
-        where: { id: worktreeId },
+        where: {
+          id: worktreeId,
+          // A new checkout or lookup may have won during a background scan.
+          ...(expectedLookupAt !== undefined && {
+            branch,
+            codebase: { repository: { canonicalOrigin } },
+            pullRequestLookupAt: expectedLookupAt,
+          }),
+        },
         data: {
           pullRequestLookupOrigin: canonicalOrigin,
           pullRequestLookupBranch: branch,
-          pullRequestLookupAt: lookupAt,
+          pullRequestLookupAt: new Date(),
         },
       });
-      if (pullRequest) {
-        const data = pullRequestData(pullRequest);
-        await transaction.worktreeGitLabMergeRequest?.deleteMany({
-          where: { worktreeId },
-        });
+      if (request && "headRefName" in request) {
+        const data = pullRequestData(request);
         await transaction.worktreePullRequest.upsert({
           where: { worktreeId },
           create: { worktreeId, ...data },
@@ -1215,30 +1220,8 @@ export class WorktreesService {
           where: { worktreeId },
         });
       }
-    });
-  }
-
-  private async storeGitLabMergeRequest(
-    worktreeId: string,
-    canonicalOrigin: string,
-    branch: string,
-    mergeRequest: GitLabMergeRequestView | null,
-  ): Promise<void> {
-    const prisma = await getPrismaClient();
-    await prisma.$transaction(async (transaction) => {
-      await transaction.worktree.update({
-        where: { id: worktreeId },
-        data: {
-          pullRequestLookupOrigin: canonicalOrigin,
-          pullRequestLookupBranch: branch,
-          pullRequestLookupAt: new Date(),
-        },
-      });
-      await transaction.worktreePullRequest.deleteMany({
-        where: { worktreeId },
-      });
-      if (mergeRequest) {
-        const data = gitLabMergeRequestData(mergeRequest);
+      if (request && "sourceBranch" in request) {
+        const data = gitLabMergeRequestData(request);
         await transaction.worktreeGitLabMergeRequest?.upsert({
           where: { worktreeId },
           create: { worktreeId, ...data },
@@ -1250,6 +1233,167 @@ export class WorktreesService {
         });
       }
     });
+  }
+
+  private async actionCenterBranchRequests(
+    provider: "GITHUB" | "GITLAB",
+    canonicalOrigin: string,
+    branches: string[],
+    force: boolean,
+  ) {
+    if (provider === "GITHUB")
+      return this.gitHubService.pullRequestsForBranches(
+        canonicalOrigin,
+        branches,
+        {
+          requestSource: "ACTION_CENTER_REQUESTS",
+          force,
+          allowStaleOnError: false,
+        },
+      );
+
+    const results = new Map<string, GitLabMergeRequestView | null>();
+    const gitlab = this.gitLabService;
+    const project = await gitlab?.projectForCanonicalOrigin(canonicalOrigin);
+    if (!project || !gitlab) return results;
+    await mapIntegrationRequests(branches, async (branch) => {
+      const result = await gitlab
+        .mergeRequestForBranch(project.id, branch, force, {
+          allowStaleOnError: false,
+        })
+        .catch(() => undefined);
+      if (result !== undefined) results.set(branch, result);
+    });
+    return results;
+  }
+
+  /** The Action Center request feed is scoped by viewer and age. Only a
+   * successful branch lookup can establish the absence of an open request. */
+  async verifyWorktreesWithoutRequest(
+    provider: "GITHUB" | "GITLAB",
+    force: boolean,
+    isCurrent: () => boolean = () => true,
+  ) {
+    const prisma = await getPrismaClient();
+    const rows = await prisma.worktree.findMany({
+      where: {
+        missingAt: null,
+        availability: "AVAILABLE",
+        branch: { not: null },
+        baseAhead: { gt: 0 },
+      },
+      select: {
+        id: true,
+        branch: true,
+        pullRequestLookupAt: true,
+        pullRequestLookupOrigin: true,
+        pullRequestLookupBranch: true,
+        pullRequest: { select: { githubId: true, state: true } },
+        gitLabMergeRequest: { select: { gitlabId: true, state: true } },
+        codebase: {
+          select: {
+            defaultBranch: true,
+            repository: {
+              select: {
+                canonicalOrigin: true,
+                defaultBranchPatternsJson: true,
+              },
+            },
+          },
+        },
+      },
+    });
+    const targets = rows.flatMap((row) => {
+      const { canonicalOrigin } = row.codebase.repository;
+      if (!row.branch || isDefaultWorktreeBranch(row)) return [];
+      if (
+        provider === "GITHUB" &&
+        !/^github\.com\/[^/]+\/[^/]+$/i.test(canonicalOrigin)
+      )
+        return [];
+      if (provider === "GITLAB" && /^github\.com\//i.test(canonicalOrigin))
+        return [];
+      const linkedId =
+        provider === "GITHUB"
+          ? row.pullRequest?.githubId
+          : row.gitLabMergeRequest?.gitlabId;
+      const linkedState =
+        provider === "GITHUB"
+          ? row.pullRequest?.state
+          : row.gitLabMergeRequest?.state;
+      return [
+        { ...row, branch: row.branch, canonicalOrigin, linkedId, linkedState },
+      ];
+    });
+    const groups = Map.groupBy(targets, (target) => target.canonicalOrigin);
+    const verified: Array<{
+      id: string;
+      branch: string;
+      canonicalOrigin: string;
+    }> = [];
+    await mapIntegrationRequests(
+      [...groups],
+      async ([canonicalOrigin, group]) => {
+        if (!isCurrent()) return;
+        const branches = [...new Set(group.map(({ branch }) => branch))].sort();
+        const lookup = (names: string[], refresh: boolean) =>
+          this.actionCenterBranchRequests(
+            provider,
+            canonicalOrigin,
+            names,
+            refresh,
+          ).catch(() => null);
+        const requests = await lookup(branches, force);
+        if (!requests || !isCurrent()) return;
+        // A newly attached request can be newer than the cached branch lookup.
+        const conflicts = new Set(
+          group
+            .filter(
+              ({ branch, linkedId }) =>
+                !force &&
+                linkedId &&
+                requests.has(branch) &&
+                requests.get(branch)?.id !== linkedId,
+            )
+            .map(({ branch }) => branch),
+        );
+        const refreshed = conflicts.size
+          ? await lookup([...conflicts], true)
+          : null;
+        for (const row of group) {
+          if (!isCurrent()) return;
+          const { id, branch, linkedId, linkedState } = row;
+          const request = (conflicts.has(branch) ? refreshed : requests)?.get(
+            branch,
+          );
+          if (request === undefined) continue;
+          if (
+            !row.pullRequestLookupAt ||
+            row.pullRequestLookupBranch !== branch ||
+            row.pullRequestLookupOrigin !== canonicalOrigin ||
+            linkedId !== request?.id ||
+            linkedState !== request?.state
+          ) {
+            try {
+              await this.storeBranchRequest(
+                id,
+                canonicalOrigin,
+                branch,
+                request,
+                row.pullRequestLookupAt,
+              );
+            } catch (error) {
+              if ((error as { code?: string })?.code === "P2025") continue;
+              throw error;
+            }
+          }
+          if (request === null) verified.push({ id, branch, canonicalOrigin });
+        }
+      },
+      // GitHub batches per origin. GitLab runs a bounded set of branches per project.
+      provider === "GITLAB" ? 1 : undefined,
+    );
+    return isCurrent() ? verified : [];
   }
 
   private async clearPullRequest(
@@ -1393,7 +1537,7 @@ export class WorktreesService {
             targets.map(async (target) => {
               const branch = target.branch!;
               const pullRequest = found.get(branch) ?? null;
-              await this.storePullRequest(
+              await this.storeBranchRequest(
                 target.id,
                 origin,
                 branch,
@@ -1455,7 +1599,7 @@ export class WorktreesService {
           worktree.branch,
           pipelineReadinessPending,
         );
-        await this.storeGitLabMergeRequest(
+        await this.storeBranchRequest(
           worktree.id,
           origin,
           worktree.branch,
@@ -1902,12 +2046,7 @@ export class WorktreesService {
         worktree.branch,
         true,
       );
-      await this.storeGitLabMergeRequest(
-        id,
-        origin,
-        worktree.branch,
-        mergeRequest,
-      );
+      await this.storeBranchRequest(id, origin, worktree.branch, mergeRequest);
       const updated = await prisma.worktree.findUniqueOrThrow({
         where: { id },
         include: worktreeInclude,
@@ -1929,7 +2068,7 @@ export class WorktreesService {
         requestSource: "WORKTREES",
       },
     );
-    await this.storePullRequest(
+    await this.storeBranchRequest(
       id,
       origin,
       worktree.branch,
@@ -1966,7 +2105,7 @@ export class WorktreesService {
     );
     await Promise.all(
       matches.map(async (worktree) => {
-        await this.storePullRequest(
+        await this.storeBranchRequest(
           worktree.id,
           canonicalOrigin,
           branch,

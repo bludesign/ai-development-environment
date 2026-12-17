@@ -640,7 +640,9 @@ export class GitHubCache {
     });
   }
 
-  async invalidatePullRequests(): Promise<void> {
+  async invalidatePullRequests({
+    includeBranchLookups = false,
+  } = {}): Promise<void> {
     const { cacheWrites } = this.beginInvalidation();
     await Promise.allSettled(cacheWrites);
     const prisma = await getPrismaClient();
@@ -652,6 +654,7 @@ export class GitHubCache {
             "GitHubPullRequestMergeOptions",
             "GitHubActionCenterApproval",
             "GitHubActionCenterRequestStates",
+            ...(includeBranchLookups ? ["GitHubWorktreePullRequests"] : []),
           ],
         },
       },

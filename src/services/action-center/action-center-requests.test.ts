@@ -8,6 +8,7 @@ import type { GitHubPullRequestObservation } from "@/services/github/types";
 import type { GitLabService } from "@/services/gitlab";
 import type { PollingService } from "@/services/polling";
 import type { NotificationsService } from "@/services/notifications";
+import type { WorktreesService } from "@/services/worktrees";
 import {
   agentEventBus,
   ACTION_CENTER_CHANGED_TOPIC,
@@ -136,12 +137,16 @@ describe("Action Center request discovery", () => {
     schedule: vi.fn(),
     run: (_id: string, fn: () => Promise<boolean>) => fn(),
   } as unknown as PollingService;
-  const service = (notifications?: NotificationsService) =>
+  const service = (
+    notifications?: NotificationsService,
+    worktrees?: Pick<WorktreesService, "verifyWorktreesWithoutRequest">,
+  ) =>
     new ActionCenterRequests(
       github as unknown as GitHubService,
       gitlab as unknown as GitLabService,
       polling,
       notifications,
+      worktrees,
     );
   beforeEach(async () => {
     prisma = new PrismaClient({
@@ -151,6 +156,7 @@ describe("Action Center request discovery", () => {
       "prisma/migrations/20261027010000_action_center_requests/migration.sql",
       "prisma/migrations/20261030120000_action_center_sidebar_preferences/migration.sql",
       "prisma/migrations/20261212120000_action_center_dirty_worktrees/migration.sql",
+      "prisma/migrations/20261217190000_action_center_worktrees_without_request/migration.sql",
     ]) {
       const migration = await readFile(path, "utf8");
       for (const sql of migration.split(";").filter((sql) => sql.trim()))
@@ -193,6 +199,80 @@ describe("Action Center request discovery", () => {
     expect(gitlab.mergeRequests).toHaveBeenCalledWith(
       expect.objectContaining({ force: true }),
     );
+  });
+
+  test("verifies branches only while enabled and clears results on a failed lookup or disconnected account", async () => {
+    const checkout = {
+      id: "wt",
+      branch: "feature",
+      canonicalOrigin: "github.com/acme/demo",
+    };
+    const verifyWorktreesWithoutRequest = vi.fn().mockResolvedValue([checkout]);
+    const index = service(undefined, { verifyWorktreesWithoutRequest });
+    await index.refresh();
+    expect(verifyWorktreesWithoutRequest).not.toHaveBeenCalled();
+    await prisma.actionCenterSettings.upsert({
+      where: { id: "default" },
+      create: {
+        id: "default",
+        showWorktreesWithoutRequestInActionCenter: true,
+      },
+      update: { showWorktreesWithoutRequestInActionCenter: true },
+    });
+    await index.refresh(["GITHUB"], true);
+    expect(verifyWorktreesWithoutRequest).toHaveBeenCalledWith(
+      "GITHUB",
+      true,
+      expect.any(Function),
+    );
+    expect(index.worktreesWithoutRequest()).toEqual([checkout]);
+    verifyWorktreesWithoutRequest.mockRejectedValueOnce(
+      new Error("Unavailable"),
+    );
+    await index.refresh(["GITHUB"]);
+    expect(index.worktreesWithoutRequest()).toEqual([]);
+    await index.refresh(["GITHUB"]);
+    expect(index.worktreesWithoutRequest()).toEqual([checkout]);
+    github.actionCenterIdentity.mockResolvedValue(null);
+    await index.refresh(["GITHUB"]);
+    expect(index.worktreesWithoutRequest()).toEqual([]);
+    expect(verifyWorktreesWithoutRequest).toHaveBeenCalledTimes(3);
+  });
+
+  test("discards GitLab verification if the connection changes mid-lookup", async () => {
+    await prisma.actionCenterSettings.upsert({
+      where: { id: "default" },
+      create: {
+        id: "default",
+        showWorktreesWithoutRequestInActionCenter: true,
+      },
+      update: { showWorktreesWithoutRequestInActionCenter: true },
+    });
+    const started = deferred<void>();
+    const released = deferred<void>();
+    const verifyWorktreesWithoutRequest = vi.fn(async () => {
+      started.resolve();
+      await released.promise;
+      return [
+        {
+          id: "wt",
+          branch: "feature",
+          canonicalOrigin: "gitlab.example/acme/demo",
+        },
+      ];
+    });
+    const index = service(undefined, { verifyWorktreesWithoutRequest });
+    const scan = index.refresh(["GITLAB"]);
+    await started.promise;
+    index.invalidateAccount("GITLAB");
+    released.resolve();
+    await scan;
+    expect(verifyWorktreesWithoutRequest).toHaveBeenCalledWith(
+      "GITLAB",
+      false,
+      expect.any(Function),
+    );
+    expect(index.worktreesWithoutRequest()).toEqual([]);
   });
 
   test("notifies only observed approval transitions and deduplicates repeated scans", async () => {

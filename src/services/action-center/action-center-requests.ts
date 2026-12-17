@@ -26,6 +26,7 @@ import { gitLabMergeBlocker } from "@/services/gitlab/gitlab-merge.service";
 import { mapIntegrationRequests } from "@/services/integration-request";
 import type { PollingService } from "@/services/polling";
 import type { NotificationsService } from "@/services/notifications";
+import type { WorktreesService } from "@/services/worktrees";
 import type { FailingPipeline } from "@/services/worktrees/pipeline-repair";
 
 import { FAILED_REQUEST_PIPELINE_STATUSES } from "./request-pipeline-status";
@@ -215,6 +216,9 @@ function reconcileGitHubScan(
 }
 
 type RequestProvider = "GITHUB" | "GITLAB";
+export type VerifiedWorktree = Awaited<
+  ReturnType<WorktreesService["verifyWorktreesWithoutRequest"]>
+>[number];
 type GitHubRequestChange = {
   repositoryName: string;
   number: number | null;
@@ -234,6 +238,8 @@ export const ACTION_CENTER_DEFAULTS = {
   showWorktreeCountsInSidebar: true,
   showDirtyWorktreesInActionCenter: false,
   showDirtyWorktreesInSidebar: true,
+  showWorktreesWithoutRequestInActionCenter: false,
+  showWorktreesWithoutRequestInSidebar: true,
 };
 
 export function actionCenterRequestCutoff(maximumRequestAgeDays: number) {
@@ -260,6 +266,12 @@ export class ActionCenterRequests {
   private scheduledProviders: RequestProvider[] | null = null;
   private started = false;
   private readonly accountKeys = new Map<RequestProvider, string | null>();
+  // A missing stored association alone doesn't distinguish an empty lookup
+  // from an unconfigured provider. Trust only this connection's latest scan.
+  private readonly verifiedWorktrees = new Map<
+    RequestProvider,
+    VerifiedWorktree[]
+  >();
   private readonly closedGitHubRequests = new Map<string, number>();
   private readonly reviewChanges = new Map<string, GitHubRequestChange>();
   private reviewTimer: ReturnType<typeof setTimeout> | null = null;
@@ -273,7 +285,15 @@ export class ActionCenterRequests {
     private readonly gitlab: GitLabService,
     private readonly polling: PollingService,
     private readonly notifications?: NotificationsService,
+    private readonly worktrees?: Pick<
+      WorktreesService,
+      "verifyWorktreesWithoutRequest"
+    >,
   ) {}
+
+  worktreesWithoutRequest() {
+    return [...this.verifiedWorktrees.values()].flat();
+  }
 
   getWarnings() {
     return this.warnings;
@@ -288,6 +308,7 @@ export class ActionCenterRequests {
     if (provider === "GITHUB") this.closedGitHubRequests.clear();
     ++this.accountGenerations[provider];
     this.accountKeys.delete(provider);
+    this.verifiedWorktrees.delete(provider);
     if (this.started) {
       if (this.running) this.requested.add(provider);
       else this.schedule(250, [provider]);
@@ -329,10 +350,12 @@ export class ActionCenterRequests {
               change as { integrationConfigurationChanged?: string }
             ).integrationConfigurationChanged?.toUpperCase();
             for (const candidate of ["GITHUB", "GITLAB"] as const) {
-              if (!provider || provider === "ALL" || provider === candidate)
+              if (!provider || provider === "ALL" || provider === candidate) {
                 // Provider mutations also emit this event. Fence in-flight reads;
                 // the sidebar invalidates the key when connection settings change.
                 ++this.accountGenerations[candidate];
+                this.verifiedWorktrees.delete(candidate);
+              }
             }
           }
           // Snapshot observations themselves can emit pipeline updates; polling
@@ -864,6 +887,25 @@ export class ActionCenterRequests {
         !providers.some((provider) => warning.startsWith(`${provider}:`)),
     );
     const settings = await actionCenterSettings();
+    if (!settings.showWorktreesWithoutRequestInActionCenter)
+      this.verifiedWorktrees.clear();
+    const verifyWorktrees = async (
+      provider: RequestProvider,
+      generation: number,
+    ) => {
+      if (
+        !settings.showWorktreesWithoutRequestInActionCenter ||
+        !this.worktrees
+      )
+        return;
+      const isCurrent = () => generation === this.accountGenerations[provider];
+      const verified = await this.worktrees.verifyWorktreesWithoutRequest(
+        provider,
+        force,
+        isCurrent,
+      );
+      if (isCurrent()) this.verifiedWorktrees.set(provider, verified);
+    };
     const cutoff =
       actionCenterRequestCutoff(
         settings.maximumRequestAgeDays,
@@ -874,8 +916,10 @@ export class ActionCenterRequests {
         const generation = this.accountGenerations.GITHUB;
         const login = await this.github.actionCenterIdentity();
         if (generation !== this.accountGenerations.GITHUB) return;
-        if (this.accountKeys.get("GITHUB") !== login)
+        if (this.accountKeys.get("GITHUB") !== login) {
           this.accountKeys.delete("GITHUB");
+          this.verifiedWorktrees.delete("GITHUB");
+        }
         await this.reconcile(
           "GITHUB",
           login,
@@ -997,8 +1041,10 @@ export class ActionCenterRequests {
           },
           () => generation === this.accountGenerations.GITHUB,
         );
-        if (generation === this.accountGenerations.GITHUB)
+        if (generation === this.accountGenerations.GITHUB) {
           this.accountKeys.set("GITHUB", login);
+          if (login) await verifyWorktrees("GITHUB", generation);
+        }
       })(),
       (async () => {
         if (!providers.includes("GITLAB")) return;
@@ -1009,8 +1055,10 @@ export class ActionCenterRequests {
           config.configured && config.viewer
             ? `${config.baseUrl}:${config.viewer.id}`
             : null;
-        if (this.accountKeys.get("GITLAB") !== account)
+        if (this.accountKeys.get("GITLAB") !== account) {
           this.accountKeys.delete("GITLAB");
+          this.verifiedWorktrees.delete("GITLAB");
+        }
         await this.reconcile(
           "GITLAB",
           account,
@@ -1110,15 +1158,19 @@ export class ActionCenterRequests {
           },
           () => generation === this.accountGenerations.GITLAB,
         );
-        if (generation === this.accountGenerations.GITLAB)
+        if (generation === this.accountGenerations.GITLAB) {
           this.accountKeys.set("GITLAB", account);
+          if (account) await verifyWorktrees("GITLAB", generation);
+        }
       })(),
     ]);
     for (const [index, result] of outcomes.entries())
-      if (result.status === "rejected")
+      if (result.status === "rejected") {
+        this.verifiedWorktrees.delete(index === 0 ? "GITHUB" : "GITLAB");
         this.warnings.push(
           `${index === 0 ? "GITHUB" : "GITLAB"}: ${String(result.reason)}`,
         );
+      }
     agentEventBus.publish(ACTION_CENTER_CHANGED_TOPIC, {
       actionCenterChanged: true,
     });

@@ -25,17 +25,30 @@ const CHECKBOX_FIELDS = [
   "showReviewRequestsInSidebar",
   "showDirtyWorktreesInActionCenter",
   "showDirtyWorktreesInSidebar",
+  "showWorktreesWithoutRequestInActionCenter",
+  "showWorktreesWithoutRequestInSidebar",
   "confirmClearAllNotifications",
   "showIntegrationCountsInSidebar",
   "showWorktreeCountsInSidebar",
 ] as const;
 const FIELDS = ["maximumRequestAgeDays", ...CHECKBOX_FIELDS].join(" ");
-type Settings = Record<(typeof CHECKBOX_FIELDS)[number], boolean> & {
+type CheckboxField = (typeof CHECKBOX_FIELDS)[number];
+const SIDEBAR_PARENTS: Partial<Record<CheckboxField, CheckboxField>> = {
+  showDirtyWorktreesInSidebar: "showDirtyWorktreesInActionCenter",
+  showWorktreesWithoutRequestInSidebar:
+    "showWorktreesWithoutRequestInActionCenter",
+};
+const OPT_IN_FIELDS = Object.values(SIDEBAR_PARENTS);
+type Settings = Record<CheckboxField, boolean> & {
   maximumRequestAgeDays: number;
 };
 
 export function ActionCenterSettingsCard() {
   const t = useTranslations("actionCenter");
+  const help: Partial<Record<CheckboxField, string>> = {
+    showWorktreesWithoutRequestInActionCenter: t("worktreesWithoutRequestHelp"),
+    showIntegrationCountsInSidebar: t("integrationCountsHelp"),
+  };
   const id = useId();
   const [settings, setSettings] = useState<Settings | null>(null);
   const [age, setAge] = useState("30");
@@ -102,42 +115,45 @@ export function ActionCenterSettingsCard() {
           />
           <p className="text-xs text-muted-foreground">{t("maximumAgeHelp")}</p>
         </div>
-        {CHECKBOX_FIELDS.map((key) => (
-          <div
-            key={key}
-            className={cn(
-              "flex items-center gap-2",
-              key === "showDirtyWorktreesInSidebar" && "ms-6",
-            )}
-          >
-            <Checkbox
-              id={`${id}-${key}`}
-              checked={
-                settings?.[key] ?? key !== "showDirtyWorktreesInActionCenter"
-              }
-              disabled={
-                !settings ||
-                busy ||
-                (key === "showDirtyWorktreesInSidebar" &&
-                  !settings.showDirtyWorktreesInActionCenter)
-              }
-              onCheckedChange={(checked) =>
-                setSettings(
-                  (current) =>
-                    current && { ...current, [key]: checked === true },
-                )
-              }
-            />
-            <div className="space-y-1 peer-disabled:opacity-50">
-              <Label htmlFor={`${id}-${key}`}>{t(key)}</Label>
-              {key === "showIntegrationCountsInSidebar" && (
-                <p className="text-xs text-muted-foreground">
-                  {t("integrationCountsHelp")}
-                </p>
-              )}
+        {CHECKBOX_FIELDS.map((key) => {
+          const parent = SIDEBAR_PARENTS[key];
+          const fieldId = `${id}-${key}`;
+          const descriptionId = help[key] ? `${fieldId}-help` : undefined;
+          return (
+            <div
+              key={key}
+              className={cn("flex items-start gap-2", parent && "ms-6")}
+            >
+              <Checkbox
+                id={fieldId}
+                aria-describedby={descriptionId}
+                checked={settings?.[key] ?? !OPT_IN_FIELDS.includes(key)}
+                disabled={
+                  !settings ||
+                  busy ||
+                  (parent !== undefined && !settings[parent])
+                }
+                onCheckedChange={(checked) =>
+                  setSettings(
+                    (current) =>
+                      current && { ...current, [key]: checked === true },
+                  )
+                }
+              />
+              <div className="space-y-1 peer-disabled:opacity-50">
+                <Label htmlFor={fieldId}>{t(key)}</Label>
+                {help[key] && (
+                  <p
+                    id={descriptionId}
+                    className="text-xs text-muted-foreground"
+                  >
+                    {help[key]}
+                  </p>
+                )}
+              </div>
             </div>
-          </div>
-        ))}
+          );
+        })}
         <Button
           onClick={() => void save()}
           disabled={

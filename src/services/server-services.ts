@@ -228,6 +228,7 @@ function createServerServices(): ServerServices {
     gitLabService,
     pollingService,
     notificationsService,
+    worktreesService,
   );
   const systemStatusService = new SystemStatusService(
     ccusageService,

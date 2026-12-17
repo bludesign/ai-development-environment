@@ -26,6 +26,8 @@ const ActionSettings = z.object({
   showReviewRequestsInSidebar: z.boolean(),
   showDirtyWorktreesInActionCenter: z.boolean().optional(),
   showDirtyWorktreesInSidebar: z.boolean().optional(),
+  showWorktreesWithoutRequestInActionCenter: z.boolean().optional(),
+  showWorktreesWithoutRequestInSidebar: z.boolean().optional(),
 });
 const AppInput = z.object({
   name: z.string().trim().min(1).max(120),
@@ -73,7 +75,7 @@ export function createActionCenterToolGroup(
         name: "get_action_center",
         title: "Get action center",
         description:
-          "List active work, pending questions, blocked or failed runs, builds awaiting action, dirty worktrees, and pull/merge requests, with cursor pagination.",
+          "List active work, pending questions, blocked or failed runs, builds awaiting action, dirty worktrees, branches with commits and no open request, and pull/merge requests, with cursor pagination.",
         inputSchema: z.object({
           first: z.number().int().min(1).max(200).default(50),
           after: z.string().max(4096).nullable().optional(),
@@ -89,8 +91,7 @@ export function createActionCenterToolGroup(
       defineTool({
         name: "get_action_center_settings",
         title: "Get action center settings",
-        description:
-          "Read shared request, dirty worktree, and sidebar preferences.",
+        description: "Read shared request, worktree, and sidebar preferences.",
         inputSchema: z.object({}),
         outputSchema: z.object({ settings: ActionSettings }),
         handler: async () => ({ settings: await service.settings() }),
@@ -99,7 +100,7 @@ export function createActionCenterToolGroup(
         name: "save_action_center_settings",
         title: "Save action center settings",
         description:
-          "Update shared request, dirty worktree, and sidebar preferences.",
+          "Update shared request, worktree, and sidebar preferences.",
         inputSchema: z.object({ input: ActionSettings }),
         outputSchema: z.object({ settings: ActionSettings }),
         annotations: WRITE_ANNOTATIONS,

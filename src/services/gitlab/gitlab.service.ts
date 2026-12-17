@@ -2083,6 +2083,7 @@ export class GitLabService {
     projectId: string,
     branch: string,
     force = false,
+    { allowStaleOnError = !force }: { allowStaleOnError?: boolean } = {},
   ): Promise<GitLabMergeRequestView | null> {
     const response = await this.get<RawGitLabMergeRequest[]>({
       path: `/projects/${encodeURIComponent(projectId)}/merge_requests`,
@@ -2096,7 +2097,7 @@ export class GitLabService {
         per_page: 1,
       },
       force,
-      allowStaleOnError: !force,
+      allowStaleOnError,
     });
     return response.data[0] ? mapMergeRequest(response.data[0]) : null;
   }
