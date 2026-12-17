@@ -47,6 +47,7 @@ export type BreadcrumbLabelKey =
   | "plans"
   | "pipelines"
   | "polling"
+  | "profile"
   | "provisioningProfiles"
   | "prepare"
   | "pullRequests"
@@ -126,6 +127,7 @@ const STATIC_SEGMENTS: Record<string, BreadcrumbLabelKey> = {
   plans: "plans",
   pipelines: "pipelines",
   polling: "polling",
+  profile: "profile",
   "provisioning-profiles": "provisioningProfiles",
   prepare: "prepare",
   "pull-requests": "pullRequests",

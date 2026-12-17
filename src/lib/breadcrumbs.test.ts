@@ -52,6 +52,7 @@ const labels: Record<BreadcrumbLabelKey, string> = {
   plans: "Plans",
   pipelines: "Pipelines",
   polling: "Polling",
+  profile: "Profile",
   provisioningProfiles: "Provisioning Profiles",
   prepare: "Prepare",
   pullRequests: "Pull Requests",

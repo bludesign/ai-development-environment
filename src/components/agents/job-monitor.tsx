@@ -298,7 +298,7 @@ export function JobMonitor({
       <div
         ref={output}
         className={cn(
-          "overflow-auto rounded-lg border bg-zinc-950 p-3 font-mono text-xs leading-5 text-zinc-100",
+          "overflow-auto rounded-lg border bg-[var(--terminal-background,var(--color-zinc-950))] p-3 font-mono text-xs leading-5 text-zinc-100",
           compact ? "h-80" : "h-[32rem]",
         )}
         onScroll={(event) => {

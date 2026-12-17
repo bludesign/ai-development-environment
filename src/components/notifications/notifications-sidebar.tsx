@@ -383,8 +383,8 @@ export function NotificationsSidebar() {
       mobileTitle={ts("notifications")}
       side="right"
     >
-      <SidebarHeader className="border-b border-sidebar-border pt-[max(0.5rem,env(safe-area-inset-top))] md:pt-2">
-        <div className="flex min-h-10 items-center gap-1 px-2">
+      <SidebarHeader className="shrink-0 p-0">
+        <div className="app-toolbar gap-1 px-4">
           <Link
             className="mr-auto text-sm font-semibold hover:underline"
             href="/dashboard/notifications"

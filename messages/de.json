@@ -112,6 +112,7 @@
     "users": "Benutzer",
     "apiKeys": "API-Schlüssel",
     "settings": "Einstellungen",
+    "profile": "Profil",
     "signOut": "Abmelden",
     "costs": "Kosten",
     "newWorkflow": "Neuer Workflow",
@@ -2475,6 +2476,17 @@
     "setupStep3": "Wähle diese Ereignisse aus: {events}",
     "setupStep4": "Setze einen JQL-Filter wie {jql}, damit nur die automatisierten Projekte Zustellungen senden.",
     "webhookDocs": "Jira-Webhook-Dokumentation"
+  },
+  "profile": {
+    "title": "Profil",
+    "accountDetails": "Kontodetails",
+    "memberSince": "Mitglied seit"
+  },
+  "appearance": {
+    "title": "Erscheinungsbild",
+    "pureBlack": "Reines Schwarz",
+    "description": "Verwende im Dunkelmodus auf OLED-Displays tiefschwarze Hintergründe.",
+    "saveError": "Die Darstellung konnte nicht gespeichert werden. Bitte versuche es erneut."
   },
   "settings": {
     "title": "Einstellungen",
