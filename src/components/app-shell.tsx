@@ -286,7 +286,7 @@ function AppHeader({
   return (
     <header
       data-slot="app-header"
-      className="sticky top-0 z-30 shrink-0 bg-background/90 backdrop-blur-xl backdrop-saturate-150 supports-backdrop-filter:bg-background/70"
+      className="sticky top-0 z-30 shrink-0 bg-sidebar"
     >
       {/* @container so the search trigger sizes off the header's own width,
           which shrinks as the sidebars open, rather than off the viewport. */}
