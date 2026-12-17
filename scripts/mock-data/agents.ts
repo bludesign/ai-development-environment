@@ -131,7 +131,7 @@ const healthResult = (failClaude = false) => ({
       0,
       "Logged in to gitlab.com",
     ],
-    ["mock-node-version", "Node.js", "node --version", 0, "v24.18.0"],
+    ["mock-node-version", "Node.js", "node --version", 0, "v26.15.1"],
   ].map(([id, name, command, exitCode, output]) => ({
     id,
     name,

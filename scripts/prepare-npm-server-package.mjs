@@ -13,6 +13,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -55,6 +56,25 @@ cpSync(standaloneSource, path.join(stagingDir, "standalone"), {
 
 // Native modules are platform-specific; drop the traced copies and install them as real
 // dependencies instead so npm builds the correct platform binary at install time.
+// Prisma may use a different SQLite major than the project's migration tests.
+// Follow the same resolution path as the adapter, including a nested install.
+const require = createRequire(import.meta.url);
+const adapterRequire = createRequire(
+  require.resolve("@prisma/adapter-better-sqlite3"),
+);
+const sqlitePackage = adapterRequire.resolve("better-sqlite3/package.json");
+const betterSqlite3Version = JSON.parse(
+  readFileSync(sqlitePackage, "utf8"),
+).version;
+const sqlitePath = path.relative(repoRoot, path.dirname(sqlitePackage));
+if (!sqlitePath.startsWith("node_modules/")) {
+  fail(`unexpected SQLite package location: ${sqlitePath}`);
+}
+rmSync(path.join(stagingDir, "standalone", sqlitePath), {
+  recursive: true,
+  force: true,
+});
+
 const nativeModules = [
   "better-sqlite3",
   "sharp",
@@ -208,7 +228,6 @@ const nextPackage = JSON.parse(
     "utf8",
   ),
 );
-const betterSqlite3Version = rootPackage.dependencies?.["better-sqlite3"];
 const keyringVersion = rootPackage.dependencies?.["@napi-rs/keyring"];
 const prismaVersion = rootPackage.devDependencies?.prisma;
 const re2Version = rootPackage.dependencies?.re2;
@@ -246,6 +265,7 @@ const manifest = {
     re2: re2Version,
     sharp: sharpVersion,
   },
+  overrides: { "@prisma/config": rootPackage.overrides["@prisma/config"] },
   allowScripts: rootPackage.allowScripts,
   publishConfig: { access: "public" },
 };

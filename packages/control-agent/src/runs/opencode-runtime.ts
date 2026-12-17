@@ -61,7 +61,7 @@ export class OpenCodeRuntime {
     });
     if (!executable || (override && executable !== override))
       throw new Error(
-        "OpenCode 2 was not found. Install npm install -g @opencode/cli@2.1.1 or brew install anomalyco/tap/opencode-v2, or set CONTROL_AGENT_OPENCODE_EXECUTABLE to its full path.",
+        "OpenCode 2 was not found. Install npm install -g --min-release-age=2 @opencode/cli@2.5.1 or brew install anomalyco/tap/opencode-v2, or set CONTROL_AGENT_OPENCODE_EXECUTABLE to its full path.",
       );
     const { stdout } = await execute(executable, ["--version"], {
       timeout: 10_000,

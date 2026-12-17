@@ -6,7 +6,10 @@ import { join } from "node:path";
 import { once } from "node:events";
 
 import { OpenCodeAdapter } from "../packages/control-agent/src/runs/opencode-adapter";
-import { OpenCodeRuntime } from "../packages/control-agent/src/runs/opencode-runtime";
+import {
+  OpenCodeRuntime,
+  supportedOpenCodeVersion,
+} from "../packages/control-agent/src/runs/opencode-runtime";
 import {
   runFormAnswers,
   type RunQuestionField,
@@ -108,7 +111,10 @@ try {
     },
     {
       async onNativeId(_id, version) {
-        assert.equal(version, "2.1.1");
+        assert.ok(
+          version && supportedOpenCodeVersion(version),
+          `Unexpected OpenCode version ${version}`,
+        );
       },
       async onQuestion() {
         throw new Error("Unexpected question in deterministic smoke test");
@@ -292,7 +298,7 @@ try {
     await assert.rejects(client.session.get({ sessionID: handle.nativeId }));
     await client.session.remove({ sessionID: formSession.id });
     console.log(
-      "OpenCode 2.1.1 native smoke passed (service, execution/continuation, attempt usage, forms, rejection/reply/cancel, catalog/history, fork/move/delete).",
+      "OpenCode 2 native smoke passed (service, execution/continuation, attempt usage, forms, rejection/reply/cancel, catalog/history, fork/move/delete).",
     );
   } finally {
     clearTimeout(timeout);

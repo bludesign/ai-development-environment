@@ -8,7 +8,7 @@ Prebuilt Next.js standalone server for the [AI Development Environment](https://
 npm install -g @ai-development-environment/server
 ```
 
-Requires Node.js 24 (`>=24.16.0 <25`).
+Requires Node.js 26 (`>=26.15.1 <27`).
 
 ## Run
 

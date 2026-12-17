@@ -5,7 +5,7 @@ await build({
   bundle: true,
   platform: "node",
   format: "esm",
-  target: "node24",
+  target: "node26",
   outfile: "dist/control-agent.js",
   banner: {
     js: `#!/usr/bin/env node

@@ -1,10 +1,10 @@
 # syntax=docker/dockerfile:1.7
 
-FROM --platform=$BUILDPLATFORM node:24.18.0-bookworm-slim AS builder
+FROM --platform=$BUILDPLATFORM node:26.15.1-bookworm-slim AS builder
 
 WORKDIR /app
 
-COPY package.json package-lock.json ./
+COPY package.json package-lock.json .npmrc ./
 COPY packages/agent-contract/package.json packages/agent-contract/package.json
 COPY packages/control-agent/package.json packages/control-agent/package.json
 
@@ -15,18 +15,18 @@ COPY packages/control-agent packages/control-agent
 
 RUN npm run agent:build
 
-FROM node:24.18.0-bookworm-slim AS runtime-dependencies
+FROM node:26.15.1-bookworm-slim AS runtime-dependencies
 
 WORKDIR /app
 
-COPY package.json package-lock.json ./
+COPY package.json package-lock.json .npmrc ./
 COPY packages/agent-contract/package.json packages/agent-contract/package.json
 COPY packages/control-agent/package.json packages/control-agent/package.json
 
 RUN --mount=type=cache,target=/root/.npm \
     npm ci --omit=dev --workspace @ai-development-environment/control-agent --include-workspace-root=false
 
-FROM node:24.18.0-bookworm-slim AS runner
+FROM node:26.15.1-bookworm-slim AS runner
 
 ARG VERSION=0.0.0
 
@@ -46,8 +46,8 @@ RUN --mount=type=cache,target=/root/.npm \
     apt-get update \
     && apt-get install --yes --no-install-recommends bash ca-certificates git openssh-client tini \
     && rm -rf /var/lib/apt/lists/* \
-    && npm install --global --no-audit --no-fund --allow-scripts=@opencode/cli@2.1.1 \
-      @opencode/cli@2.1.1
+    && npm install --global --min-release-age=2 --no-audit --no-fund --allow-scripts=@opencode/cli@2.5.1 \
+      @opencode/cli@2.5.1
 
 WORKDIR /app
 

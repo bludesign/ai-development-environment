@@ -227,14 +227,14 @@
       "label": "upgrade",
       "group": "build",
       "command": "npm run upgrade",
-      "detail": "Upgrade direct and transitive dependencies after the 48-hour release-age gate"
+      "detail": "Upgrade root and workspace dependencies after the 48-hour release delay"
     },
     {
       "type": "shell",
       "label": "upgrade-check",
       "group": "build",
       "command": "npm run upgrade:check",
-      "detail": "Show available dependency upgrades without modifying package.json"
+      "detail": "Check root and workspace packages, including releases within the 48-hour delay"
     },
     {
       "type": "shell",

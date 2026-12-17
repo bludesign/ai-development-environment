@@ -18,12 +18,12 @@ jobs:
     runs-on: arc-runner-set-macos
     steps:
       - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Node.js
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24.18.0
+          node-version: 26.15.1
           cache: npm
 
       - name: Set up SWC native cache
@@ -34,7 +34,7 @@ jobs:
           echo "SWC_NATIVE_BINDING_CACHE=$swc_cache" >> "$GITHUB_ENV"
 
       - name: Install Aikido safe chain
-        run: curl -fsSL https://github.com/AikidoSec/safe-chain/releases/latest/download/install-safe-chain.sh | sh -s -- --ci
+        run: curl -fsSL https://github.com/AikidoSec/safe-chain/releases/download/1.5.31/install-safe-chain.sh | sh -s -- --ci
 
       - name: Install dependencies
         run: npm ci
@@ -65,16 +65,16 @@ jobs:
     runs-on: arc-runner-set-macos
     steps:
       - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Node.js
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24.18.0
+          node-version: 26.15.1
           cache: npm
 
       - name: Install Aikido safe chain
-        run: curl -fsSL https://github.com/AikidoSec/safe-chain/releases/latest/download/install-safe-chain.sh | sh -s -- --ci
+        run: curl -fsSL https://github.com/AikidoSec/safe-chain/releases/download/1.5.31/install-safe-chain.sh | sh -s -- --ci
 
       - name: Install dependencies
         run: npm ci
@@ -99,12 +99,12 @@ jobs:
     runs-on: arc-runner-set-macos
     steps:
       - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Node.js
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24.18.0
+          node-version: 26.15.1
           cache: npm
 
       - name: Set up SWC native cache
@@ -115,7 +115,7 @@ jobs:
           echo "SWC_NATIVE_BINDING_CACHE=$swc_cache" >> "$GITHUB_ENV"
 
       - name: Install Aikido safe chain
-        run: curl -fsSL https://github.com/AikidoSec/safe-chain/releases/latest/download/install-safe-chain.sh | sh -s -- --ci
+        run: curl -fsSL https://github.com/AikidoSec/safe-chain/releases/download/1.5.31/install-safe-chain.sh | sh -s -- --ci
 
       - name: Install dependencies
         run: npm ci
@@ -129,7 +129,7 @@ jobs:
       - name: Verify npm package native staging
         run: |
           node scripts/prepare-npm-server-package.mjs --version 0.0.0-ci
-          if find .npm-staging/server -name '*.node' -print -quit | grep -q .; then
+          if [[ -n "$(find .npm-staging/server -name '*.node' -print -quit)" ]]; then
             echo "Published standalone staging contains a native binary" >&2
             exit 1
           fi
