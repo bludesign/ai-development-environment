@@ -5,7 +5,10 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { PrismaClient } from "@/generated/prisma/client";
 
 import { queryActionCenterIndex } from "./action-center-index";
-import type { ActionCenterRequests } from "./action-center-requests";
+import {
+  actionCenterRequestId,
+  type ActionCenterRequests,
+} from "./action-center-requests";
 import { ActionCenterService } from "./action-center.service";
 
 const getPrismaClient = vi.hoisted(() => vi.fn());
@@ -750,6 +753,117 @@ describe("request visibility in the mixed index", () => {
   afterEach(async () => {
     await prisma.$disconnect();
   });
+
+  describe("Bulk Merge request membership", () => {
+    const gitlab = "https://gitlab.example:1";
+    function center(warnings: string[] = []) {
+      return new ActionCenterService({
+        currentAccountKey: (provider: string) =>
+          provider === "GITHUB" ? "alice" : gitlab,
+        getWarnings: () => warnings,
+      } as unknown as ActionCenterRequests);
+    }
+
+    beforeEach(async () => {
+      getPrismaClient.mockResolvedValue(prisma);
+      await prisma.$executeRawUnsafe(
+        `UPDATE ActionCenterRequest
+         SET resourceKind = 'MERGE_REQUEST', provider = 'GITLAB', accountKey = ?
+         WHERE id = 'review'`,
+        gitlab,
+      );
+      await prisma.$executeRawUnsafe(
+        `UPDATE ActionCenterRequest SET payloadJson = json_set(payloadJson,
+           '$.request.provider', provider, '$.request.branch', id,
+           '$.request.canMerge', json('true'))`,
+      );
+    });
+
+    test("includes Mine and review requests once across all full pages with the configured age cutoff", async () => {
+      const service = center();
+      const branches = async () =>
+        (await service.bulkMergeRequests())
+          .map((request) => request.branch)
+          .sort();
+      expect(await branches()).toEqual(["both", "mine", "review"]);
+      await prisma.$executeRawUnsafe(
+        `INSERT INTO ActionCenterSettings
+           (id, maximumRequestAgeDays, showMyRequestsInSidebar, showReviewRequestsInSidebar)
+         VALUES ('default', 0, 0, 0)`,
+      );
+      expect(await branches()).toEqual(["both", "mine", "old", "review"]);
+      await prisma.$executeRawUnsafe(
+        `UPDATE ActionCenterSettings SET maximumRequestAgeDays = 7`,
+      );
+      const extra = Array.from({ length: 201 }, (_, i) => `feature-${i}`);
+      await prisma.actionCenterRequest.createMany({
+        data: extra.map((branch) => ({
+          id: branch,
+          provider: "GITHUB",
+          accountKey: "alice",
+          resourceKind: "PULL_REQUEST",
+          reason: "READY_TO_MERGE",
+          isMine: true,
+          requiresMyApproval: false,
+          payloadJson: JSON.stringify({
+            request: { provider: "GITHUB", branch },
+          }),
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        })),
+      });
+      expect(await branches()).toEqual(
+        ["both", "mine", "review", ...extra].sort(),
+      );
+    });
+
+    test("waits for the connected account before looking up a pending batch row after restart", async () => {
+      await prisma.actionCenterRequest.update({
+        where: { id: "mine" },
+        data: { id: actionCenterRequestId("GITHUB", "alice", "PR_1") },
+      });
+      let account: string | undefined;
+      const service = new ActionCenterService({
+        currentAccountKey: () => account,
+        refresh: async () => {
+          account = "alice";
+        },
+        getWarnings: () => [],
+      } as unknown as ActionCenterRequests);
+      await expect(
+        service.bulkMergeRequests({ provider: "GITHUB", id: "PR_1" }),
+      ).resolves.toMatchObject([{ branch: "mine" }]);
+      await expect(
+        service.bulkMergeRequests({ provider: "GITHUB", id: "PR_2" }),
+      ).resolves.toEqual([]);
+    });
+
+    test("excludes stale accounts and blocks only the provider with incomplete discovery", async () => {
+      await prisma.actionCenterRequest.update({
+        where: { id: "both" },
+        data: { accountKey: "previous-login" },
+      });
+      const service = center(["GITHUB: Discovery incomplete"]);
+      const requests = await service.bulkMergeRequests();
+      expect(requests).toHaveLength(2);
+      expect(
+        requests.find((request) => request.provider === "GITHUB"),
+      ).toMatchObject({
+        branch: "mine",
+        canMerge: false,
+        mergeBlockedReason: expect.stringContaining(
+          "Provider refresh is incomplete",
+        ),
+      });
+      expect(
+        requests.find((request) => request.provider === "GITLAB"),
+      ).toMatchObject({
+        branch: "review",
+        canMerge: true,
+      });
+    });
+  });
+
   test("keeps request cards, counts and sidebar visibility on the same snapshot during a push", async () => {
     await prisma.actionCenterRequest.deleteMany({
       where: { id: { not: "mine" } },

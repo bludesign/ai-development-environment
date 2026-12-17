@@ -34,6 +34,47 @@ const FAILED_REQUEST_PIPELINE_SQL = `
   IN (${FAILED_REQUEST_PIPELINE_STATUSES.map((status) => `'${status}'`).join(", ")})
 `;
 
+const VISIBILITY_SETTINGS_SQL = `
+  visibility_settings AS (
+    SELECT
+      params.nowJulianDay, params.isSidebar,
+      COALESCE(settings.maximumRequestAgeDays, 30) AS ageDays,
+      COALESCE(settings.showMyRequestsInSidebar, 1) AS showMine,
+      COALESCE(settings.showReviewRequestsInSidebar, 1) AS showReviews,
+      COALESCE(settings.hideUnapprovedRequestsInSidebar, 1) AS hideUnapproved,
+      COALESCE(settings.hideRunningPipelineRequestsInSidebar, 1) AS hideRunning,
+      COALESCE(settings.showDirtyWorktreesInActionCenter, 0) AS showDirtyWorktrees,
+      COALESCE(settings.showDirtyWorktreesInSidebar, 1) AS showDirtyWorktreesInSidebar
+    FROM (SELECT julianday(?) AS nowJulianDay, ? AS isSidebar) AS params
+    LEFT JOIN ActionCenterSettings AS settings ON settings.id = 'default'
+  )
+`;
+
+const FULL_REQUESTS_SQL = `
+    FROM ActionCenterRequest AS request CROSS JOIN visibility_settings AS settings
+    WHERE (request.isMine = 1 OR request.requiresMyApproval = 1)
+      AND (settings.ageDays = 0 OR julianday(request.createdAt) >= settings.nowJulianDay - settings.ageDays)
+`;
+
+/** Read all request pages in one snapshot without hydrating the mixed queue. */
+export function queryFullActionCenterRequests(
+  prisma: Pick<PrismaClient, "$queryRawUnsafe">,
+  id?: string,
+) {
+  return prisma.$queryRawUnsafe<
+    Array<{ provider: string; accountKey: string; payloadJson: string }>
+  >(
+    `WITH ${VISIBILITY_SETTINGS_SQL}
+     SELECT request.provider, request.accountKey, request.payloadJson
+     ${FULL_REQUESTS_SQL}
+       AND request.resourceKind IN ('PULL_REQUEST', 'MERGE_REQUEST')
+       ${id ? "AND request.id = ?" : ""}`,
+    new Date().toISOString(),
+    0,
+    ...(id ? [id] : []),
+  );
+}
+
 const CANDIDATES_SQL = `
   WITH agent_candidates AS (
     SELECT
@@ -166,19 +207,7 @@ const CANDIDATES_SQL = `
         WHERE deployment.buildId = build.id
       )
   ),
-  visibility_settings AS (
-    SELECT
-      params.nowJulianDay, params.isSidebar,
-      COALESCE(settings.maximumRequestAgeDays, 30) AS ageDays,
-      COALESCE(settings.showMyRequestsInSidebar, 1) AS showMine,
-      COALESCE(settings.showReviewRequestsInSidebar, 1) AS showReviews,
-      COALESCE(settings.hideUnapprovedRequestsInSidebar, 1) AS hideUnapproved,
-      COALESCE(settings.hideRunningPipelineRequestsInSidebar, 1) AS hideRunning,
-      COALESCE(settings.showDirtyWorktreesInActionCenter, 0) AS showDirtyWorktrees,
-      COALESCE(settings.showDirtyWorktreesInSidebar, 1) AS showDirtyWorktreesInSidebar
-    FROM (SELECT julianday(?) AS nowJulianDay, ? AS isSidebar) AS params
-    LEFT JOIN ActionCenterSettings AS settings ON settings.id = 'default'
-  ),
+  ${VISIBILITY_SETTINGS_SQL},
   dirty_worktree_candidates AS (
     SELECT
       'WORKTREE' AS resourceKind,
@@ -213,9 +242,7 @@ const CANDIDATES_SQL = `
     SELECT request.resourceKind, request.id AS resourceId, request.resourceKind || ':' || request.id AS key,
       CASE WHEN ${FAILED_REQUEST_PIPELINE_SQL} THEN 'FAILED' ELSE request.reason END AS reason,
       strftime('%Y-%m-%dT%H:%M:%fZ', request.updatedAt) AS updatedAt, NULL AS failureFingerprint
-    FROM ActionCenterRequest AS request CROSS JOIN visibility_settings AS settings
-    WHERE (request.isMine = 1 OR request.requiresMyApproval = 1)
-      AND (settings.ageDays = 0 OR julianday(request.createdAt) >= settings.nowJulianDay - settings.ageDays)
+    ${FULL_REQUESTS_SQL}
       AND (CASE WHEN settings.isSidebar = 0 THEN 1 ELSE
         ((settings.showMine = 1 AND request.isMine = 1) OR (settings.showReviews = 1 AND request.requiresMyApproval = 1))
         AND (

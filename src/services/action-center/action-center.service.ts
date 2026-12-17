@@ -1,6 +1,7 @@
 import "server-only";
 
 import {
+  actionCenterRequestId,
   actionCenterSettings,
   requestReason,
   type ActionCenterRequests,
@@ -23,6 +24,7 @@ import { getSessionValue } from "@/lib/workflows/session";
 
 import {
   queryActionCenterIndex,
+  queryFullActionCenterRequests,
   type ActionCenterIndexCursor,
   type ActionCenterIndexRow,
 } from "./action-center-index";
@@ -351,6 +353,54 @@ export class ActionCenterService {
       : true;
   }
 
+  private applyProviderWarning(request: ActionCenterRequestView) {
+    if (
+      this.requests
+        ?.getWarnings()
+        .some((warning) => warning.startsWith(request.provider))
+    ) {
+      request.canMerge = false;
+      request.mergeBlockedReason =
+        "Provider refresh is incomplete. Open the request to recheck readiness.";
+    }
+  }
+
+  async bulkMergeRequests(only?: {
+    provider: ActionCenterRequestView["provider"];
+    id: string;
+  }): Promise<ActionCenterRequestView[]> {
+    if (!this.requests) return [];
+    let id: string | undefined;
+    if (only) {
+      // A retained batch may resume before the first account scan on startup.
+      if (this.requests.currentAccountKey(only.provider) === undefined)
+        await this.requests.refresh([only.provider]);
+      const account = this.requests.currentAccountKey(only.provider);
+      if (!account) return [];
+      id = actionCenterRequestId(only.provider, account, only.id);
+    }
+    const records = await queryFullActionCenterRequests(
+      await getPrismaClient(),
+      id,
+    );
+    const requests: ActionCenterRequestView[] = [];
+    for (const { provider, accountKey, payloadJson } of records) {
+      // The connection may have changed while the saved queue was being read.
+      if (
+        (provider !== "GITHUB" && provider !== "GITLAB") ||
+        this.requests.currentAccountKey(provider) !== accountKey
+      )
+        continue;
+      const { request } = JSON.parse(payloadJson) as {
+        request: ActionCenterRequestView;
+      };
+      if (request.provider !== provider) continue;
+      this.applyProviderWarning(request);
+      requests.push(request);
+    }
+    return requests;
+  }
+
   async list(
     input: {
       first?: number | null;
@@ -551,15 +601,7 @@ export class ActionCenterService {
           (request.provider === "GITHUB" || request.failingPipelines.length > 0)
             ? worktree.codebase.repositoryId
             : null;
-        if (
-          this.requests
-            ?.getWarnings()
-            .some((warning) => warning.startsWith(request.provider))
-        ) {
-          request.canMerge = false;
-          request.mergeBlockedReason =
-            "Provider refresh is incomplete. Open the request to recheck readiness.";
-        }
+        this.applyProviderWarning(request);
         const href =
           request.provider === "GITHUB"
             ? `/github/pull-requests/${request.repositoryName.split("/").map(encodeURIComponent).join("/")}/${request.number}`

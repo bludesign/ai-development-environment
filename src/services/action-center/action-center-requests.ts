@@ -29,7 +29,22 @@ import type { NotificationsService } from "@/services/notifications";
 import type { WorktreesService } from "@/services/worktrees";
 import type { FailingPipeline } from "@/services/worktrees/pipeline-repair";
 
-import { FAILED_REQUEST_PIPELINE_STATUSES } from "./request-pipeline-status";
+import {
+  FAILED_REQUEST_PIPELINE_STATUSES,
+  requestStatusBlocker,
+} from "./request-pipeline-status";
+
+export function actionCenterRequestId(
+  provider: string,
+  accountKey: string,
+  id: string,
+) {
+  const account = createHash("sha256")
+    .update(accountKey)
+    .digest("hex")
+    .slice(0, 16);
+  return `${provider}:${account}:${id}`;
+}
 
 export type ActionCenterRequestView = {
   codebaseRepositoryId?: string | null;
@@ -62,14 +77,7 @@ export function actionCenterMergeReady(
   approval: string,
   draft = false,
 ): boolean {
-  return (
-    canMerge &&
-    !draft &&
-    ["SUCCESS", "NONE", "SKIPPED", "NEUTRAL"].includes(
-      pipeline.toUpperCase(),
-    ) &&
-    ["APPROVED", "NONE", "NOT_REQUIRED"].includes(approval.toUpperCase())
-  );
+  return canMerge && !draft && !requestStatusBlocker(pipeline, approval);
 }
 
 export function requestReason(request: ActionCenterRequestView) {
@@ -733,9 +741,8 @@ export class ActionCenterRequests {
     );
     // A partial scan may update known rows but must never remove unseen requests.
     if (complete) {
-      const ids = [...candidates.keys()].map(
-        (id) =>
-          `${provider}:${createHash("sha256").update(accountKey).digest("hex").slice(0, 16)}:${id}`,
+      const ids = [...candidates.keys()].map((id) =>
+        actionCenterRequestId(provider, accountKey, id),
       );
       await prisma.actionCenterRequest.deleteMany({
         where: { provider, accountKey, id: { notIn: ids } },
@@ -756,7 +763,7 @@ export class ActionCenterRequests {
     const notification = await prisma.$transaction(async (transaction) => {
       const resourceKind =
         provider === "GITHUB" ? "PULL_REQUEST" : "MERGE_REQUEST";
-      const id = `${provider}:${createHash("sha256").update(accountKey).digest("hex").slice(0, 16)}:${input.id}`;
+      const id = actionCenterRequestId(provider, accountKey, input.id);
       const row = await transaction.actionCenterRequest.findUnique({
         where: { id },
       });

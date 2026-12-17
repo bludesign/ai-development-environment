@@ -344,20 +344,23 @@ export function ActionCenterProvider({ children }: { children: ReactNode }) {
     };
   }, [apply, patch]);
 
-  const refreshRequests = useCallback(
-    async (surface: ActionCenterSurfaceName, forcePullRequests = false) => {
-      try {
-        await controlPlaneRequest(
-          "mutation RefreshActionCenter($forcePullRequests: Boolean!) { refreshActionCenter(forcePullRequests: $forcePullRequests) }",
-          { forcePullRequests },
-        );
-        await refresh();
-      } catch (value) {
-        patch(surface, { error: errorMessage(value) });
-      }
-    },
-    [patch, refresh],
-  );
+  // Queue updates must not restart consumers' polling effects.
+  const refreshRequests = useMemo(() => {
+    const forSurface =
+      (surface: ActionCenterSurfaceName) =>
+      async (forcePullRequests = false) => {
+        try {
+          await controlPlaneRequest(
+            "mutation RefreshActionCenter($forcePullRequests: Boolean!) { refreshActionCenter(forcePullRequests: $forcePullRequests) }",
+            { forcePullRequests },
+          );
+          await refresh();
+        } catch (value) {
+          patch(surface, { error: errorMessage(value) });
+        }
+      };
+    return { FULL: forSurface("FULL"), SIDEBAR: forSurface("SIDEBAR") };
+  }, [patch, refresh]);
 
   const loadMore = useCallback(
     async (surface: ActionCenterSurfaceName) => {
@@ -460,8 +463,7 @@ export function ActionCenterProvider({ children }: { children: ReactNode }) {
       ...view,
       hasMore: Boolean(nextCursor),
       refresh,
-      refreshRequests: (forcePullRequests) =>
-        refreshRequests(surface, forcePullRequests),
+      refreshRequests: refreshRequests[surface],
       loadMore: () => loadMore(surface),
       answerQuestion: (item, batch, answers) =>
         answerQuestion(surface, item, batch, answers),

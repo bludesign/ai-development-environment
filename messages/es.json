@@ -4142,6 +4142,8 @@
     "bulkMerge": {
       "button": "Fusión masiva",
       "description": "Selecciona solicitudes listas para fusionar y revisa la configuración de cada árbol de trabajo.",
+      "actionCenterDescription": "Selecciona solicitudes listas para fusionar de todas las páginas del Centro de acciones. Revisa la configuración de cada árbol de trabajo vinculado.",
+      "actionCenterEmpty": "No hay solicitudes de extracción ni de fusión vinculadas a árboles de trabajo en el Centro de acciones.",
       "selection": "Árboles de trabajo",
       "empty": "No hay árboles de trabajo con solicitudes abiertas en este ámbito.",
       "selectAll": "Seleccionar todas las listas",

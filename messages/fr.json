@@ -4142,6 +4142,8 @@
     "bulkMerge": {
       "button": "Fusion groupée",
       "description": "Sélectionnez les demandes prêtes à fusionner, puis vérifiez les paramètres de chaque espace de travail.",
+      "actionCenterDescription": "Sélectionnez les demandes prêtes à fusionner sur l’ensemble des pages du Centre d’actions. Vérifiez les paramètres de chaque espace de travail associé.",
+      "actionCenterEmpty": "Aucune pull request ni demande de fusion du Centre d’actions n’est associée à un espace de travail.",
       "selection": "Espaces de travail",
       "empty": "Aucun espace de travail ne comporte de demande de fusion ouverte dans ce périmètre.",
       "selectAll": "Tout sélectionner parmi les demandes prêtes",

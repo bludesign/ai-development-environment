@@ -4142,6 +4142,8 @@
     "bulkMerge": {
       "button": "Massen-Zusammenführung",
       "description": "Wähle bereite Pull- und Merge-Requests aus und prüfe die Einstellungen für jeden Worktree.",
+      "actionCenterDescription": "Wähle bereite Pull- und Merge-Requests von allen Seiten des Aktionszentrums aus. Prüfe die Einstellungen für jeden verknüpften Worktree.",
+      "actionCenterEmpty": "Im Aktionszentrum sind keine Pull- oder Merge-Requests mit Worktrees verknüpft.",
       "selection": "Worktrees",
       "empty": "In diesem Bereich gibt es keine Worktrees mit offenen Merge-Anfragen.",
       "selectAll": "Alle bereiten auswählen",

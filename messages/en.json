@@ -4142,6 +4142,8 @@
     "bulkMerge": {
       "button": "Bulk Merge",
       "description": "Select ready pull requests and merge requests, then review the settings for each checkout.",
+      "actionCenterDescription": "Select ready pull requests and merge requests from all Action Center pages. Review the settings for each linked worktree.",
+      "actionCenterEmpty": "No pull requests or merge requests in Action Center have linked worktrees.",
       "selection": "Worktrees",
       "empty": "No worktrees have open merge requests in this scope.",
       "selectAll": "Select all ready",

@@ -116,8 +116,11 @@ const candidates = [
   },
 ];
 
-for (const appId of [null, ids.apps.customerPortal]) {
-  test(`Bulk Merge reviews settings and restores results on ${appId ? "app" : "global"} Worktrees`, async ({
+for (const view of ["global Worktrees", "app Worktrees", "Action Center"]) {
+  const appId = view === "app Worktrees" ? ids.apps.customerPortal : null;
+  const actionCenter = view === "Action Center";
+  const surface = actionCenter ? "ACTION_CENTER" : "WORKTREES";
+  test(`Bulk Merge reviews settings and restores results on ${view}`, async ({
     page,
     isMobile,
   }, info) => {
@@ -147,6 +150,7 @@ for (const appId of [null, ids.apps.customerPortal]) {
         : candidates;
     const batch = () => ({
       id: "bulk-merge-batch",
+      surface,
       appId,
       agentId: null,
       status: complete ? "COMPLETED" : "ACTIVE",
@@ -177,7 +181,7 @@ for (const appId of [null, ids.apps.customerPortal]) {
       const { query, variables } = route.request().postDataJSON();
       const respond = (data: object) => route.fulfill({ json: { data } });
       if (query?.includes("query WorktreeMergeCandidates")) {
-        expect(variables.appId ?? null).toBe(appId);
+        expect(variables).toMatchObject({ surface, appId, agentId: null });
         return respond({
           worktreeMergeCandidates: submitted
             ? [candidates[2]]
@@ -185,7 +189,7 @@ for (const appId of [null, ids.apps.customerPortal]) {
         });
       }
       if (query?.includes("query WorktreeMergeBatches")) {
-        expect(variables.appId ?? null).toBe(appId);
+        expect(variables).toMatchObject({ surface, appId, agentId: null });
         return respond({ worktreeMergeBatches: submitted ? [batch()] : [] });
       }
       if (query?.includes("query WorktreeMergeBatch(")) {
@@ -193,7 +197,9 @@ for (const appId of [null, ids.apps.customerPortal]) {
       }
       if (query?.includes("mutation StartWorktreeMergeBatch")) {
         expect(variables.input).toMatchObject({
+          surface,
           appId,
+          agentId: null,
           items: [
             {
               worktreeId: accountSearch.worktreeId,
@@ -223,10 +229,17 @@ for (const appId of [null, ids.apps.customerPortal]) {
     });
 
     await page.goto(
-      appId
-        ? `/en/dashboard/apps/${appId}?view=worktrees`
-        : "/en/dashboard/worktrees",
+      actionCenter
+        ? "/en/dashboard/action-center"
+        : appId
+          ? `/en/dashboard/apps/${appId}?view=worktrees`
+          : "/en/dashboard/worktrees",
     );
+    if (actionCenter) {
+      await expect(
+        page.getByRole("button", { name: "Refresh Pull Requests" }),
+      ).toBeVisible();
+    }
     if (appId) {
       await page
         .getByRole("searchbox", { name: "Search worktrees" })
@@ -276,7 +289,7 @@ for (const appId of [null, ids.apps.customerPortal]) {
       await mkdir(`screenshots/${info.project.name}`, { recursive: true });
       await page.mouse.move(2, 2);
       await page.screenshot({
-        path: `screenshots/${info.project.name}/worktree-bulk-merge.png`,
+        path: `screenshots/${info.project.name}/${actionCenter ? "action-center" : "worktree"}-bulk-merge.png`,
         animations: "disabled",
       });
     }
@@ -291,7 +304,7 @@ for (const appId of [null, ids.apps.customerPortal]) {
     await expect(dialog).toBeHidden();
     const status = page.getByRole("region", { name: "Bulk Merge running" });
     await expect(status.getByText("0 of 2 requests processed")).toBeVisible();
-    if (!appId) {
+    if (view === "global Worktrees") {
       await page.mouse.move(2, 2);
       await page.screenshot({
         path: `screenshots/${info.project.name}/worktree-bulk-merge-background.png`,
@@ -323,7 +336,7 @@ for (const appId of [null, ids.apps.customerPortal]) {
     await expect(
       dialog.getByText("Required checks are still running."),
     ).toBeVisible();
-    if (!appId) {
+    if (view === "global Worktrees") {
       await page.mouse.move(2, 2);
       await dialog
         .getByRole("button", { name: "Close", exact: true })

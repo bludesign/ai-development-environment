@@ -199,6 +199,10 @@ beforeEach(() => {
   } as never);
   request.mockImplementation(async (query) => {
     const operation = String(query);
+    if (operation.includes("query WorktreeMergeBatches"))
+      return { worktreeMergeBatches: [] } as never;
+    if (operation.includes("query WorktreeMergeCandidates"))
+      return { worktreeMergeCandidates: [] } as never;
     if (operation.includes("query ActionCenter")) {
       return both(
         dismissedUnrun
@@ -245,6 +249,33 @@ function renderPage() {
 }
 
 describe("ActionCenterPage", () => {
+  test("opens the full queue's Bulk Merge dialog even with no requests on the current page", async () => {
+    renderPage();
+    await screen.findByRole("link", { name: "Plan #4" });
+    const merge = screen.getByRole("button", { name: "Bulk Merge" });
+    expect(merge.nextElementSibling).toBe(
+      screen.getByRole("button", { name: "Refresh Pull Requests" }),
+    );
+    expect(
+      request.mock.calls.some(([query]) =>
+        query.includes("WorktreeMergeCandidates"),
+      ),
+    ).toBe(false);
+    fireEvent.click(merge);
+    const dialog = within(screen.getByRole("dialog", { name: "Bulk Merge" }));
+    expect(dialog.getByText(/from all Action Center pages/)).toBeDefined();
+    await dialog.findByText(
+      /No pull requests or merge requests in Action Center/,
+    );
+    for (const name of ["worktreeMergeBatches", "worktreeMergeCandidates"]) {
+      expect(request).toHaveBeenCalledWith(
+        expect.stringContaining(`${name}(surface: $surface`),
+        { surface: "ACTION_CENTER", appId: null, agentId: null },
+        expect.anything(),
+      );
+    }
+  });
+
   test("renders prioritized items with resource and worktree links", async () => {
     renderPage();
 
@@ -399,6 +430,10 @@ describe("MiniActionCenter", () => {
     );
 
     expect(await screen.findByText("Approach")).toBeDefined();
+    expect(screen.queryByRole("button", { name: "Bulk Merge" })).toBeNull();
+    expect(
+      request.mock.calls.some(([query]) => query.includes("WorktreeMerge")),
+    ).toBe(false);
     expect(screen.getByText("Queued · Waiting for worktree")).toBeDefined();
     expect(screen.queryByRole("radio", { name: "Recommended" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Submit answer" })).toBeNull();
@@ -600,7 +635,11 @@ describe("Action Center worktrees", () => {
       const displayed = title.closest('[data-slot="card"]')!;
       expect(displayed.className).toContain("bg-blue-500/10");
       expect(badgeLabels(displayed)).toEqual(badges);
-      expect(request.mock.calls[0]?.[0]).toContain("secondaryReason");
+      expect(
+        request.mock.calls.find(([query]) =>
+          query.includes("query ActionCenter("),
+        )?.[0],
+      ).toContain("secondaryReason");
       expect(
         attention.getByText("Studio Mac · projects/feature-aide"),
       ).toBeDefined();

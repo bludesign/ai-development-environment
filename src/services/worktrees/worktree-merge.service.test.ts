@@ -15,6 +15,7 @@ import {
   vi,
 } from "vitest";
 import { PrismaClient } from "@/generated/prisma/client";
+import type { ActionCenterRequestView } from "@/services/action-center/action-center-requests";
 import type { GitHubService } from "@/services/github";
 import type { GitLabService } from "@/services/gitlab";
 import type { GitLabMergeService } from "@/services/gitlab/gitlab-merge.service";
@@ -26,7 +27,34 @@ vi.mock("@/data/prisma-client", () => mock);
 import { WorktreeMergeService } from "./worktree-merge.service";
 
 const HEAD = "a".repeat(40);
+const bulkMergeRequests = vi.fn<() => Promise<ActionCenterRequestView[]>>();
 const GITLAB = "https://gitlab.example.test";
+const actionCenter = { surface: "ACTION_CENTER" } as const;
+const githubCard: ActionCenterRequestView = {
+  provider: "GITHUB",
+  repositoryId: "repo",
+  repositoryName: "Team/Repo",
+  number: 1,
+  branch: "feature/first",
+  headSha: HEAD,
+  url: "https://github.com/team/repo/pull/1",
+  draft: false,
+  pipelineStatus: "SUCCESS",
+  pipelineUrl: null,
+  approvalStatus: "APPROVED",
+  isMine: true,
+  requiresMyApproval: false,
+  canMerge: true,
+  mergeBlockedReason: null,
+};
+const gitlabCard: ActionCenterRequestView = {
+  ...githubCard,
+  provider: "GITLAB",
+  repositoryId: "42",
+  number: 7,
+  branch: "feature/gitlab",
+  url: `${GITLAB}/team/repo/-/merge_requests/7`,
+};
 const github = { pullRequestAutomationState: vi.fn() };
 const gitlab = {
   getSettings: vi.fn(),
@@ -55,6 +83,7 @@ function service() {
     gitlab as unknown as GitLabService,
     githubMerges as unknown as WorktreeAutomationService,
     gitlabMerges as unknown as GitLabMergeService,
+    { bulkMergeRequests },
   );
 }
 
@@ -115,6 +144,7 @@ afterEach(async () => {
 
 beforeEach(async () => {
   vi.resetAllMocks();
+  bulkMergeRequests.mockResolvedValue([githubCard, gitlabCard]);
   const path = join(directory, `test-${++databaseCount}.db`);
   await copyFile(template, path);
   prisma = new PrismaClient({
@@ -257,6 +287,177 @@ beforeEach(async () => {
     postMergeError: "Jira follow-up could not be scheduled",
   });
   gitlabMerges.bulkMergeFollowUp.mockResolvedValue(null);
+});
+
+test("matches Action Center requests across agents before checking readiness and excludes unrelated checkouts", async () => {
+  const merge = service();
+  const rows = await merge.candidates(actionCenter);
+  expect(rows.map((row) => row.worktreeId).sort()).toEqual([
+    "duplicate",
+    "first",
+    "gitlab",
+  ]);
+  expect(rows.every((row) => row.blockedReason === null)).toBe(true);
+  expect(githubMerges.pullRequestMergeOptions).toHaveBeenCalledTimes(2);
+  expect(gitlabMerges.options).toHaveBeenCalledOnce();
+
+  await prisma.worktree.update({
+    where: { id: "first" },
+    data: { missingAt: new Date() },
+  });
+  bulkMergeRequests.mockResolvedValue([
+    {
+      ...githubCard,
+      canMerge: false,
+      mergeBlockedReason: "Required checks are pending.",
+    },
+    { ...gitlabCard, draft: true, canMerge: false },
+  ]);
+  expect(await merge.candidates(actionCenter)).toMatchObject([
+    { worktreeId: "duplicate", blockedReason: "Required checks are pending." },
+    { worktreeId: "gitlab", blockedReason: expect.stringContaining("Draft") },
+  ]);
+  expect(githubMerges.pullRequestMergeOptions).toHaveBeenCalledTimes(2);
+  expect(gitlabMerges.options).toHaveBeenCalledOnce();
+  expect(
+    (await merge.candidates({})).map((row) => row.worktreeId).sort(),
+  ).toEqual(["duplicate", "gitlab", "second"]);
+});
+
+test("requires current queue membership and a matching branch, repository and GitLab instance", async () => {
+  const merge = service();
+  await merge.candidates(actionCenter);
+  bulkMergeRequests.mockResolvedValue([
+    { ...githubCard, repositoryId: "unrelated" },
+    { ...gitlabCard, url: "https://other.test/team/repo/-/merge_requests/7" },
+  ]);
+  expect(await merge.candidates(actionCenter)).toEqual([]);
+  bulkMergeRequests.mockResolvedValue([
+    { ...githubCard, branch: "new-source" },
+  ]);
+  expect(await merge.candidates(actionCenter)).toEqual([]);
+  await expect(
+    merge.start({
+      ...actionCenter,
+      requestId: "removed",
+      items: [gitlabItem],
+    }),
+  ).rejects.toThrow("no longer in Action Center");
+  expect(await merge.batches(actionCenter)).toEqual([]);
+  await expect(
+    merge.candidates({ ...actionCenter, appId: "app" }),
+  ).rejects.toThrow("all apps and agents");
+  await expect(
+    merge.batches({ ...actionCenter, agentId: "agent" }),
+  ).rejects.toThrow("all apps and agents");
+});
+
+test("blocks changed heads during review and skips stale or newly blocked rows at submission", async () => {
+  const merge = service();
+  bulkMergeRequests.mockResolvedValue([
+    { ...githubCard, headSha: "b".repeat(40) },
+    {
+      ...gitlabCard,
+      canMerge: false,
+      mergeBlockedReason: "Discovery incomplete",
+    },
+  ]);
+  const rows = await merge.candidates(actionCenter);
+  expect(
+    rows.find((row) => row.worktreeId === "first")?.blockedReason,
+  ).toContain("source commit changed");
+  const result = await merge.start({
+    ...actionCenter,
+    requestId: "changed",
+    items: [githubItem("first", 1), gitlabItem],
+  });
+  expect(result).toMatchObject({
+    status: "COMPLETED",
+    items: [
+      {
+        status: "SKIPPED",
+        error: expect.stringContaining("source commit changed"),
+      },
+      { status: "SKIPPED", error: "Discovery incomplete" },
+    ],
+  });
+  await merge.reconcile();
+  expect(githubMerges.mergePullRequest).not.toHaveBeenCalled();
+  expect(gitlabMerges.submit).not.toHaveBeenCalled();
+});
+
+test("rechecks Action Center before dispatching each pending merge", async () => {
+  const merge = service();
+  const batch = await merge.start({
+    ...actionCenter,
+    requestId: "eligibility-changed",
+    items: [githubItem("first", 1), gitlabItem],
+  });
+  bulkMergeRequests.mockResolvedValue([
+    {
+      ...githubCard,
+      canMerge: false,
+      pipelineStatus: "FAILED",
+    },
+  ]);
+  await merge.reconcile();
+  expect(bulkMergeRequests).toHaveBeenCalledWith({
+    provider: "GITHUB",
+    id: "PR_1",
+  });
+  expect(bulkMergeRequests).toHaveBeenCalledWith({
+    provider: "GITLAB",
+    id: "42:7",
+  });
+  expect(await merge.batch(batch.id)).toMatchObject({
+    items: [
+      { status: "SKIPPED", error: "The pipeline failed." },
+      {
+        status: "SKIPPED",
+        error: expect.stringContaining("no longer in Action Center"),
+      },
+    ],
+  });
+  expect(githubMerges.mergePullRequest).not.toHaveBeenCalled();
+  expect(gitlabMerges.submit).not.toHaveBeenCalled();
+});
+
+test("keeps Action Center history separate after restart while reserving requests across surfaces", async () => {
+  const merge = service();
+  const input = {
+    ...actionCenter,
+    requestId: "action-center",
+    items: [githubItem("first", 1), gitlabItem],
+  };
+  const actionBatch = await merge.start(input);
+  await expect(merge.start({ ...input, surface: "WORKTREES" })).rejects.toThrow(
+    "different Bulk Merge",
+  );
+  expect(await merge.batches({})).toEqual([]);
+  const globalBatch = await merge.start({
+    requestId: "worktrees",
+    items: [githubItem("duplicate", 1), githubItem("second", 2)],
+  });
+  expect(globalBatch.items.map(({ status }) => status)).toEqual([
+    "SKIPPED",
+    "PENDING",
+  ]);
+  const restart = service();
+  expect(await restart.batches(actionCenter)).toEqual([actionBatch]);
+  expect(await restart.batches({ surface: "WORKTREES" })).toEqual([
+    globalBatch,
+  ]);
+  await restart.reconcile();
+  bulkMergeRequests.mockResolvedValue([]);
+  expect(await restart.batches(actionCenter)).toMatchObject([
+    { id: actionBatch.id, surface: "ACTION_CENTER", status: "COMPLETED" },
+  ]);
+  expect(await restart.batches({})).toMatchObject([
+    { id: globalBatch.id, surface: "WORKTREES", status: "COMPLETED" },
+  ]);
+  expect((await restart.start(input)).id).toBe(actionBatch.id);
+  expect(githubMerges.mergePullRequest).toHaveBeenCalledTimes(2);
+  expect(gitlabMerges.submit).toHaveBeenCalledOnce();
 });
 
 test("checks scope and persists one ordered, idempotent set of settings", async () => {

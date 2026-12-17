@@ -2730,6 +2730,7 @@ model WorktreeMergeBatch {
   id          String              @id
   requestId   String              @unique
   fingerprint String
+  surface     String              @default("WORKTREES")
   appId       String?
   agentId     String?
   status      String              @default("ACTIVE")
@@ -2739,7 +2740,7 @@ model WorktreeMergeBatch {
   items       WorktreeMergeItem[]
 
   @@index([status, createdAt])
-  @@index([appId, agentId, createdAt])
+  @@index([surface, appId, agentId, createdAt])
 }
 
 model WorktreeMergeItem {
