@@ -101,7 +101,7 @@ describe("SettingsPage", () => {
     });
 
     render(
-      <AppearanceProvider initialPureBlack={false}>
+      <AppearanceProvider userId="test-user" initialPureBlack={false}>
         <SettingsPage />
       </AppearanceProvider>,
     );
@@ -246,7 +246,7 @@ describe("SettingsPage", () => {
     });
 
     render(
-      <AppearanceProvider initialPureBlack={false}>
+      <AppearanceProvider userId="test-user" initialPureBlack={false}>
         <SettingsPage />
       </AppearanceProvider>,
     );
@@ -415,7 +415,7 @@ describe("SettingsPage", () => {
     });
 
     render(
-      <AppearanceProvider initialPureBlack={false}>
+      <AppearanceProvider userId="test-user" initialPureBlack={false}>
         <SettingsPage />
       </AppearanceProvider>,
     );

@@ -18,7 +18,7 @@ function setup(initialPureBlack = false) {
   const fetch = vi.fn<typeof window.fetch>();
   vi.stubGlobal("fetch", fetch);
   render(
-    <AppearanceProvider initialPureBlack={initialPureBlack}>
+    <AppearanceProvider userId="test-user" initialPureBlack={initialPureBlack}>
       <AppearanceSettingsCard />
     </AppearanceProvider>,
   );
@@ -35,6 +35,9 @@ test("uses the server preference, then refreshes from other devices on focus", a
   await waitFor(() =>
     expect(toggle.getAttribute("aria-checked")).toBe("false"),
   );
+  expect(
+    new Headers(fetch.mock.calls[0][1]?.headers).get("X-Expected-User-Id"),
+  ).toBe("test-user");
 });
 
 test("applies instantly, rolls back a failed write, and allows retry", async () => {
@@ -51,6 +54,9 @@ test("applies instantly, rolls back a failed write, and allows retry", async () 
       body: JSON.stringify({ pureBlack: true }),
     }),
   );
+  const headers = new Headers(fetch.mock.calls[0][1]?.headers);
+  expect(headers.get("X-Expected-User-Id")).toBe("test-user");
+  expect(headers.get("Content-Type")).toBe("application/json");
   pending.resolve(new Response(null, { status: 500 }));
   await screen.findByRole("alert");
   expect(toggle.getAttribute("aria-checked")).toBe("false");

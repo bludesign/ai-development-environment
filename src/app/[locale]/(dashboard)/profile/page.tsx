@@ -23,14 +23,14 @@ export default async function ProfilePage({
   return (
     <section className="space-y-6">
       <h1 className="text-2xl font-semibold tracking-tight">{t("title")}</h1>
-      <Card className="max-w-3xl">
+      <Card className="@container max-w-3xl">
         <CardHeader>
           <CardTitle>
             <h2>{t("accountDetails")}</h2>
           </CardTitle>
         </CardHeader>
-        <CardContent className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-          <div className="flex min-w-0 items-center gap-3">
+        <CardContent className="flex flex-col gap-4 @lg:flex-row @lg:items-center @lg:justify-between">
+          <div className="flex min-w-0 flex-col gap-3 @3xs:flex-row @3xs:items-center">
             <AccountAvatar user={user} large />
             <div className="min-w-0 wrap-anywhere">
               <p className="text-base font-semibold">{user.name}</p>

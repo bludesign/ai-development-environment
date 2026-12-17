@@ -9,6 +9,7 @@ import {
   type ReactNode,
 } from "react";
 
+import { expectedUserIdHeader, themeColors } from "@/lib/appearance";
 import { onPageVisible } from "@/lib/live-refresh";
 
 interface Appearance {
@@ -26,8 +27,21 @@ export function useAppearance() {
 
 const endpoint = "/api/preferences/appearance";
 
-async function requestAppearance(options: RequestInit): Promise<boolean> {
-  const response = await fetch(endpoint, { cache: "no-store", ...options });
+async function requestAppearance(
+  userId: string,
+  options: RequestInit,
+): Promise<boolean> {
+  const headers = new Headers(options.headers);
+  headers.set(expectedUserIdHeader, userId);
+  const response = await fetch(endpoint, {
+    cache: "no-store",
+    ...options,
+    headers,
+  });
+  if (response.status === 409 && !options.signal?.aborted) {
+    // Another tab changed accounts. Discard the old shell and its user-scoped caches.
+    window.location.reload();
+  }
   if (!response.ok) throw new Error("Appearance request failed");
   const data = await response.json();
   if (typeof data.pureBlack !== "boolean")
@@ -36,9 +50,11 @@ async function requestAppearance(options: RequestInit): Promise<boolean> {
 }
 
 export function AppearanceProvider({
+  userId,
   initialPureBlack,
   children,
 }: {
+  userId: string;
   initialPureBlack: boolean;
   children: ReactNode;
 }) {
@@ -53,7 +69,7 @@ export function AppearanceProvider({
       refresh.current?.abort();
       const controller = new AbortController();
       refresh.current = controller;
-      void requestAppearance({ signal: controller.signal })
+      void requestAppearance(userId, { signal: controller.signal })
         .then((value) => {
           if (!controller.signal.aborted) setPreference(value);
         })
@@ -65,20 +81,7 @@ export function AppearanceProvider({
       unsubscribe();
       refresh.current?.abort();
     };
-  }, [saving]);
-
-  useEffect(() => {
-    if (!pureBlack) return;
-    const meta = document.querySelector<HTMLMetaElement>(
-      'meta[name="theme-color"][media="(prefers-color-scheme: dark)"]',
-    );
-    if (!meta) return;
-    const original = meta.content;
-    meta.content = "#000000";
-    return () => {
-      meta.content = original;
-    };
-  }, [pureBlack]);
+  }, [saving, userId]);
 
   async function setPureBlack(enabled: boolean) {
     if (saving || enabled === pureBlack) return;
@@ -88,7 +91,7 @@ export function AppearanceProvider({
     setPreference(enabled);
     try {
       setPreference(
-        await requestAppearance({
+        await requestAppearance(userId, {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ pureBlack: enabled }),
@@ -106,6 +109,9 @@ export function AppearanceProvider({
     <AppearanceContext.Provider
       value={{ pureBlack, saving, saveFailed, setPureBlack }}
     >
+      {themeColors(pureBlack).map(({ media, color }) => (
+        <meta key={media} name="theme-color" media={media} content={color} />
+      ))}
       {children}
     </AppearanceContext.Provider>
   );

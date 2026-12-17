@@ -41,12 +41,15 @@ afterEach(async () => {
   await prisma.$disconnect();
 });
 
-function request(session: string, body?: unknown) {
+function request(session: string, body?: unknown, expectedUserId?: string) {
   return new Request(endpoint, {
     method: body ? "PATCH" : "GET",
     headers: {
       authorization: `Bearer ${session}`,
       "content-type": "application/json",
+      ...(expectedUserId !== undefined && {
+        "X-Expected-User-Id": expectedUserId,
+      }),
     },
     body: JSON.stringify(body),
   });
@@ -72,6 +75,30 @@ test("persists the preference across sessions only for its owner", async () => {
   expect(await prisma.appearancePreference.count()).toBe(1);
   await prisma.$executeRawUnsafe("DELETE FROM user WHERE id = 'one'");
   expect(await prisma.appearancePreference.count()).toBe(0);
+});
+
+test("accepts reads and writes for the account shown in the tab", async () => {
+  const write = await PATCH(request("one-desktop", { pureBlack: true }, "one"));
+  expect(write.status).toBe(200);
+  const read = await GET(request("one-phone", undefined, "one"));
+  expect(await read.json()).toEqual({ pureBlack: true });
+});
+
+test("rejects stale tabs before reading or changing either account", async () => {
+  await PATCH(request("one-desktop", { pureBlack: false }));
+  const read = await GET(request("two-desktop", undefined, "one"));
+  const write = await PATCH(request("two-desktop", { pureBlack: true }, "one"));
+  const invalidWrite = await PATCH(request("two-desktop", {}, "one"));
+  for (const response of [read, write, invalidWrite]) {
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({
+      error: { code: "CONFLICT", message: expect.any(String) },
+    });
+  }
+  expect(read.headers.get("cache-control")).toContain("no-store");
+  expect(await prisma.appearancePreference.findMany()).toEqual([
+    { userId: "one", pureBlack: false },
+  ]);
 });
 
 test("rejects anonymous, cross-origin, invalid and targeted writes", async () => {

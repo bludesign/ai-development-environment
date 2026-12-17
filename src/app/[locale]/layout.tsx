@@ -6,6 +6,7 @@ import { getMessages, getTranslations } from "next-intl/server";
 
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { routing } from "@/i18n/routing";
+import { themeColors } from "@/lib/appearance";
 
 import "../globals.css";
 
@@ -43,10 +44,7 @@ export async function generateMetadata({
 
 export const viewport: Viewport = {
   colorScheme: "light dark",
-  themeColor: [
-    { media: "(prefers-color-scheme: light)", color: "#ffffff" },
-    { media: "(prefers-color-scheme: dark)", color: "#252525" },
-  ],
+  themeColor: themeColors(false),
   viewportFit: "cover",
 };
 

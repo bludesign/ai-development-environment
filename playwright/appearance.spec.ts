@@ -2,13 +2,16 @@ import { expect, test } from "@playwright/test";
 
 import { screenshotSessionToken } from "../scripts/mock-data/auth";
 
+test.beforeEach(async ({ page }) => {
+  await page.setExtraHTTPHeaders({
+    Authorization: `Bearer ${screenshotSessionToken}`,
+  });
+});
+
 test("Pure Black follows the system and account links work in the sidebar", async ({
   page,
   isMobile,
 }) => {
-  await page.setExtraHTTPHeaders({
-    Authorization: `Bearer ${screenshotSessionToken}`,
-  });
   // Other screenshot workers share this account. Keep this switch local to the test.
   let pureBlack = false;
   await page.route("**/api/preferences/appearance", async (route) => {
@@ -21,6 +24,9 @@ test("Pure Black follows the system and account links work in the sidebar", asyn
   await page.goto("/en/system/settings");
   const toggle = page.getByRole("switch", { name: "Pure Black" });
   const canvas = page.locator('[data-slot="sidebar-inset"]');
+  const darkTheme = page.locator(
+    'head meta[name="theme-color"][media="(prefers-color-scheme: dark)"]',
+  );
   const account = page.getByRole("button", { name: /Avery Morgan/ });
   async function openAccount() {
     if (isMobile)
@@ -38,10 +44,12 @@ test("Pure Black follows the system and account links work in the sidebar", asyn
     (element) => getComputedStyle(element).backgroundColor,
   );
   expect(light).not.toBe(dark);
+  await expect(darkTheme).toHaveAttribute("content", "#252525");
   await expect(toggle).not.toBeChecked();
   await toggle.click();
   await expect(toggle).toBeChecked();
   await expect(toggle).toBeEnabled();
+  await expect(darkTheme).toHaveAttribute("content", "#000000");
   await expect(canvas).toHaveCSS("background-color", "rgb(0, 0, 0)");
   await expect(page.locator('[data-slot="app-header"]')).toHaveCSS(
     "background-color",
@@ -63,10 +71,49 @@ test("Pure Black follows the system and account links work in the sidebar", asyn
   ).toBeVisible();
   await expect(page.getByText("Member since")).toBeVisible();
   await expect(canvas).toHaveCSS("background-color", "rgb(0, 0, 0)");
+  await expect(darkTheme).toHaveAttribute("content", "#000000");
   if (isMobile) await expect(account).toBeHidden();
   await openAccount();
   await menu.getByRole("menuitem", { name: "Settings" }).click();
   await expect(toggle).toBeChecked();
+  await expect(darkTheme).toHaveAttribute("content", "#000000");
   await toggle.click();
   await expect(canvas).toHaveCSS("background-color", dark);
+  await expect(darkTheme).toHaveAttribute("content", "#252525");
+});
+
+test("profile details stack between both open sidebars on a tablet", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 768, height: 1024 });
+  await page.goto("/en/profile");
+  await expect(page.locator('[data-slot="sidebar-container"]')).toHaveCount(2);
+  const main = page.getByRole("main");
+  const email = main.getByText("avery@acme.example");
+  await expect(email).toBeVisible();
+  const emailBottom = await email.evaluate(
+    (element) => element.getBoundingClientRect().bottom,
+  );
+  const dateTop = await main
+    .getByText("Member since")
+    .evaluate((element) => element.getBoundingClientRect().top);
+  expect(dateTop).toBeGreaterThan(emailBottom);
+});
+
+test("a tab reloads its account when a preference write conflicts", async ({
+  page,
+}) => {
+  await page.goto("/en/system/settings");
+  await page.route("**/api/preferences/appearance", async (route) => {
+    if (route.request().method() !== "PATCH") return route.continue();
+    await route.fulfill({ status: 409, json: { error: { code: "CONFLICT" } } });
+  });
+  const toggle = page.getByRole("switch", { name: "Pure Black" });
+  await expect(toggle).not.toBeChecked();
+  const reload = page.waitForRequest(
+    (request) => request.isNavigationRequest() && request.url() === page.url(),
+  );
+  await toggle.click();
+  await reload;
+  await expect(toggle).not.toBeChecked();
 });
