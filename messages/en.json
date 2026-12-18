@@ -172,7 +172,7 @@
     "activeCount": "{count, plural, one {# active} other {# active}}",
     "emptyTitle": "Nothing needs action",
     "emptyDescription": "Active work and new decisions will appear here automatically.",
-    "needsAttention": "needs attention",
+    "needsAttention": "Needs attention",
     "active": "Active",
     "noAttention": "No items currently need attention.",
     "noActive": "No work is currently active.",
