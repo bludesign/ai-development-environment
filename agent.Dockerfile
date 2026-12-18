@@ -8,7 +8,9 @@ COPY package.json package-lock.json .npmrc ./
 COPY packages/agent-contract/package.json packages/agent-contract/package.json
 COPY packages/control-agent/package.json packages/control-agent/package.json
 
-RUN --mount=type=cache,target=/root/.npm npm ci
+# Keep server-only native modules such as re2 out of the agent build.
+RUN --mount=type=cache,target=/root/.npm \
+    npm ci --workspace @ai-development-environment/control-agent --include-workspace-root=false
 
 COPY packages/agent-contract packages/agent-contract
 COPY packages/control-agent packages/control-agent

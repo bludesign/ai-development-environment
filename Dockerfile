@@ -1,6 +1,8 @@
 # syntax=docker/dockerfile:1.7
 
-FROM --platform=$BUILDPLATFORM node:26.15.1-bookworm-slim AS builder
+# The Node 26 re2 binaries require glibc 2.38 or newer. Trixie also includes
+# OpenSSL 3 for Prisma during dependency installation and startup migrations.
+FROM --platform=$BUILDPLATFORM node:26.15.1-trixie-slim AS builder
 
 ARG VERSION=0.0.0
 
@@ -19,21 +21,12 @@ COPY . .
 RUN npm run build \
     && node scripts/prepare-npm-server-package.mjs --version "$VERSION"
 
-FROM node:26.15.1-bookworm-slim AS runtime-dependencies
+FROM node:26.15.1-trixie-slim AS runtime-dependencies
 
 ENV NODE_ENV=production \
     NEXT_TELEMETRY_DISABLED=1
 
 WORKDIR /app
-
-# Prisma probes libssl to choose a schema-engine build, and node:*-bookworm-slim ships
-# without it, so the CLI warns and falls back to the openssl-1.1.x engine. libssl3 lets
-# @prisma/engines resolve the correct debian-openssl-3.0.x engine during npm install.
-# Debian security revisions intentionally follow the pinned base image.
-# hadolint ignore=DL3008
-RUN apt-get update \
-    && apt-get install --yes --no-install-recommends libssl3 \
-    && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /app/.npm-staging/server ./
 
@@ -41,7 +34,7 @@ COPY --from=builder /app/.npm-staging/server ./
 # the Next.js build platform-independent. This makes one Dockerfile work for amd64 and arm64.
 RUN --mount=type=cache,target=/root/.npm npm install --min-release-age=2 --omit=dev --no-audit --no-fund
 
-FROM node:26.15.1-bookworm-slim AS runner
+FROM node:26.15.1-trixie-slim AS runner
 
 ENV NODE_ENV=production \
     NEXT_TELEMETRY_DISABLED=1 \
@@ -56,14 +49,6 @@ LABEL org.opencontainers.image.source="https://github.com/bludesign/ai-developme
       org.opencontainers.image.description="Self-hosted Next.js control plane for AI-assisted development across your Macs."
 
 WORKDIR /app
-
-# `bin/ai-development-environment.js` shells out to `prisma migrate deploy` on boot, which
-# probes libssl again; without it the CLI warns and loads the wrong schema engine.
-# Debian security revisions intentionally follow the pinned base image.
-# hadolint ignore=DL3008
-RUN apt-get update \
-    && apt-get install --yes --no-install-recommends libssl3 \
-    && rm -rf /var/lib/apt/lists/*
 
 COPY --from=runtime-dependencies --chown=node:node /app ./
 COPY --chmod=755 scripts/docker/entrypoint.sh /usr/local/bin/entrypoint.sh
