@@ -137,7 +137,9 @@ describe("OpenCode runtime ownership", () => {
       expect.anything(),
     );
     mocks.lookup.mockReturnValue("/opt/homebrew/bin/opencode");
-    await expect(new OpenCodeRuntime().client()).rejects.toThrow("not found");
+    await expect(new OpenCodeRuntime().client()).rejects.toThrow(
+      /not found.*--allow-scripts=(@opencode\/cli@\d+\.\d+\.\d+) \1\b/,
+    );
   });
   test.each(["2.1.3", "v2.1.3", "opencode 2.1.3", "opencode v2.1.3\n"])(
     "requires the installed CLI version for banner %s",

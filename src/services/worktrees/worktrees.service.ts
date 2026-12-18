@@ -60,6 +60,7 @@ import {
 } from "@ai-development-environment/agent-contract/worktrees";
 
 import { getPrismaClient } from "@/data/prisma-client";
+import type { ActionCenterRequestView } from "@/services/action-center/action-center-requests";
 import { mapIntegrationRequests } from "@/services/integration-request";
 import { compileRe2 } from "@/lib/re2.server";
 import {
@@ -1198,7 +1199,12 @@ export class WorktreesService {
           // A new checkout or lookup may have won during a background scan.
           ...(expectedLookupAt !== undefined && {
             branch,
-            codebase: { repository: { canonicalOrigin } },
+            missingAt: null,
+            availability: "AVAILABLE",
+            codebase: {
+              availability: "AVAILABLE",
+              repository: { canonicalOrigin },
+            },
             pullRequestLookupAt: expectedLookupAt,
           }),
         },
@@ -1231,6 +1237,125 @@ export class WorktreesService {
         await transaction.worktreeGitLabMergeRequest?.deleteMany({
           where: { worktreeId },
         });
+      }
+    });
+  }
+
+  async resolveActionCenterLinks(cards: ActionCenterRequestView[]) {
+    const sourceKey = (origin: string, branch: string) =>
+      `${origin.toLowerCase()}\0${branch}`;
+    const linked = cards.filter(
+      (card): card is ActionCenterRequestView & { sourceOrigin: string } =>
+        Boolean(card.sourceOrigin && card.branch),
+    );
+    const sources = Map.groupBy(linked, (card) =>
+      sourceKey(card.sourceOrigin, card.branch),
+    );
+    if (!sources.size) return;
+    const prisma = await getPrismaClient();
+    const rows = await prisma.worktree.findMany({
+      where: {
+        missingAt: null,
+        availability: "AVAILABLE",
+        codebase: { availability: "AVAILABLE" },
+        branch: { in: [...new Set(linked.map((card) => card.branch))] },
+      },
+      select: {
+        id: true,
+        branch: true,
+        pullRequestLookupAt: true,
+        codebase: {
+          select: { repository: { select: { canonicalOrigin: true } } },
+        },
+        pullRequest: { select: { url: true, state: true, headRefName: true } },
+        gitLabMergeRequest: {
+          select: { webUrl: true, state: true, sourceBranch: true },
+        },
+      },
+    });
+    const missing = rows.flatMap((row) => {
+      const origin = row.codebase.repository.canonicalOrigin;
+      if (!row.branch) return [];
+      const matches = sources.get(sourceKey(origin, row.branch));
+      if (!matches) return [];
+      const pr = row.pullRequest;
+      const mr = row.gitLabMergeRequest;
+      if (
+        matches.some((card) =>
+          card.provider === "GITHUB"
+            ? pr?.state === "OPEN" &&
+              pr.headRefName === row.branch &&
+              pr.url === card.url
+            : mr?.state === "OPENED" &&
+              mr.sourceBranch === row.branch &&
+              mr.webUrl === card.url,
+        )
+      )
+        return [];
+      return [{ ...row, origin, branch: row.branch, matches }];
+    });
+    // Batch GitHub refs by origin. For GitLab the queue identifies the exact
+    // target project and IID, even when the source fork isn't managed locally.
+    const groups = Map.groupBy(missing, ({ matches, origin }) =>
+      matches[0].provider === "GITHUB" ? origin : matches[0].url,
+    );
+    await mapIntegrationRequests([...groups.values()], async (group) => {
+      const {
+        origin,
+        matches: [card],
+      } = group[0];
+      const requests = new Map<
+        string,
+        GitHubPullRequestView | GitLabMergeRequestView
+      >();
+      if (card.provider === "GITHUB") {
+        const prs = await this.actionCenterBranchRequests(
+          "GITHUB",
+          origin,
+          [...new Set(group.map((row) => row.branch))],
+          true,
+        ).catch(() => null);
+        if (!prs) return;
+        for (const [branch, pr] of prs)
+          if (
+            pr &&
+            "headRefName" in pr &&
+            pr.state === "OPEN" &&
+            pr.headRefName === branch &&
+            pr.sourceOrigin?.toLowerCase() === origin.toLowerCase()
+          )
+            requests.set(branch, pr);
+      } else {
+        const mr = await this.gitLabService
+          ?.mergeRequestState(card.repositoryId, card.number, true)
+          .catch(() => null);
+        if (
+          !mr ||
+          mr.state !== "OPENED" ||
+          !mr.sourceProjectId ||
+          mr.sourceProjectId !== card.sourceProjectId ||
+          mr.sourceBranch !== card.branch
+        )
+          return;
+        requests.set(mr.sourceBranch, mr);
+      }
+      for (const row of group) {
+        const request = requests.get(row.branch);
+        if (!request) continue;
+        const url = "headRefName" in request ? request.url : request.webUrl;
+        if (!row.matches.some((match) => match.url === url)) continue;
+        try {
+          await this.storeBranchRequest(
+            row.id,
+            row.origin,
+            row.branch,
+            request,
+            row.pullRequestLookupAt,
+          );
+        } catch (error) {
+          // A checkout or another discovery can win while the provider responds.
+          if ((error as { code?: string }).code !== "P2025") throw error;
+        }
       }
     });
   }
@@ -1279,6 +1404,7 @@ export class WorktreesService {
       where: {
         missingAt: null,
         availability: "AVAILABLE",
+        codebase: { availability: "AVAILABLE" },
         branch: { not: null },
         baseAhead: { gt: 0 },
       },
@@ -1321,8 +1447,20 @@ export class WorktreesService {
         provider === "GITHUB"
           ? row.pullRequest?.state
           : row.gitLabMergeRequest?.state;
+      const lookupMatches =
+        row.pullRequestLookupAt !== null &&
+        row.pullRequestLookupBranch === row.branch &&
+        row.pullRequestLookupOrigin?.toLowerCase() ===
+          canonicalOrigin.toLowerCase();
       return [
-        { ...row, branch: row.branch, canonicalOrigin, linkedId, linkedState },
+        {
+          ...row,
+          branch: row.branch,
+          canonicalOrigin,
+          linkedId,
+          linkedState,
+          lookupMatches,
+        },
       ];
     });
     const groups = Map.groupBy(targets, (target) => target.canonicalOrigin);
@@ -1345,16 +1483,18 @@ export class WorktreesService {
           ).catch(() => null);
         const requests = await lookup(branches, force);
         if (!requests || !isCurrent()) return;
-        // A newly attached request can be newer than the cached branch lookup.
+        // A single-branch refresh can attach or clear a request after GitHub
+        // cached this batch. Confirm both kinds of disagreement before writing.
         const conflicts = new Set(
           group
-            .filter(
-              ({ branch, linkedId }) =>
-                !force &&
-                linkedId &&
-                requests.has(branch) &&
-                requests.get(branch)?.id !== linkedId,
-            )
+            .filter(({ branch, linkedId, linkedState, lookupMatches }) => {
+              if (force || (!linkedId && !lookupMatches)) return false;
+              const request = requests.get(branch);
+              return (
+                request !== undefined &&
+                (request?.id !== linkedId || request?.state !== linkedState)
+              );
+            })
             .map(({ branch }) => branch),
         );
         const refreshed = conflicts.size
@@ -1368,9 +1508,7 @@ export class WorktreesService {
           );
           if (request === undefined) continue;
           if (
-            !row.pullRequestLookupAt ||
-            row.pullRequestLookupBranch !== branch ||
-            row.pullRequestLookupOrigin !== canonicalOrigin ||
+            !row.lookupMatches ||
             linkedId !== request?.id ||
             linkedState !== request?.state
           ) {

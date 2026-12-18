@@ -5,6 +5,8 @@ export type BulkMergeReview = {
   sourceOrigin: string;
   targetBranch: string;
   instanceUrl?: string;
+  /** Enforce Action Center's pipeline and approval policy even for optional checks. */
+  requireActionCenterReadiness?: boolean;
 };
 
 export function isUnknownMergeOutcome(error: unknown): boolean {

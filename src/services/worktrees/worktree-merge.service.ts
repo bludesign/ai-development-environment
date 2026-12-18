@@ -32,6 +32,7 @@ import {
   type BulkMergeReview,
 } from "./bulk-merge-review";
 import type { WorktreeAutomationService } from "./worktree-automation.service";
+import type { WorktreesService } from "./worktrees.service";
 
 const ACTIVE_GITHUB = ["ACTIVE", "POST_MERGE", ...MANAGED_MERGE_STATES];
 const POLL_MS = 5_000;
@@ -126,6 +127,12 @@ function matchesCard(
   card: ActionCenterRequestView | undefined,
 ): card is ActionCenterRequestView {
   if (!card || target.branch !== card.branch) return false;
+  if (
+    card.sourceOrigin &&
+    target.codebase.repository.canonicalOrigin.toLowerCase() !==
+      card.sourceOrigin.toLowerCase()
+  )
+    return false;
   return card.provider === "GITHUB"
     ? target.pullRequest?.repositoryGithubId === card.repositoryId
     : target.gitLabMergeRequest?.webUrl === card.url;
@@ -348,6 +355,10 @@ export class WorktreeMergeService {
       ActionCenterService,
       "bulkMergeRequests"
     >,
+    private readonly worktrees: Pick<
+      WorktreesService,
+      "resolveActionCenterLinks"
+    >,
     private readonly polling?: PollingService,
   ) {}
 
@@ -475,6 +486,12 @@ export class WorktreeMergeService {
   async candidates(scope: WorktreeMergeScope) {
     const { surface } = pageScope(scope);
     const prisma = await getPrismaClient();
+    // Discovery can link a new request to a checkout before Worktrees has
+    // loaded it. Confirm those links, then read the current queue and targets.
+    if (surface === "ACTION_CENTER")
+      await this.worktrees.resolveActionCenterLinks(
+        await this.actionCenter.bulkMergeRequests(),
+      );
     const targets = await prisma.worktree.findMany({
       where: {
         ...scopeWhere(scope),
@@ -1007,6 +1024,9 @@ export class WorktreeMergeService {
     const submitting = { ...item, status: "SUBMITTING", startedAt };
     const review: BulkMergeReview = {
       itemId: item.id,
+      ...(batch.surface === "ACTION_CENTER" && {
+        requireActionCenterReadiness: true,
+      }),
       headSha: item.reviewedHeadSha,
       sourceBranch: item.branch,
       sourceOrigin: item.sourceOrigin,

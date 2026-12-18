@@ -71,7 +71,7 @@ The OpenCode integration requires OpenCode `>=2.1.1 <3`. The agent uses
 Install the CLI on each machine running a control agent:
 
 ```bash
-npm install -g --min-release-age=2 @opencode/cli@2.5.1
+npm install -g --min-release-age=2 --allow-scripts=@opencode/cli@2.5.1 @opencode/cli@2.5.1
 # Or, on macOS:
 brew install anomalyco/tap/opencode-v2
 opencode --version

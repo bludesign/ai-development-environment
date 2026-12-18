@@ -322,6 +322,7 @@ async function visibleWorktreesWithoutRequest(
        AND settings.showWorktreesWithoutRequestInActionCenter = 1
        AND (? = 0 OR settings.showWorktreesWithoutRequestInSidebar = 1)
        AND w.missingAt IS NULL AND w.availability = 'AVAILABLE'
+       AND c.availability = 'AVAILABLE'
        AND w.baseAhead > 0 AND w.branch <> ''
        AND w.branch = json_extract(verified.value, '$.branch')
        AND r.canonicalOrigin = json_extract(verified.value, '$.canonicalOrigin') COLLATE NOCASE
@@ -341,12 +342,9 @@ async function visibleWorktreesWithoutRequest(
        AND NOT EXISTS (
          SELECT 1 FROM ActionCenterRequest AS request
          WHERE json_extract(request.payloadJson, '$.request.branch') = w.branch
-           AND (
+           AND COALESCE(
+             json_extract(request.payloadJson, '$.request.sourceOrigin') = r.canonicalOrigin COLLATE NOCASE,
              json_extract(request.payloadJson, '$.worktreeId') = w.id
-             OR (request.provider = 'GITHUB' AND
-               'github.com/' || json_extract(request.payloadJson, '$.request.repositoryName') = r.canonicalOrigin COLLATE NOCASE)
-             OR (request.provider = 'GITLAB' AND
-               instr(lower(json_extract(request.payloadJson, '$.request.url')), '://' || lower(r.canonicalOrigin) || '/-/merge_requests/') > 0)
            )
        )`,
     JSON.stringify(verified),

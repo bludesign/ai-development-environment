@@ -202,6 +202,7 @@ export type GitLabMergeRequestSummaryField =
   "APPROVAL_STATE" | "UNRESOLVED_DISCUSSIONS_COUNT";
 
 export type GitLabMergeRequestView = {
+  sourceOrigin?: string | null;
   otherAuthorUsername?: string | null;
   mergeCommitSha?: string | null;
   squashCommitSha?: string | null;

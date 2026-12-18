@@ -179,6 +179,19 @@ describe("Action Center request discovery", () => {
     await prisma.$disconnect();
   });
 
+  test("keeps the source repository of a forked pull request in the queue", async () => {
+    github.pullRequests.mockResolvedValue({
+      items: [request("fork", { sourceOrigin: "github.com/fork/app" })],
+      hasNextPage: false,
+      endCursor: null,
+    });
+    await service().refresh(["GITHUB"]);
+    const row = await prisma.actionCenterRequest.findFirstOrThrow();
+    expect(JSON.parse(row.payloadJson).request.sourceOrigin).toBe(
+      "github.com/fork/app",
+    );
+  });
+
   test("forces discovery and provider readiness reads when explicitly requested", async () => {
     const index = service();
     await index.refresh(undefined, true);
@@ -1360,6 +1373,8 @@ describe("Action Center request discovery", () => {
             draft: false,
             headPipeline: detailSha === "sha" ? null : headPipeline,
             sourceBranch: "feature",
+            sourceOrigin: "gitlab.example/fork/y",
+            sourceProjectId: "3",
             webUrl: "https://gitlab.example/x/y/-/merge_requests/7",
             createdAt: now,
             updatedAt: now,
@@ -1383,6 +1398,8 @@ describe("Action Center request discovery", () => {
       expect(JSON.parse(row.payloadJson).request).toMatchObject({
         approvalStatus: "NOT_REQUIRED",
         requiresMyApproval: true,
+        sourceOrigin: "gitlab.example/fork/y",
+        sourceProjectId: "3",
         pipelineStatus,
         pipelineUrl,
         failingPipelines: hasFailure

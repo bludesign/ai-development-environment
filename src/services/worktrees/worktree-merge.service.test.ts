@@ -16,15 +16,18 @@ import {
 } from "vitest";
 import { PrismaClient } from "@/generated/prisma/client";
 import type { ActionCenterRequestView } from "@/services/action-center/action-center-requests";
+import type { AgentControlService } from "@/services/agent-control";
 import type { GitHubService } from "@/services/github";
 import type { GitLabService } from "@/services/gitlab";
 import type { GitLabMergeService } from "@/services/gitlab/gitlab-merge.service";
+import type { JiraService } from "@/services/jira";
 import { withMergeReservation } from "@/services/operation-locks/operation-locks.service";
 import type { WorktreeAutomationService } from "./worktree-automation.service";
 
 const mock = vi.hoisted(() => ({ getPrismaClient: vi.fn() }));
 vi.mock("@/data/prisma-client", () => mock);
 import { WorktreeMergeService } from "./worktree-merge.service";
+import { WorktreesService } from "./worktrees.service";
 
 const HEAD = "a".repeat(40);
 const bulkMergeRequests = vi.fn<() => Promise<ActionCenterRequestView[]>>();
@@ -34,6 +37,7 @@ const githubCard: ActionCenterRequestView = {
   provider: "GITHUB",
   repositoryId: "repo",
   repositoryName: "Team/Repo",
+  sourceOrigin: "github.com/team/repo",
   number: 1,
   branch: "feature/first",
   headSha: HEAD,
@@ -51,11 +55,16 @@ const gitlabCard: ActionCenterRequestView = {
   ...githubCard,
   provider: "GITLAB",
   repositoryId: "42",
+  sourceOrigin: "gitlab.example.test/team/repo",
+  sourceProjectId: "83",
   number: 7,
   branch: "feature/gitlab",
   url: `${GITLAB}/team/repo/-/merge_requests/7`,
 };
-const github = { pullRequestAutomationState: vi.fn() };
+const github = {
+  pullRequestAutomationState: vi.fn(),
+  pullRequestsForBranches: vi.fn(),
+};
 const gitlab = {
   getSettings: vi.fn(),
   mergeRequestState: vi.fn(),
@@ -84,6 +93,15 @@ function service() {
     githubMerges as unknown as WorktreeAutomationService,
     gitlabMerges as unknown as GitLabMergeService,
     { bulkMergeRequests },
+    new WorktreesService(
+      { registerCompletionHandler: vi.fn() } as unknown as AgentControlService,
+      {} as JiraService,
+      github as unknown as GitHubService,
+      undefined,
+      undefined,
+      undefined,
+      gitlab as unknown as GitLabService,
+    ),
   );
 }
 
@@ -267,6 +285,9 @@ beforeEach(async () => {
   });
   githubMerges.bulkMergeFollowUp.mockResolvedValue(null);
   gitlab.getSettings.mockResolvedValue({ configured: true, baseUrl: GITLAB });
+  gitlab.mergeRequestState.mockRejectedValue(
+    new Error("Unknown merge request"),
+  );
   gitlab.mergeProject.mockResolvedValue({ web_url: `${GITLAB}/team/repo` });
   gitlabMerges.options.mockImplementation(
     async (_projectId, _iid, worktreeId) => ({
@@ -322,6 +343,111 @@ test("matches Action Center requests across agents before checking readiness and
   expect(
     (await merge.candidates({})).map((row) => row.worktreeId).sort(),
   ).toEqual(["duplicate", "gitlab", "second"]);
+});
+
+test("links newly discovered requests before review without loading Worktrees", async () => {
+  const merge = service();
+  const pr = await prisma.worktreePullRequest.findFirstOrThrow({
+    where: { number: 1 },
+  });
+  const mr = await prisma.worktreeGitLabMergeRequest.findFirstOrThrow();
+  await prisma.worktreePullRequest.deleteMany({ where: { number: 1 } });
+  await prisma.worktreeGitLabMergeRequest.deleteMany();
+  github.pullRequestsForBranches.mockResolvedValue(
+    new Map([
+      [
+        pr.headRefName,
+        {
+          ...pr,
+          id: pr.githubId,
+          sourceOrigin: githubCard.sourceOrigin,
+          labels: [],
+          createdAt: pr.githubCreatedAt.toISOString(),
+        },
+      ],
+    ]),
+  );
+  gitlab.mergeRequestState.mockResolvedValue({
+    ...mr,
+    id: mr.gitlabId,
+    sourceProjectId: gitlabCard.sourceProjectId,
+    author: {},
+    reviewers: [],
+    labels: [],
+    createdAt: mr.gitlabCreatedAt.toISOString(),
+    updatedAt: mr.gitlabUpdatedAt.toISOString(),
+  });
+
+  expect(await merge.candidates({})).toMatchObject([{ worktreeId: "second" }]);
+  expect(github.pullRequestsForBranches).not.toHaveBeenCalled();
+  expect(gitlab.mergeRequestState).not.toHaveBeenCalled();
+  for (let open = 0; open < 2; open++) {
+    const rows = await merge.candidates(actionCenter);
+    expect(rows.map((row) => row.worktreeId).sort()).toEqual([
+      "duplicate",
+      "first",
+      "gitlab",
+    ]);
+    expect(rows.every((row) => row.blockedReason === null)).toBe(true);
+  }
+  expect(github.pullRequestsForBranches).toHaveBeenCalledOnce();
+  expect(github.pullRequestsForBranches).toHaveBeenCalledWith(
+    githubCard.sourceOrigin,
+    [githubCard.branch],
+    expect.objectContaining({ force: true, allowStaleOnError: false }),
+  );
+  expect(gitlab.mergeRequestState).toHaveBeenCalledOnce();
+  expect(gitlab.mergeRequestState).toHaveBeenCalledWith("42", 7, true);
+  const batch = await merge.start({
+    ...actionCenter,
+    requestId: "new-links",
+    items: [githubItem("first", 1), gitlabItem],
+  });
+  expect(batch.items.map((item) => item.status)).toEqual([
+    "PENDING",
+    "PENDING",
+  ]);
+});
+
+test("does not match another fork's branch even with an existing target link", async () => {
+  bulkMergeRequests.mockResolvedValue([
+    { ...githubCard, sourceOrigin: "github.com/fork/repo" },
+    { ...gitlabCard, sourceOrigin: "gitlab.example.test/fork/repo" },
+  ]);
+  expect(await service().candidates(actionCenter)).toEqual([]);
+  expect(github.pullRequestsForBranches).not.toHaveBeenCalled();
+  expect(gitlab.mergeRequestState).not.toHaveBeenCalled();
+});
+
+test("discards links when a checkout or the provider's source changes during lookup", async () => {
+  const pr = await prisma.worktreePullRequest.findFirstOrThrow({
+    where: { number: 1 },
+  });
+  const mr = await prisma.worktreeGitLabMergeRequest.findFirstOrThrow();
+  await prisma.worktreePullRequest.deleteMany({ where: { number: 1 } });
+  await prisma.worktreeGitLabMergeRequest.deleteMany();
+  github.pullRequestsForBranches.mockImplementation(async () => {
+    await prisma.worktree.update({
+      where: { id: "first" },
+      data: { branch: "another" },
+    });
+    await prisma.worktree.update({
+      where: { id: "duplicate" },
+      data: { pullRequestLookupAt: new Date() },
+    });
+    return new Map([
+      [pr.headRefName, { ...pr, sourceOrigin: githubCard.sourceOrigin }],
+    ]);
+  });
+  gitlab.mergeRequestState.mockResolvedValue({
+    ...mr,
+    sourceProjectId: "different-fork",
+  });
+  expect(await service().candidates(actionCenter)).toEqual([]);
+  expect(await prisma.worktreePullRequest.count({ where: { number: 1 } })).toBe(
+    0,
+  );
+  expect(await prisma.worktreeGitLabMergeRequest.count()).toBe(0);
 });
 
 test("requires current queue membership and a matching branch, repository and GitLab instance", async () => {
@@ -458,6 +584,19 @@ test("keeps Action Center history separate after restart while reserving request
   expect((await restart.start(input)).id).toBe(actionBatch.id);
   expect(githubMerges.mergePullRequest).toHaveBeenCalledTimes(2);
   expect(gitlabMerges.submit).toHaveBeenCalledOnce();
+  expect(githubMerges.mergePullRequest).toHaveBeenCalledWith(
+    expect.objectContaining({ worktreeId: "first" }),
+    "WORKTREE_AUTOMATION",
+    expect.objectContaining({ requireActionCenterReadiness: true }),
+  );
+  expect(gitlabMerges.submit.mock.calls[0]?.[1]).toMatchObject({
+    requireActionCenterReadiness: true,
+  });
+  expect(githubMerges.mergePullRequest).toHaveBeenCalledWith(
+    expect.objectContaining({ worktreeId: "second" }),
+    "WORKTREE_AUTOMATION",
+    expect.not.objectContaining({ requireActionCenterReadiness: true }),
+  );
 });
 
 test("checks scope and persists one ordered, idempotent set of settings", async () => {

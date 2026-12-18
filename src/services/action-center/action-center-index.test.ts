@@ -68,7 +68,7 @@ const TABLES = [
   )`,
   `CREATE TABLE Agent (id TEXT PRIMARY KEY, name TEXT, baseRepoDirectory TEXT)`,
   `CREATE TABLE CodebaseRepository (id TEXT PRIMARY KEY, name TEXT, canonicalOrigin TEXT, defaultBranchPatternsJson TEXT)`,
-  `CREATE TABLE Codebase (id TEXT PRIMARY KEY, repositoryId TEXT, agentId TEXT, defaultBranch TEXT)`,
+  `CREATE TABLE Codebase (id TEXT PRIMARY KEY, repositoryId TEXT, agentId TEXT, defaultBranch TEXT, availability TEXT)`,
   `CREATE TABLE WorktreePullRequest (worktreeId TEXT PRIMARY KEY, headRefName TEXT, state TEXT)`,
   `CREATE TABLE WorktreeGitLabMergeRequest (worktreeId TEXT PRIMARY KEY, sourceBranch TEXT, state TEXT)`,
   `CREATE TABLE Worktree (
@@ -292,7 +292,7 @@ describe("Action Center index", () => {
         canonicalOrigin,
       );
       await prisma.$executeRawUnsafe(
-        "INSERT INTO Codebase VALUES ('code', 'repo', 'agent', 'develop')",
+        "INSERT INTO Codebase VALUES ('code', 'repo', 'agent', 'develop', 'AVAILABLE')",
       );
       await prisma.$executeRawUnsafe(
         "INSERT INTO ActionCenterSettings (id, showWorktreesWithoutRequestInActionCenter) VALUES ('default', 1)",
@@ -367,6 +367,15 @@ describe("Action Center index", () => {
       expect((await list([])).totalCount).toBe(0);
     });
 
+    test("hides a verified checkout when its codebase becomes unavailable", async () => {
+      await addCheckout("wt");
+      expect((await list(["wt"])).totalCount).toBe(1);
+      await prisma.$executeRawUnsafe(
+        "UPDATE Codebase SET availability = 'ORIGIN_MISMATCH'",
+      );
+      expect((await list(["wt"])).totalCount).toBe(0);
+    });
+
     test("a PR or MR attached after verification hides the card unless closed or on another branch", async () => {
       await addCheckout("pr");
       await addCheckout("mr");
@@ -398,6 +407,7 @@ describe("Action Center index", () => {
         provider: string,
         worktreeId: string | null,
         repositoryName: string,
+        sourceOrigin: string | null,
       ) => {
         await prisma.$executeRawUnsafe(
           `INSERT OR REPLACE INTO ActionCenterRequest (id, provider, isMine, requiresMyApproval, payloadJson)
@@ -408,18 +418,33 @@ describe("Action Center index", () => {
             request: {
               branch,
               repositoryName,
+              sourceOrigin,
               url: `https://gitlab.dev/${repositoryName}/-/merge_requests/1`,
             },
           }),
         );
       };
-      await setRequest("other", "GITHUB", "wt", "acme/demo");
+      await setRequest("other", "GITHUB", "wt", "acme/demo", canonicalOrigin);
       expect((await list(["wt"])).totalCount).toBe(1);
-      await setRequest("feature", "GITHUB", null, "acme/other");
+      await setRequest(
+        "feature",
+        "GITHUB",
+        null,
+        "acme/demo",
+        "github.com/fork/demo",
+      );
       expect((await list(["wt"])).totalCount).toBe(1);
-      await setRequest("feature", "GITHUB", null, "acme/demo");
+      await setRequest(
+        "feature",
+        "GITHUB",
+        null,
+        "upstream/demo",
+        canonicalOrigin.toUpperCase(),
+      );
       expect((await list(["wt"])).totalCount).toBe(0);
-      await setRequest("feature", "GITLAB", "wt", "acme/demo");
+      await setRequest("feature", "GITHUB", null, "acme/demo", null);
+      expect((await list(["wt"])).totalCount).toBe(1);
+      await setRequest("feature", "GITHUB", "wt", "acme/demo", null);
       expect((await list(["wt"])).totalCount).toBe(0);
       const origin = "gitlab.dev/acme/demo";
       await prisma.$executeRawUnsafe(
@@ -430,14 +455,20 @@ describe("Action Center index", () => {
         "UPDATE Worktree SET pullRequestLookupOrigin = ?",
         origin,
       );
-      await setRequest("feature", "GITLAB", null, "acme/demo");
+      await setRequest("feature", "GITLAB", null, "upstream/demo", origin);
       const input = {
         first: 10,
         cursor: null,
         verifiedWorktrees: [{ ...verified("wt"), canonicalOrigin: origin }],
       };
       expect((await queryActionCenterIndex(prisma, input)).totalCount).toBe(0);
-      await setRequest("feature", "GITLAB", null, "acme/other");
+      await setRequest(
+        "feature",
+        "GITLAB",
+        null,
+        "acme/demo",
+        "gitlab.dev/fork/demo",
+      );
       expect((await queryActionCenterIndex(prisma, input)).totalCount).toBe(1);
     });
 

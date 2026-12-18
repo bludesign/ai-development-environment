@@ -47,6 +47,9 @@ export function actionCenterRequestId(
 }
 
 export type ActionCenterRequestView = {
+  /** The repository that owns the branch, including for cross-repository requests. */
+  sourceOrigin?: string | null;
+  sourceProjectId?: string | null;
   codebaseRepositoryId?: string | null;
   /** False when a later GitHub detail read has superseded the discovery head. */
   headMatches?: boolean;
@@ -1008,6 +1011,7 @@ export class ActionCenterRequests {
                 provider: "GITHUB",
                 repositoryId: pr.repositoryGithubId,
                 repositoryName: pr.repositoryNameWithOwner,
+                sourceOrigin: pr.sourceOrigin ?? null,
                 number: pr.number,
                 branch: pr.headRefName,
                 headSha: pr.headRefOid,
@@ -1116,6 +1120,8 @@ export class ActionCenterRequests {
                     provider: "GITLAB",
                     repositoryId: mr.projectId,
                     repositoryName: mr.projectPath ?? mr.projectId,
+                    sourceOrigin: mr.sourceOrigin ?? null,
+                    sourceProjectId: mr.sourceProjectId ?? null,
                     number: mr.iid,
                     branch: mr.sourceBranch,
                     headSha: mr.sha,

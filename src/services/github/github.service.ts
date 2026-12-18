@@ -19,6 +19,7 @@ import {
 import type { MergeSyncReadiness } from "@/services/worktrees/merge-branch-sync";
 import { MergeSyncNotSubmittedError } from "@/services/worktrees/merge-branch-sync";
 import type { BulkMergeReview } from "@/services/worktrees/bulk-merge-review";
+import { requestStatusBlocker } from "@/services/action-center/request-pipeline-status";
 import { mapIntegrationRequests } from "@/services/integration-request";
 import { compileRe2 } from "@/lib/re2.server";
 import type { Prisma } from "@/generated/prisma/client";
@@ -98,7 +99,10 @@ import {
   GitHubPipelineStatusService,
   type GitHubPipelineObservation,
 } from "./github-pipeline-status.service";
-import { normalizePipelineState } from "./pipeline-status";
+import {
+  aggregatePipelineStatus,
+  normalizePipelineState,
+} from "./pipeline-status";
 import type { PipelineCI } from "@/services/worktrees/pipeline-repair";
 import type { PollingService } from "@/services/polling";
 import { GitHubCache } from "./github-cache";
@@ -418,6 +422,7 @@ type RawPullRequestMergeState = {
   baseRefName?: string;
   baseRefOid?: string;
   statusCheckRollup?: RawPullRequest["statusCheckRollup"];
+  reviewDecision?: RawPullRequest["reviewDecision"];
   headRefName: string;
   headRepository: { nameWithOwner: string } | null;
   mergedAt: string | null;
@@ -5273,8 +5278,10 @@ export class GitHubService {
       requestSource,
       options,
     );
+    const source = headRepositoryName(pullRequest);
     return {
       ...live,
+      sourceOrigin: source ? canonicalOriginOf(source) : null,
       number: pullRequest.number,
       title: pullRequest.title,
       url: pullRequest.url,
@@ -6212,7 +6219,7 @@ export class GitHubService {
     token: string,
     requestSource: GitHubRequestSource,
     force = false,
-    includeSyncReadiness = false,
+    includeReadiness = false,
   ): Promise<{
     pullRequest: RawPullRequestMergeState;
     repositoryId: string;
@@ -6247,7 +6254,7 @@ export class GitHubService {
             id title body url state isDraft mergeable mergeStateStatus
             headRefOid headRefName headRepository { nameWithOwner } mergedAt
             baseRefName mergeCommit { oid }
-            ${includeSyncReadiness ? `baseRefOid statusCheckRollup { state contexts(first: 100) { nodes { ${PIPELINE_CONTEXT_FIELDS} } pageInfo { hasNextPage endCursor } } }` : ""}
+            ${includeReadiness ? `baseRefOid reviewDecision statusCheckRollup { state contexts(first: 100) { nodes { ${PIPELINE_CONTEXT_FIELDS} } pageInfo { hasNextPage endCursor } } }` : ""}
             autoMergeRequest { enabledAt }
             viewerCanEnableAutoMerge
             viewerCanDisableAutoMerge
@@ -6256,7 +6263,12 @@ export class GitHubService {
       }`,
       { owner, name, number },
       token,
-      { requestSource, force, allowStaleOnError: !force },
+      {
+        requestSource,
+        force,
+        allowStaleOnError: !force,
+        serializeRefreshes: includeReadiness,
+      },
     );
     const repository = data.repository;
     if (!repository?.pullRequest) throw new Error("Pull request was not found");
@@ -6511,6 +6523,62 @@ export class GitHubService {
     };
   }
 
+  private async mergePipelineContexts(
+    pr: RawPullRequestMergeState,
+    token: string,
+    source: GitHubRequestSource,
+  ) {
+    const contexts = pr.statusCheckRollup
+      ? connectionNodes(pr.statusCheckRollup.contexts)
+      : [];
+    if (
+      pr.statusCheckRollup?.contexts.pageInfo.hasNextPage &&
+      pr.statusCheckRollup.contexts.pageInfo.endCursor
+    )
+      contexts.push(
+        ...(await this.remainingPipelineContexts(
+          pr.id,
+          pr.statusCheckRollup.contexts.pageInfo.endCursor,
+          token,
+          source,
+          { force: true, allowStaleOnError: false },
+        )),
+      );
+    return contexts;
+  }
+
+  // A retried check can be running on the reviewed SHA even while the rollup
+  // is still green. Action Center also allows a PR with no checks or reviews.
+  private async actionCenterMergeBlocker(
+    pr: RawPullRequestMergeState,
+    token: string,
+    source: GitHubRequestSource,
+  ) {
+    const approval =
+      pr.reviewDecision === null ? "NONE" : (pr.reviewDecision ?? "UNKNOWN");
+    const rollup =
+      pr.statusCheckRollup === null
+        ? "NONE"
+        : (pr.statusCheckRollup?.state ?? "UNKNOWN");
+    const reason = requestStatusBlocker(rollup, approval);
+    if (reason) return reason;
+    const contexts = await this.mergePipelineContexts(pr, token, source);
+    const checks = aggregatePipelineStatus(
+      contexts.flatMap((context) =>
+        context.__typename === "CheckRun"
+          ? [
+              normalizePipelineState(context.status, context.conclusion),
+              normalizePipelineState(
+                context.checkSuite.status,
+                context.checkSuite.conclusion,
+              ),
+            ]
+          : [normalizePipelineState(context.state)],
+      ),
+    );
+    return requestStatusBlocker(checks, approval);
+  }
+
   async managedMergeReadiness(
     owner: string,
     name: string,
@@ -6527,22 +6595,11 @@ export class GitHubService {
       true,
     );
     const pr = state.pullRequest;
-    const contexts = pr.statusCheckRollup
-      ? connectionNodes(pr.statusCheckRollup.contexts)
-      : [];
-    if (
-      pr.statusCheckRollup?.contexts.pageInfo.hasNextPage &&
-      pr.statusCheckRollup.contexts.pageInfo.endCursor
-    )
-      contexts.push(
-        ...(await this.remainingPipelineContexts(
-          pr.id,
-          pr.statusCheckRollup.contexts.pageInfo.endCursor,
-          token,
-          "WORKTREE_AUTOMATION",
-          { force: true, allowStaleOnError: false },
-        )),
-      );
+    const contexts = await this.mergePipelineContexts(
+      pr,
+      token,
+      "WORKTREE_AUTOMATION",
+    );
     const ci = freshPipelineCI(
       state.repositoryId,
       pr.headRefOid,
@@ -6866,6 +6923,7 @@ export class GitHubService {
           token,
           requestSource,
           true,
+          review?.requireActionCenterReadiness,
         );
         assertReviewedRequest(fresh.pullRequest);
         if (review && !fresh.availableMethods.includes(input.method))
@@ -6886,6 +6944,14 @@ export class GitHubService {
           fresh.viewerPermission,
         );
         if (freshBlocker) throw new MergeSyncNotSubmittedError(freshBlocker);
+        if (review?.requireActionCenterReadiness) {
+          const blocker = await this.actionCenterMergeBlocker(
+            fresh.pullRequest,
+            token,
+            requestSource,
+          );
+          if (blocker) throw new MergeSyncNotSubmittedError(blocker);
+        }
         await reservation.markSubmitted();
         try {
           const data = await this.request<{

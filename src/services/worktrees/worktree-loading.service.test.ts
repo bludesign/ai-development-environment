@@ -192,6 +192,7 @@ test("verifies GitHub branches in batches and returns only confirmed empty looku
       where: expect.objectContaining({
         missingAt: null,
         availability: "AVAILABLE",
+        codebase: { availability: "AVAILABLE" },
         branch: { not: null },
         baseAhead: { gt: 0 },
       }),
@@ -221,8 +222,13 @@ test("verifies GitHub branches in batches and returns only confirmed empty looku
       where: {
         id: "feature",
         branch: "feature",
+        missingAt: null,
+        availability: "AVAILABLE",
         pullRequestLookupAt: null,
-        codebase: { repository: { canonicalOrigin } },
+        codebase: {
+          availability: "AVAILABLE",
+          repository: { canonicalOrigin },
+        },
       },
       data: {
         pullRequestLookupAt: expect.any(Date),
@@ -232,6 +238,41 @@ test("verifies GitHub branches in batches and returns only confirmed empty looku
     }),
   );
   expect(gitlab.mergeRequestForBranch).not.toHaveBeenCalled();
+});
+
+test("does not restore a cached GitHub PR after a single-branch refresh cleared it", async () => {
+  const canonicalOrigin = "github.com/acme/app";
+  const target = row();
+  target.codebase.repository.canonicalOrigin = canonicalOrigin;
+  const { branch, id } = target;
+  findMany.mockResolvedValue([
+    {
+      ...target,
+      pullRequestLookupAt: new Date(),
+      pullRequestLookupOrigin: canonicalOrigin,
+      pullRequestLookupBranch: branch,
+    },
+    { ...target, id: "other", branch: "other" },
+  ]);
+  github.pullRequestsForBranches
+    .mockResolvedValueOnce(
+      new Map([
+        [branch, { id: "closed", headRefName: branch, state: "OPEN" }],
+        ["other", null],
+      ]),
+    )
+    .mockResolvedValueOnce(new Map([[branch, null]]));
+  const verified = await service().verifyWorktreesWithoutRequest(
+    "GITHUB",
+    false,
+  );
+  expect(github.pullRequestsForBranches).toHaveBeenLastCalledWith(
+    canonicalOrigin,
+    [branch],
+    expect.objectContaining({ force: true, allowStaleOnError: false }),
+  );
+  expect(verified).toContainEqual({ id, branch, canonicalOrigin });
+  expect(upsertPullRequest).not.toHaveBeenCalled();
 });
 
 test("refreshes GitLab branch associations without stale fallbacks or unrelated enrichment", async () => {

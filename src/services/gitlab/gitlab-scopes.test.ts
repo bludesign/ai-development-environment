@@ -95,6 +95,117 @@ function setup() {
 afterEach(() => vi.restoreAllMocks());
 
 describe("GitLab user and managed project scopes", () => {
+  test("returns a same-project branch match without a global search", async () => {
+    const { service, read } = setup();
+    read.mockResolvedValue({ data: [mr(1, 7)], headers: new Headers() });
+    await expect(
+      service.mergeRequestForBranch("1", "feature"),
+    ).resolves.toMatchObject({
+      projectId: "1",
+      sourceProjectId: "1",
+      iid: 7,
+    });
+    expect(read).toHaveBeenCalledOnce();
+    expect(read).toHaveBeenCalledWith(
+      expect.objectContaining({
+        path: "/projects/1/merge_requests",
+        query: expect.objectContaining({
+          scope: "all",
+          state: "opened",
+          source_branch: "feature",
+        }),
+      }),
+    );
+  });
+
+  test("matches the source project across pages even when another fork opened the latest MR", async () => {
+    const { service, read } = setup();
+    const incoming = { ...mr(1, 7), source_project_id: 2 };
+    const outgoing = { ...mr(2, 8), source_project_id: 1 };
+    read.mockImplementation(async ({ path, query }) => {
+      const scoped = path === "/projects/1/merge_requests";
+      const first = query?.page === 1;
+      return {
+        data: scoped || first ? [incoming] : [outgoing],
+        headers: new Headers({ "x-next-page": first ? "2" : "3" }),
+      };
+    });
+    await expect(
+      service.mergeRequestForBranch("1", "feature", true),
+    ).resolves.toMatchObject({
+      projectId: "2",
+      sourceProjectId: "1",
+      iid: 8,
+    });
+    expect(read).toHaveBeenCalledTimes(3);
+    expect(read).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        path: "/merge_requests",
+        force: true,
+        allowStaleOnError: false,
+        query: expect.objectContaining({
+          scope: "all",
+          state: "opened",
+          source_branch: "feature",
+          page: 2,
+        }),
+      }),
+    );
+  });
+
+  test("does not link an incoming fork MR to the target project's branch", async () => {
+    const { service, read } = setup();
+    read.mockResolvedValue({
+      data: [{ ...mr(1, 7), source_project_id: 2 }],
+      headers: new Headers(),
+    });
+    await expect(
+      service.mergeRequestForBranch("1", "feature"),
+    ).resolves.toBeNull();
+  });
+
+  test("does not report absence when the global branch search exceeds its limit", async () => {
+    const { service, read } = setup();
+    read.mockImplementation(async ({ query }) => ({
+      data: [mr(2, 1)],
+      headers: new Headers({
+        "x-next-page": String(Number(query?.page ?? 0) + 1),
+      }),
+    }));
+    await expect(service.mergeRequestForBranch("1", "feature")).rejects.toThrow(
+      "page limit",
+    );
+    expect(read).toHaveBeenCalledTimes(11);
+  });
+
+  test("keeps a branch lookup inconclusive if source verification or pagination fails", async () => {
+    const { service, read } = setup();
+    read.mockRejectedValueOnce(new Error("Inaccessible project"));
+    await expect(service.mergeRequestForBranch("1", "feature")).rejects.toThrow(
+      "Inaccessible project",
+    );
+    expect(read).toHaveBeenCalledOnce();
+    read
+      .mockResolvedValueOnce({ data: [], headers: new Headers() })
+      .mockResolvedValueOnce({
+        data: [{ ...mr(1, 1), source_project_id: null }],
+        headers: new Headers(),
+      });
+    await expect(service.mergeRequestForBranch("1", "feature")).rejects.toThrow(
+      "source project",
+    );
+    read
+      .mockResolvedValueOnce({ data: [], headers: new Headers() })
+      .mockResolvedValueOnce({
+        data: [mr(2, 1)],
+        headers: new Headers({ "x-next-page": "2" }),
+      })
+      .mockRejectedValueOnce(new Error("Page unavailable"));
+    await expect(service.mergeRequestForBranch("1", "feature")).rejects.toThrow(
+      "Page unavailable",
+    );
+  });
+
   test("reads only enabled managed project authored requests before enrichment and sorts pagination deterministically", async () => {
     const { service, read } = setup();
     read.mockImplementation(async ({ path, query }) => {

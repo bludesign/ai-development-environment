@@ -395,6 +395,7 @@ function createServerServices(): ServerServices {
     worktreeAutomationService,
     gitLabMergeService,
     actionCenterService,
+    worktreesService,
     pollingService,
   );
   worktreeMergeService.startRuntime();
