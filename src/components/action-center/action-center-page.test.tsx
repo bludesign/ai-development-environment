@@ -291,7 +291,7 @@ describe("ActionCenterPage", () => {
     ).toBe("/dashboard/worktrees/worktree-1");
     expect(screen.getByText("xcodebuild failed")).toBeDefined();
     expect(
-      screen.getByRole("heading", { name: "needs attention" }),
+      screen.getByRole("heading", { name: "Needs attention" }),
     ).toBeDefined();
     expect(
       document.querySelector('[data-slot="action-center-items"]')?.className,
@@ -650,7 +650,7 @@ describe("Action Center worktrees", () => {
 
       const button = await screen.findByRole("button", { name: menuName });
       const attention = within(
-        screen.getByRole("region", { name: "needs attention" }),
+        screen.getByRole("region", { name: "Needs attention" }),
       );
       const title = attention.getByRole("link", { name: dirty.label });
       expect(title.getAttribute("href")).toBe(dirty.href);
@@ -1077,7 +1077,7 @@ describe("Action Center requests", () => {
         screen.getByRole("region", { name: "Active" }),
       );
       const attention = within(
-        screen.getByRole("region", { name: "needs attention" }),
+        screen.getByRole("region", { name: "Needs attention" }),
       );
       expect(activeSection.getByText("Pending")).toBeDefined();
       expect(activeSection.getByText("1")).toBeDefined();
@@ -1098,7 +1098,7 @@ describe("Action Center requests", () => {
     ["GITHUB", "PULL_REQUEST", "NONE"],
     ["GITLAB", "MERGE_REQUEST", "NOT_REQUIRED"],
   ] as const)(
-    "shows a neutral no-decision badge and Merge under needs attention for %s",
+    "shows a neutral no-decision badge and Merge under Needs attention for %s",
     async (provider, resourceKind, approvalStatus) => {
       request.mockResolvedValue(
         both({
@@ -1114,7 +1114,7 @@ describe("Action Center requests", () => {
       );
       renderPage();
       const attention = within(
-        await screen.findByRole("region", { name: "needs attention" }),
+        await screen.findByRole("region", { name: "Needs attention" }),
       );
       expect(attention.getByText("No decision").className).not.toContain(
         "amber",
@@ -1122,7 +1122,7 @@ describe("Action Center requests", () => {
       expect(attention.getByRole("button", { name: "Merge" })).toBeDefined();
     },
   );
-  test("shows failed request CI under needs attention and colors missing required approval amber", async () => {
+  test("shows failed request CI under Needs attention and colors missing required approval amber", async () => {
     request.mockResolvedValue(
       both({
         ...page,
@@ -1142,7 +1142,7 @@ describe("Action Center requests", () => {
     );
     renderPage();
     const attention = within(
-      await screen.findByRole("region", { name: "needs attention" }),
+      await screen.findByRole("region", { name: "Needs attention" }),
     );
     expect(attention.getByRole("link", { name: "Failure" })).toBeDefined();
     expect(attention.getByText("Not approved").className).toContain("amber");
