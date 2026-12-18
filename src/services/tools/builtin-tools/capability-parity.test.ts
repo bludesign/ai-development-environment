@@ -83,6 +83,8 @@ describe("MCP capability parity", () => {
       showReviewRequestsInSidebar: false,
       showDirtyWorktreesInActionCenter: true,
       showDirtyWorktreesInSidebar: false,
+      showWorktreesWithoutRequestInActionCenter: true,
+      showWorktreesWithoutRequestInSidebar: true,
     };
     const service = {
       settings: vi.fn().mockResolvedValue({ ...settings, internal: "secret" }),

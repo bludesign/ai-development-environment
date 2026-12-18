@@ -18,9 +18,12 @@ process.env.DATABASE_URL ||= `file:${path.join(
   "production.db",
 )}`;
 
-// Apply any pending database migrations before starting the server; `migrate deploy`
-// creates a missing SQLite database (including parent directories) itself. Fail fast
-// rather than serve against a database whose migrations could not be applied.
+// The migration process and the standalone server use different working
+// directories. Resolve a relative SQLite path once, before starting either.
+const database = process.env.DATABASE_URL.match(/^file:(.+)$/i)?.[1];
+if (database && database !== ":memory:" && !path.isAbsolute(database))
+  process.env.DATABASE_URL = `file:${path.resolve(database)}`;
+
 const prismaCli = require.resolve("prisma/build/index.js");
 const migrate = spawnSync(process.execPath, [prismaCli, "migrate", "deploy"], {
   cwd: path.join(packageRoot, "prisma-runtime"),

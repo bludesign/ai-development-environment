@@ -16,7 +16,7 @@ describe("findExecutable", () => {
         env: launchdEnvironment,
         home: "/Users/test",
         platform: "darwin",
-        nodeDirectory: "/opt/homebrew/opt/node@24/bin",
+        nodeDirectory: "/opt/homebrew/opt/node@26/bin",
         isExecutable: (path) => path === "/opt/homebrew/bin/ccusage",
       }),
     ).toBe("/opt/homebrew/bin/ccusage");
@@ -28,11 +28,11 @@ describe("findExecutable", () => {
         env: launchdEnvironment,
         home: "/Users/test",
         platform: "darwin",
-        nodeDirectory: "/opt/homebrew/opt/node@24/bin",
+        nodeDirectory: "/opt/homebrew/opt/node@26/bin",
         isExecutable: (path) =>
-          path === "/opt/homebrew/opt/node@24/bin/ccusage",
+          path === "/opt/homebrew/opt/node@26/bin/ccusage",
       }),
-    ).toBe("/opt/homebrew/opt/node@24/bin/ccusage");
+    ).toBe("/opt/homebrew/opt/node@26/bin/ccusage");
   });
 
   test("prefers PATH over the fallback directories", () => {
@@ -41,7 +41,7 @@ describe("findExecutable", () => {
         env: { PATH: "/usr/bin:/Users/test/.local/bin" },
         home: "/Users/test",
         platform: "darwin",
-        nodeDirectory: "/opt/homebrew/opt/node@24/bin",
+        nodeDirectory: "/opt/homebrew/opt/node@26/bin",
         isExecutable: () => true,
       }),
     ).toBe("/usr/bin/ccusage");
@@ -57,7 +57,7 @@ describe("findExecutable", () => {
         },
         home: "/Users/test",
         platform: "darwin",
-        nodeDirectory: "/opt/homebrew/opt/node@24/bin",
+        nodeDirectory: "/opt/homebrew/opt/node@26/bin",
         isExecutable: (path) => path === "/custom/ccusage",
       }),
     ).toBe("/custom/ccusage");
@@ -69,7 +69,7 @@ describe("findExecutable", () => {
         env: launchdEnvironment,
         home: "/Users/test",
         platform: "darwin",
-        nodeDirectory: "/opt/homebrew/opt/node@24/bin",
+        nodeDirectory: "/opt/homebrew/opt/node@26/bin",
         isExecutable: () => false,
       }),
     ).toBeUndefined();
@@ -83,7 +83,7 @@ describe("repairToolPath", () => {
       env,
       home: "/Users/test",
       platform: "darwin",
-      nodeDirectory: "/opt/homebrew/opt/node@24/bin",
+      nodeDirectory: "/opt/homebrew/opt/node@26/bin",
     });
     expect(env.PATH.split(":")).toEqual([
       "/usr/bin",
@@ -94,7 +94,7 @@ describe("repairToolPath", () => {
       "/Users/test/.bun/bin",
       "/Users/test/.npm-global/bin",
       "/Users/test/.opencode/bin",
-      "/opt/homebrew/opt/node@24/bin",
+      "/opt/homebrew/opt/node@26/bin",
       "/opt/homebrew/bin",
       "/usr/local/bin",
     ]);

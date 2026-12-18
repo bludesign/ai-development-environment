@@ -202,9 +202,8 @@
     background-color: var(--background);
   }
 
-  [data-pure-black="true"] [data-slot="sidebar-inset"] > :is(header, main) {
+  [data-pure-black="true"] [data-slot="sidebar-inset"] > main {
     background-color: var(--background);
-    backdrop-filter: none;
   }
 
   :root:has([data-pure-black="true"])

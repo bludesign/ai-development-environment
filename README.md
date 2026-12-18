@@ -58,7 +58,8 @@ Keychain secret and can invalidate existing sessions and signed download links.
 Or from npm:
 
 ```bash
-npm install -g @ai-development-environment/server @ai-development-environment/control-agent
+npm install -g --allow-scripts=better-sqlite3,prisma,re2,@prisma/engines \
+  @ai-development-environment/server @ai-development-environment/control-agent
 ai-development-environment
 ```
 

@@ -65,12 +65,13 @@ describe("discovery MCP tools", () => {
     ).rejects.toThrow();
   });
 
-  test("filters dirty worktrees and projects their public Action Center fields", async () => {
+  test("filters worktrees and projects their visible Action Center reasons", async () => {
     const item = {
       key: "WORKTREE:wt",
       resourceKind: "WORKTREE",
       resourceId: "wt",
       reason: "DIRTY_WORKTREE",
+      secondaryReason: "WORKTREE_WITHOUT_REQUEST",
       status: "DIRTY",
       label: "Example",
       href: "/dashboard/worktrees/wt",
@@ -83,7 +84,7 @@ describe("discovery MCP tools", () => {
       worktree: {
         id: "wt",
         folder: "demo",
-        branch: "main",
+        branch: "feature",
         highlightColor: null,
       },
       questionBatches: [],
@@ -91,13 +92,24 @@ describe("discovery MCP tools", () => {
       failureFingerprint: null,
       dismissalFingerprint: null,
     };
+    const clean = {
+      ...item,
+      key: "WORKTREE:clean",
+      resourceId: "clean",
+      href: "/dashboard/worktrees/clean",
+      reason: "WORKTREE_WITHOUT_REQUEST",
+      secondaryReason: null,
+      status: "NO_OPEN_REQUEST",
+      worktree: { ...item.worktree, id: "clean", branch: "another-feature" },
+    };
     const list = vi.fn().mockResolvedValue({
       items: [
         { ...item, worktree: { ...item.worktree, codebase: { agent: {} } } },
+        clean,
       ],
       nextCursor: null,
-      totalCount: 1,
-      needsAttentionCount: 1,
+      totalCount: 2,
+      needsAttentionCount: 2,
       activeCount: 0,
     });
     const group = createActionCenterToolGroup({ list } as never);
@@ -108,7 +120,7 @@ describe("discovery MCP tools", () => {
       first: 50,
       resourceKinds: ["WORKTREE"],
     });
-    expect(result).toMatchObject({ page: { items: [item] } });
+    expect(result).toMatchObject({ page: { items: [item, clean] } });
     expect(result).not.toHaveProperty("page.items.0.worktree.codebase");
   });
 

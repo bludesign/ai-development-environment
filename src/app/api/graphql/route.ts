@@ -1,11 +1,7 @@
-import { startServerAndCreateNextHandler } from "@as-integrations/next";
-import { AsyncLocalStorage } from "node:async_hooks";
+import { createApolloHandler } from "./apollo-http";
 import { NextRequest } from "next/server";
 
-import {
-  SharedGraphQLServerService,
-  type GraphQLContext,
-} from "@/services/graphql-server/graphql-server.service";
+import { SharedGraphQLServerService } from "@/services/graphql-server/graphql-server.service";
 import { isAnonymousAgentEnrollment } from "@/services/graphql-server/graphql-auth";
 import {
   crossOriginError,
@@ -17,23 +13,9 @@ export const runtime = "nodejs";
 // Xcode source parsing can wait up to 320 seconds for the agent result.
 export const maxDuration = 360;
 
-let handler: ((request: NextRequest) => Promise<Response>) | null = null;
-const requestContext = new AsyncLocalStorage<GraphQLContext>();
-
-async function getHandler(): Promise<
-  (request: NextRequest) => Promise<Response>
-> {
-  if (handler === null) {
-    const server = await SharedGraphQLServerService.getServer();
-    handler = startServerAndCreateNextHandler(server, {
-      context: async (request) =>
-        requestContext.getStore() ??
-        (await SharedGraphQLServerService.createContext(request.headers)),
-    });
-  }
-
-  return handler;
-}
+const handleGraphQL = createApolloHandler(() =>
+  SharedGraphQLServerService.getServer(),
+);
 
 async function handleRequest(request: NextRequest): Promise<Response> {
   // Apollo's own CSRF prevention already demands a preflight-inducing request, so
@@ -65,8 +47,7 @@ async function handleRequest(request: NextRequest): Promise<Response> {
         );
       }
     }
-    const handlerFn = await getHandler();
-    return await requestContext.run(context, () => handlerFn(request));
+    return await handleGraphQL(request, context);
   } catch (error) {
     if (error instanceof PrincipalResolutionError) {
       return principalErrorResponse(error);

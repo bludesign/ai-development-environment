@@ -16,6 +16,7 @@ export type ActionCenterReason =
   | "FAILED"
   | "UNRUN_BUILD"
   | "DIRTY_WORKTREE"
+  | "WORKTREE_WITHOUT_REQUEST"
   | "REVIEW_REQUIRED"
   | "READY_TO_MERGE"
   | "ACTIVE";
@@ -47,6 +48,7 @@ export type ActionCenterItem = {
   key: string;
   resourceKind: ActionCenterResourceKind;
   reason: ActionCenterReason;
+  secondaryReason: ActionCenterReason | null;
   resourceId: string;
   href: string;
   displayNumber: number | null;
@@ -86,7 +88,7 @@ export type ActionCenterPageView = {
 };
 
 export const ACTION_CENTER_ITEM_FIELDS = `
-  key resourceKind reason resourceId href displayNumber label summary status phase error
+  key resourceKind reason secondaryReason resourceId href displayNumber label summary status phase error
   createdAt updatedAt failureFingerprint dismissalFingerprint
   request {
     provider repositoryId repositoryName number branch headSha url draft

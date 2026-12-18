@@ -53,6 +53,8 @@ const findMany = vi.fn();
 const findWorkflows = vi.fn();
 const findGitHubRepositories = vi.fn();
 const groupRuns = vi.fn();
+const updateLookup = vi.fn();
+const upsertPullRequest = vi.fn();
 const mergeRequest: GitLabMergeRequestView = {
   id: "mr-1",
   iid: 1,
@@ -101,8 +103,8 @@ beforeEach(() => {
   findWorkflows.mockResolvedValue([]);
   findGitHubRepositories.mockResolvedValue([]);
   const transaction = {
-    worktree: { update: vi.fn() },
-    worktreePullRequest: { deleteMany: vi.fn() },
+    worktree: { update: updateLookup },
+    worktreePullRequest: { deleteMany: vi.fn(), upsert: upsertPullRequest },
     worktreeGitLabMergeRequest: { upsert: vi.fn(), deleteMany: vi.fn() },
   };
   getPrismaClient.mockResolvedValue({
@@ -139,6 +141,224 @@ beforeEach(() => {
   jira.summary.mockResolvedValue({ summary: "Current ticket", status: "Done" });
   snapshot.snapshots.mockResolvedValue([]);
   snapshot.snapshotsForRepositoryHeads.mockResolvedValue([]);
+});
+
+test("verifies GitHub branches in batches and returns only confirmed empty lookups", async () => {
+  const canonicalOrigin = "github.com/acme/app";
+  const target = (branch: string, origin = canonicalOrigin) => ({
+    ...row(branch),
+    branch,
+    codebase: {
+      defaultBranch: "develop",
+      repository: {
+        canonicalOrigin: origin,
+        defaultBranchPatternsJson: '["release/*"]',
+      },
+    },
+  });
+  findMany.mockResolvedValue([
+    target("develop"),
+    target("release/v1"),
+    target("feature"),
+    { ...target("feature"), id: "second-checkout" },
+    target("draft"),
+    target("unknown"),
+    target("denied", "github.com/private/app"),
+    row(),
+  ]);
+  github.pullRequestsForBranches.mockImplementation(async (origin) => {
+    if (origin !== canonicalOrigin) throw new Error("Inaccessible repository");
+    return new Map<string, unknown>([
+      ["feature", null],
+      [
+        "draft",
+        {
+          id: "pr-1",
+          state: "OPEN",
+          headRefName: "draft",
+          isDraft: true,
+          headRefOid: "different-head",
+          createdAt: new Date().toISOString(),
+        },
+      ],
+    ]);
+  });
+  const verified = await service().verifyWorktreesWithoutRequest(
+    "GITHUB",
+    false,
+  );
+  expect(findMany).toHaveBeenCalledWith(
+    expect.objectContaining({
+      where: expect.objectContaining({
+        missingAt: null,
+        availability: "AVAILABLE",
+        codebase: { availability: "AVAILABLE" },
+        branch: { not: null },
+        baseAhead: { gt: 0 },
+      }),
+    }),
+  );
+  expect(github.pullRequestsForBranches).toHaveBeenCalledTimes(2);
+  expect(github.pullRequestsForBranches).toHaveBeenCalledWith(
+    canonicalOrigin,
+    ["draft", "feature", "unknown"],
+    {
+      force: false,
+      allowStaleOnError: false,
+      requestSource: "ACTION_CENTER_REQUESTS",
+    },
+  );
+  expect(upsertPullRequest).toHaveBeenCalledWith(
+    expect.objectContaining({
+      where: { worktreeId: "draft" },
+    }),
+  );
+  expect(verified).toEqual([
+    { id: "feature", branch: "feature", canonicalOrigin },
+    { id: "second-checkout", branch: "feature", canonicalOrigin },
+  ]);
+  expect(updateLookup).toHaveBeenCalledWith(
+    expect.objectContaining({
+      where: {
+        id: "feature",
+        branch: "feature",
+        missingAt: null,
+        availability: "AVAILABLE",
+        pullRequestLookupAt: null,
+        codebase: {
+          availability: "AVAILABLE",
+          repository: { canonicalOrigin },
+        },
+      },
+      data: {
+        pullRequestLookupAt: expect.any(Date),
+        pullRequestLookupBranch: "feature",
+        pullRequestLookupOrigin: canonicalOrigin,
+      },
+    }),
+  );
+  expect(gitlab.mergeRequestForBranch).not.toHaveBeenCalled();
+});
+
+test("does not restore a cached GitHub PR after a single-branch refresh cleared it", async () => {
+  const canonicalOrigin = "github.com/acme/app";
+  const target = row();
+  target.codebase.repository.canonicalOrigin = canonicalOrigin;
+  const { branch, id } = target;
+  findMany.mockResolvedValue([
+    {
+      ...target,
+      pullRequestLookupAt: new Date(),
+      pullRequestLookupOrigin: canonicalOrigin,
+      pullRequestLookupBranch: branch,
+    },
+    { ...target, id: "other", branch: "other" },
+  ]);
+  github.pullRequestsForBranches
+    .mockResolvedValueOnce(
+      new Map([
+        [branch, { id: "closed", headRefName: branch, state: "OPEN" }],
+        ["other", null],
+      ]),
+    )
+    .mockResolvedValueOnce(new Map([[branch, null]]));
+  const verified = await service().verifyWorktreesWithoutRequest(
+    "GITHUB",
+    false,
+  );
+  expect(github.pullRequestsForBranches).toHaveBeenLastCalledWith(
+    canonicalOrigin,
+    [branch],
+    expect.objectContaining({ force: true, allowStaleOnError: false }),
+  );
+  expect(verified).toContainEqual({ id, branch, canonicalOrigin });
+  expect(upsertPullRequest).not.toHaveBeenCalled();
+});
+
+test("refreshes GitLab branch associations without stale fallbacks or unrelated enrichment", async () => {
+  const canonicalOrigin = row().codebase.repository.canonicalOrigin;
+  const unsupported = row("unmanaged");
+  unsupported.codebase.repository.canonicalOrigin =
+    "gitlab.example/unmanaged/repo";
+  findMany.mockResolvedValue([
+    row(),
+    unsupported,
+    { ...row("failed"), branch: "failed" },
+    { ...row("empty"), branch: "empty" },
+    { ...row("switched"), branch: "switched" },
+  ]);
+  gitlab.projectForCanonicalOrigin.mockImplementation(async (origin) =>
+    origin === canonicalOrigin ? { id: "42" } : null,
+  );
+  gitlab.mergeRequestForBranch.mockImplementation(async (_, branch) => {
+    if (branch === "failed") throw new Error("Unavailable");
+    return branch === mergeRequest.sourceBranch ? mergeRequest : null;
+  });
+  updateLookup.mockImplementation(async ({ where }) => {
+    if (where.id === "switched") throw { code: "P2025" };
+  });
+  const verified = await service().verifyWorktreesWithoutRequest(
+    "GITLAB",
+    true,
+  );
+  expect(gitlab.mergeRequestForBranch).toHaveBeenCalledTimes(4);
+  expect(gitlab.mergeRequestForBranch).toHaveBeenCalledWith(
+    "42",
+    "empty",
+    true,
+    { allowStaleOnError: false },
+  );
+  expect(verified).toEqual([{ id: "empty", branch: "empty", canonicalOrigin }]);
+  expect(github.pullRequestsForBranches).not.toHaveBeenCalled();
+  expect(gitlab.pipelinesForCommit).not.toHaveBeenCalled();
+  expect(gitlab.mergeRequestSummary).not.toHaveBeenCalled();
+  expect(jira.summary).not.toHaveBeenCalled();
+});
+
+test.each([
+  { label: "empty", cached: null },
+  { label: "superseded", cached: { ...mergeRequest, id: "mr-older" } },
+])(
+  "preserves an attached request when a cached $label lookup cannot be confirmed",
+  async ({ cached }) => {
+    const target = row();
+    const { canonicalOrigin } = target.codebase.repository;
+    findMany.mockResolvedValue([
+      {
+        ...target,
+        pullRequestLookupOrigin: canonicalOrigin,
+        pullRequestLookupBranch: target.branch,
+        pullRequestLookupAt: new Date(),
+        gitLabMergeRequest: { gitlabId: "mr-1", state: "OPENED" },
+      },
+    ]);
+    gitlab.mergeRequestForBranch
+      .mockResolvedValueOnce(cached)
+      .mockRejectedValueOnce(new Error("Unavailable"));
+    await expect(
+      service().verifyWorktreesWithoutRequest("GITLAB", false),
+    ).resolves.toEqual([]);
+    expect(gitlab.mergeRequestForBranch).toHaveBeenLastCalledWith(
+      "42",
+      target.branch,
+      true,
+      { allowStaleOnError: false },
+    );
+    expect(updateLookup).not.toHaveBeenCalled();
+  },
+);
+
+test("discards provider lookups that finish after a connection change", async () => {
+  let current = true;
+  gitlab.mergeRequestForBranch.mockImplementation(async () => {
+    current = false;
+    return null;
+  });
+  await expect(
+    service().verifyWorktreesWithoutRequest("GITLAB", false, () => current),
+  ).resolves.toEqual([]);
+  expect(gitlab.mergeRequestForBranch).toHaveBeenCalledOnce();
+  expect(updateLookup).not.toHaveBeenCalled();
 });
 
 test.each([

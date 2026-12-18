@@ -24,10 +24,34 @@ test("Pure Black follows the system and account links work in the sidebar", asyn
   await page.goto("/en/system/settings");
   const toggle = page.getByRole("switch", { name: "Pure Black" });
   const canvas = page.locator('[data-slot="sidebar-inset"]');
+  const header = page.locator('[data-slot="app-header"]');
   const darkTheme = page.locator(
     'head meta[name="theme-color"][media="(prefers-color-scheme: dark)"]',
   );
   const account = page.getByRole("button", { name: /Avery Morgan/ });
+  async function expectMatchingHeaders() {
+    const color = await header.evaluate(
+      (element) => getComputedStyle(element).backgroundColor,
+    );
+    // The transparent sidebar headers show the background of their containers.
+    const sidebars = page.locator('[data-sidebar="sidebar"]');
+    if (!isMobile) {
+      await expect(sidebars).toHaveCount(2);
+      for (const sidebar of await sidebars.all()) {
+        await expect(sidebar).toHaveCSS("background-color", color);
+      }
+      return;
+    }
+    for (const panel of ["navigation", "notifications"]) {
+      await page
+        .getByRole("button", { name: `Show ${panel}`, exact: true })
+        .click();
+      await expect(sidebars).toHaveCSS("background-color", color);
+      await sidebars.getByRole("button", { name: `Close ${panel}` }).click();
+      await expect(sidebars).toHaveCount(0);
+    }
+  }
+
   async function openAccount() {
     if (isMobile)
       await page
@@ -39,11 +63,13 @@ test("Pure Black follows the system and account links work in the sidebar", asyn
   const light = await canvas.evaluate(
     (element) => getComputedStyle(element).backgroundColor,
   );
+  await expectMatchingHeaders();
   await page.emulateMedia({ colorScheme: "dark" });
   const dark = await canvas.evaluate(
     (element) => getComputedStyle(element).backgroundColor,
   );
   expect(light).not.toBe(dark);
+  await expectMatchingHeaders();
   await expect(darkTheme).toHaveAttribute("content", "#252525");
   await expect(toggle).not.toBeChecked();
   await toggle.click();
@@ -51,13 +77,12 @@ test("Pure Black follows the system and account links work in the sidebar", asyn
   await expect(toggle).toBeEnabled();
   await expect(darkTheme).toHaveAttribute("content", "#000000");
   await expect(canvas).toHaveCSS("background-color", "rgb(0, 0, 0)");
-  await expect(page.locator('[data-slot="app-header"]')).toHaveCSS(
-    "background-color",
-    "rgb(0, 0, 0)",
-  );
+  await expect(header).toHaveCSS("background-color", "rgb(10, 10, 10)");
+  await expectMatchingHeaders();
   await page.emulateMedia({ colorScheme: "light" });
   await expect(canvas).toHaveCSS("background-color", light);
   await expect(toggle).toBeChecked();
+  await expectMatchingHeaders();
   await page.emulateMedia({ colorScheme: "dark" });
   await openAccount();
   const menu = page.getByRole("menu");

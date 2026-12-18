@@ -4444,6 +4444,93 @@ describe("GitHub service", () => {
   );
 
   test.each([
+    ["FAILURE", "SUCCESS", "APPROVED", "pipeline failed"],
+    ["SUCCESS", "PENDING", "APPROVED", "Wait for checks"],
+    ["SUCCESS", "SUCCESS", "CHANGES_REQUESTED", "approval status"],
+    ["SUCCESS", "SUCCESS", undefined, "approval status"],
+    [null, null, null, null],
+    ["SUCCESS", "SUCCESS", "APPROVED", null],
+  ] as const)(
+    "rechecks Action Center rollup %s, check %s and approval %s before submitting",
+    async (rollup, check, approval, blocker) => {
+      const pr = {
+        id: "pr-17",
+        state: "OPEN",
+        isDraft: false,
+        mergeable: "MERGEABLE",
+        mergeStateStatus: "CLEAN",
+        headRefOid: "reviewed-head",
+        headRefName: "feature",
+        headRepository: { nameWithOwner: "acme/widgets" },
+        baseRefName: "main",
+      };
+      const responseFor = (pullRequest: typeof pr) => ({
+        data: {
+          viewer: { email: "" },
+          repository: {
+            squashMergeAllowed: true,
+            viewerPermission: "WRITE",
+            pullRequest,
+          },
+        },
+        fetchedAt: new Date(),
+      });
+      const fresh = {
+        ...pr,
+        reviewDecision: approval,
+        statusCheckRollup: rollup && {
+          state: rollup,
+          contexts: {
+            nodes: [{ __typename: "StatusContext", state: check }],
+            pageInfo: { hasNextPage: false },
+          },
+        },
+      };
+      cacheClient.query
+        .mockResolvedValueOnce(responseFor(pr))
+        .mockResolvedValueOnce(responseFor(fresh));
+      const submit = vi.fn(async () =>
+        response({
+          data: {
+            mergePullRequest: { pullRequest: { ...pr, state: "MERGED" } },
+          },
+        }),
+      );
+      vi.stubGlobal("fetch", submit);
+      const merge = new GitHubService().mergePullRequest({
+        owner: "acme",
+        name: "widgets",
+        number: 17,
+        method: "SQUASH",
+        commitHeadline: "Ship feature",
+        commitBody: "",
+        reviewedMerge: {
+          itemId: "batch-item",
+          requireActionCenterReadiness: true,
+          headSha: pr.headRefOid,
+          sourceBranch: pr.headRefName,
+          sourceOrigin: "github.com/acme/widgets",
+          targetBranch: pr.baseRefName,
+        },
+      });
+      if (blocker) {
+        await expect(merge).rejects.toThrow(blocker);
+        expect(submit).not.toHaveBeenCalled();
+      } else {
+        await expect(merge).resolves.toMatchObject({ state: "MERGED" });
+        expect(submit).toHaveBeenCalledOnce();
+      }
+      expect(cacheClient.query).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          query: expect.stringMatching(/reviewDecision\s+statusCheckRollup/),
+          force: true,
+          allowStaleOnError: false,
+        }),
+      );
+    },
+  );
+
+  test.each([
     "same request",
     "new source",
     "new target",
@@ -4908,6 +4995,7 @@ describe("GitHub service", () => {
     });
 
     expect(page.items[0]).toMatchObject({
+      sourceOrigin: "github.com/acme/widgets",
       worktreeId: "worktree-1",
       worktreeHighlightColor: "violet",
     });
@@ -4964,6 +5052,7 @@ describe("GitHub service", () => {
     });
 
     expect(page.items[0]).toMatchObject({
+      sourceOrigin: null,
       worktreeId: null,
       worktreeHighlightColor: null,
     });

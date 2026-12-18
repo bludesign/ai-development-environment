@@ -423,7 +423,11 @@ test("project invalidation also expires global merge-request discovery", async (
             { endpoint: { contains: "/projects/21/" } },
             {
               operation: {
-                in: ["GitLabMergeRequests", "GitLabCommentMergeRequests"],
+                in: [
+                  "GitLabMergeRequests",
+                  "GitLabCommentMergeRequests",
+                  "GitLabWorktreeMergeRequests",
+                ],
               },
               endpoint: { contains: "/api/v4/merge_requests?" },
             },

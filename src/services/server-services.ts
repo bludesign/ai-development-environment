@@ -228,6 +228,7 @@ function createServerServices(): ServerServices {
     gitLabService,
     pollingService,
     notificationsService,
+    worktreesService,
   );
   const systemStatusService = new SystemStatusService(
     ccusageService,
@@ -393,6 +394,8 @@ function createServerServices(): ServerServices {
     gitLabService,
     worktreeAutomationService,
     gitLabMergeService,
+    actionCenterService,
+    worktreesService,
     pollingService,
   );
   worktreeMergeService.startRuntime();

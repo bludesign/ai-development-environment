@@ -22,6 +22,7 @@ beforeEach(async () => {
   for (const path of [
     "prisma/migrations/20261030120000_action_center_sidebar_preferences/migration.sql",
     "prisma/migrations/20261212120000_action_center_dirty_worktrees/migration.sql",
+    "prisma/migrations/20261217190000_action_center_worktrees_without_request/migration.sql",
   ]) {
     const migration = readFileSync(path, "utf8");
     for (const statement of migration.split(";").filter((sql) => sql.trim()))
@@ -39,7 +40,7 @@ afterEach(async () => {
   await prisma.$disconnect();
 });
 
-test("migration leaves dirty cards off and preserves existing request settings", async () => {
+test("migration leaves worktree cards off and preserves existing request settings", async () => {
   expect(await new ActionCenterService().settings()).toMatchObject({
     maximumRequestAgeDays: 15,
     showMyRequestsInSidebar: false,
@@ -49,6 +50,8 @@ test("migration leaves dirty cards off and preserves existing request settings",
     showWorktreeCountsInSidebar: true,
     showDirtyWorktreesInActionCenter: false,
     showDirtyWorktreesInSidebar: true,
+    showWorktreesWithoutRequestInActionCenter: false,
+    showWorktreesWithoutRequestInSidebar: true,
   });
 });
 
@@ -68,6 +71,8 @@ test("persists preferences, streams changes, and preserves them for clients send
       showWorktreeCountsInSidebar: false,
       showDirtyWorktreesInActionCenter: true,
       showDirtyWorktreesInSidebar: false,
+      showWorktreesWithoutRequestInActionCenter: true,
+      showWorktreesWithoutRequestInSidebar: false,
     });
     expect(await events.next()).toMatchObject({
       value: { actionCenterSettingsChanged: saved },
@@ -76,6 +81,7 @@ test("persists preferences, streams changes, and preserves them for clients send
       ...input,
       confirmClearAllNotifications: null,
       showDirtyWorktreesInSidebar: null,
+      showWorktreesWithoutRequestInActionCenter: null,
     });
     expect(await service.settings()).toMatchObject({
       confirmClearAllNotifications: false,
@@ -83,13 +89,15 @@ test("persists preferences, streams changes, and preserves them for clients send
       showWorktreeCountsInSidebar: false,
       showDirtyWorktreesInActionCenter: true,
       showDirtyWorktreesInSidebar: false,
+      showWorktreesWithoutRequestInActionCenter: true,
+      showWorktreesWithoutRequestInSidebar: false,
     });
   } finally {
     await events.return?.();
   }
 });
 
-test("new installations default to counters on and dirty cards off", async () => {
+test("new installations default to counters on and worktree cards off", async () => {
   await prisma.actionCenterSettings.deleteMany();
   expect(await new ActionCenterService().settings()).toMatchObject({
     confirmClearAllNotifications: true,
@@ -97,5 +105,7 @@ test("new installations default to counters on and dirty cards off", async () =>
     showWorktreeCountsInSidebar: true,
     showDirtyWorktreesInActionCenter: false,
     showDirtyWorktreesInSidebar: true,
+    showWorktreesWithoutRequestInActionCenter: false,
+    showWorktreesWithoutRequestInSidebar: true,
   });
 });

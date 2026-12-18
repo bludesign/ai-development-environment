@@ -25,7 +25,7 @@ jobs:
       tag: ${{ steps.tag.outputs.tag }}
     steps:
       - name: Checkout pushed code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           ref: ${{ github.sha }}
@@ -79,7 +79,7 @@ jobs:
       contents: write
     steps:
       - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
@@ -110,7 +110,7 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
       - name: Create GitHub release
-        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           RELEASE_TAG: ${{ steps.release.outputs.tag }}
         with:
@@ -150,7 +150,7 @@ jobs:
       contents: read
     steps:
       - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
@@ -180,34 +180,39 @@ jobs:
 
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
-      - name: Update Homebrew formula
-        uses: mislav/bump-homebrew-formula-action@f865c8b0dbebd6e263cc06782a0e974c61cf12d2 # v4
-        with:
-          formula-name: ai-development-environment
-          tag-name: ${{ steps.release.outputs.tag }}
-          download-url: https://github.com/bludesign/ai-development-environment/archive/refs/tags/${{ steps.release.outputs.tag }}.tar.gz
-          homebrew-tap: bludesign/homebrew-ai-development-environment
-          base-branch: main
-          create-pullrequest: false
-          create-branch: false
-        env:
-          COMMITTER_TOKEN: ${{ secrets.COMMITTER_TOKEN }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Update Homebrew service settings and control agent formula
-        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+      - name: Update Homebrew server and control agent formulas
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           RELEASE_TAG: ${{ steps.release.outputs.tag }}
         with:
           github-token: ${{ secrets.COMMITTER_TOKEN }}
           script: |
             const crypto = require("node:crypto");
+            const { updateHomebrewFormula } = require("./scripts/homebrew-formula.cjs");
             const owner = "bludesign";
             const repo = "homebrew-ai-development-environment";
             const path = "Formula/control-agent.rb";
             const branch = "main";
             const tag = process.env.RELEASE_TAG;
             const url = `https://github.com/${context.repo.owner}/${context.repo.repo}/archive/refs/tags/${tag}.tar.gz`;
+
+            // Use the tagged runtime even when rerunning the workflow for an older release.
+            const { stdout } = await exec.getExecOutput("git", ["show", `${tag}:.tool-versions`], { silent: true });
+            const nodeVersion = stdout.match(/^nodejs (\d+)\.(\d+)\.(\d+)$/m);
+            if (!nodeVersion || !["24", "26"].includes(nodeVersion[1])) {
+              throw new Error("Release does not specify a supported Node.js runtime");
+            }
+            const stableNode = `node@${nodeVersion[1]}`;
+            const archive = await fetch(url);
+            if (!archive.ok) {
+              throw new Error(`Unable to download ${url}: ${archive.status} ${archive.statusText}`);
+            }
+            const sha256 = crypto
+              .createHash("sha256")
+              .update(Buffer.from(await archive.arrayBuffer()))
+              .digest("hex");
+
+            const release = { stableNode, url, sha256 };
 
             // The server handles interactive requests while agents run builds on
             // the same host. Keep launchd from throttling its CPU and disk I/O.
@@ -218,7 +223,8 @@ jobs:
             if (Array.isArray(serverResponse.data) || serverResponse.data.type !== "file") {
               throw new Error(`${serverPath} is not a file`);
             }
-            const serverFormula = Buffer.from(serverResponse.data.content, "base64").toString("utf8");
+            const originalServer = Buffer.from(serverResponse.data.content, "base64").toString("utf8");
+            const serverFormula = updateHomebrewFormula(originalServer, { ...release, path: serverPath });
             const serverService = /(^  service do\n)([\s\S]*?)(^  end$)/m;
             if (!serverService.test(serverFormula)) {
               throw new Error(`${serverPath} is missing the service block`);
@@ -230,24 +236,6 @@ jobs:
                 : `${processType}${body}`;
               return `${start}${settings}${end}`;
             });
-            if (responsiveServerFormula !== serverFormula) {
-              await github.rest.repos.createOrUpdateFileContents({
-                owner, repo, path: serverPath, branch,
-                sha: serverResponse.data.sha,
-                message: "Run the server with interactive service priority",
-                content: Buffer.from(responsiveServerFormula).toString("base64"),
-              });
-            }
-
-            const archive = await fetch(url);
-            if (!archive.ok) {
-              throw new Error(`Unable to download ${url}: ${archive.status} ${archive.statusText}`);
-            }
-            const sha256 = crypto
-              .createHash("sha256")
-              .update(Buffer.from(await archive.arrayBuffer()))
-              .digest("hex");
-
             const response = await github.rest.repos.getContent({
               owner,
               repo,
@@ -258,24 +246,8 @@ jobs:
               throw new Error(`${path} is not a file`);
             }
 
-            let formula = Buffer.from(response.data.content, "base64").toString("utf8");
-            const urlLine = `  url "${url}"`;
-            const shaLine = `  sha256 "${sha256}"`;
-
-            if (/^  url ".*"$/m.test(formula)) {
-              formula = formula.replace(/^  url ".*"$/m, urlLine);
-            } else {
-              formula = formula.replace(
-                /^(  homepage ".*"$)/m,
-                `$1\n${urlLine}`,
-              );
-            }
-
-            if (/^  sha256 ".*"$/m.test(formula)) {
-              formula = formula.replace(/^  sha256 ".*"$/m, shaLine);
-            } else {
-              formula = formula.replace(urlLine, `${urlLine}\n${shaLine}`);
-            }
+            const originalAgent = Buffer.from(response.data.content, "base64").toString("utf8");
+            let formula = updateHomebrewFormula(originalAgent, { ...release, path });
 
             // Source archives keep the development package version. Stamp the
             // formula's release version before esbuild embeds the manifest.
@@ -288,6 +260,17 @@ jobs:
               formula = formula.replace(buildCommand, `${versionCommand}\n${buildCommand}`);
             }
 
+            // Validate both formulas before publishing either archive with its runtime.
+            if (responsiveServerFormula !== originalServer) {
+              await github.rest.repos.createOrUpdateFileContents({
+                owner, repo, path: serverPath, branch,
+                sha: serverResponse.data.sha,
+                message: `ai-development-environment ${tag} (${stableNode})`,
+                content: Buffer.from(responsiveServerFormula).toString("base64"),
+              });
+            }
+
+            if (formula === originalAgent) return;
             await github.rest.repos.createOrUpdateFileContents({
               owner,
               repo,
@@ -313,7 +296,7 @@ jobs:
       NPM_CONFIG_REGISTRY: https://registry.npmjs.org
     steps:
       - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
@@ -348,9 +331,9 @@ jobs:
         run: git checkout "refs/tags/${{ steps.release.outputs.tag }}"
 
       - name: Set up Node.js
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24
+          node-version: 26.15.1
 
       - name: Check whether server is already published
         id: published
@@ -398,7 +381,7 @@ jobs:
       NPM_CONFIG_REGISTRY: https://registry.npmjs.org
     steps:
       - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
@@ -433,9 +416,9 @@ jobs:
         run: git checkout "refs/tags/${{ steps.release.outputs.tag }}"
 
       - name: Set up Node.js
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24
+          node-version: 26.15.1
 
       - name: Check whether control-agent is already published
         id: published
@@ -489,7 +472,7 @@ jobs:
       AGENT_IMAGE_DESCRIPTION: Containerized control agent for the AI Development Environment.
     steps:
       - name: Checkout release tag
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event_name == 'push' && needs.tag.outputs.tag || inputs.tag }}
           fetch-depth: 0
@@ -530,13 +513,13 @@ jobs:
           fi
 
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@96fe6ef7f33517b61c61be40b68a1882f3264fb8 # v4
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -544,7 +527,7 @@ jobs:
 
       - name: Extract server image metadata
         id: server-metadata
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         env:
           DOCKER_METADATA_ANNOTATIONS_LEVELS: manifest,index
         with:
@@ -559,7 +542,7 @@ jobs:
 
       - name: Build and publish server image
         id: server-publish
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: linux/amd64,linux/arm64
@@ -573,7 +556,7 @@ jobs:
           sbom: true
 
       - name: Generate server artifact attestation
-        uses: actions/attest@508db95dd578ae2727ebd6217d5ba78e4fbda05d # v4
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-name: ${{ env.REGISTRY }}/${{ env.SERVER_IMAGE_NAME }}
           subject-digest: ${{ steps.server-publish.outputs.digest }}
@@ -581,7 +564,7 @@ jobs:
 
       - name: Extract control-agent image metadata
         id: agent-metadata
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         env:
           DOCKER_METADATA_ANNOTATIONS_LEVELS: manifest,index
         with:
@@ -596,7 +579,7 @@ jobs:
 
       - name: Build and publish control-agent image
         id: agent-publish
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: agent.Dockerfile
@@ -611,7 +594,7 @@ jobs:
           sbom: true
 
       - name: Generate control-agent artifact attestation
-        uses: actions/attest@508db95dd578ae2727ebd6217d5ba78e4fbda05d # v4
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-name: ${{ env.REGISTRY }}/${{ env.AGENT_IMAGE_NAME }}
           subject-digest: ${{ steps.agent-publish.outputs.digest }}

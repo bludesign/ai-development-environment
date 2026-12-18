@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 
-FROM --platform=$BUILDPLATFORM node:24.18.0-bookworm-slim AS builder
+FROM --platform=$BUILDPLATFORM node:26.15.1-bookworm-slim AS builder
 
 ARG VERSION=0.0.0
 
@@ -8,7 +8,7 @@ ENV NEXT_TELEMETRY_DISABLED=1
 
 WORKDIR /app
 
-COPY package.json package-lock.json ./
+COPY package.json package-lock.json .npmrc ./
 COPY packages/agent-contract/package.json packages/agent-contract/package.json
 COPY packages/control-agent/package.json packages/control-agent/package.json
 
@@ -19,7 +19,7 @@ COPY . .
 RUN npm run build \
     && node scripts/prepare-npm-server-package.mjs --version "$VERSION"
 
-FROM node:24.18.0-bookworm-slim AS runtime-dependencies
+FROM node:26.15.1-bookworm-slim AS runtime-dependencies
 
 ENV NODE_ENV=production \
     NEXT_TELEMETRY_DISABLED=1
@@ -39,9 +39,9 @@ COPY --from=builder /app/.npm-staging/server ./
 
 # The staged server manifest installs native modules for the target platform while keeping
 # the Next.js build platform-independent. This makes one Dockerfile work for amd64 and arm64.
-RUN --mount=type=cache,target=/root/.npm npm install --omit=dev --no-audit --no-fund
+RUN --mount=type=cache,target=/root/.npm npm install --min-release-age=2 --omit=dev --no-audit --no-fund
 
-FROM node:24.18.0-bookworm-slim AS runner
+FROM node:26.15.1-bookworm-slim AS runner
 
 ENV NODE_ENV=production \
     NEXT_TELEMETRY_DISABLED=1 \

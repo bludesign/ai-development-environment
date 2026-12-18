@@ -62,21 +62,24 @@ test("an open subscription follows preference changes without double notificatio
     .spyOn(service, "settings")
     .mockResolvedValue(ACTION_CENTER_DEFAULTS);
   const changes = service.subscribe();
-  const saved = (enabled: boolean) => {
+  const saved = (dirty: boolean, withoutRequest: boolean) => {
     agentEventBus.publish(ACTION_CENTER_SETTINGS_CHANGED_TOPIC, {
       actionCenterSettingsChanged: {
-        showDirtyWorktreesInActionCenter: enabled,
+        showDirtyWorktreesInActionCenter: dirty,
+        showWorktreesWithoutRequestInActionCenter: withoutRequest,
       },
     });
     agentEventBus.publish(ACTION_CENTER_CHANGED_TOPIC, signal);
   };
   try {
     scan("disabled");
-    saved(true);
-    scan("enabled");
-    saved(false);
+    saved(true, false);
+    scan("dirty-enabled");
+    saved(false, true);
+    scan("without-request-enabled");
+    saved(false, false);
     scan(null);
-    for (let i = 0; i < 3; ++i)
+    for (let i = 0; i < 5; ++i)
       expect((await changes.next()).value).toEqual(signal);
     expect(settings).toHaveBeenCalledTimes(1);
     // Let any extra queued events resolve before closing the pending read.

@@ -15,7 +15,10 @@ import {
 import type { LucideIcon } from "lucide-react";
 import { useTranslations } from "next-intl";
 
-import { WorktreeQuickActions } from "./worktree-quick-actions";
+import {
+  WorktreeQuickActionBadges,
+  WorktreeQuickActions,
+} from "./worktree-quick-actions";
 import { RequestMergeAction, RequestStatus } from "./request-status";
 import { DateTime } from "@/components/common/date-time";
 import { RunBuildControls } from "@/components/builds/run-build-controls";
@@ -85,7 +88,8 @@ function reasonClass(
   if (
     reason === "QUESTION" ||
     reason === "REVIEW_REQUIRED" ||
-    reason === "DIRTY_WORKTREE"
+    reason === "DIRTY_WORKTREE" ||
+    reason === "WORKTREE_WITHOUT_REQUEST"
   )
     return "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300";
   if (reason === "UNRUN_BUILD")
@@ -111,14 +115,13 @@ export function ActionCenterItem({
   const Icon = KIND_ICONS[item.resourceKind];
   const kind = t(`kinds.${item.resourceKind}`);
   const title = itemTitle(item, kind);
-  const dirtyWorktree =
-    item.resourceKind === "WORKTREE" && item.reason === "DIRTY_WORKTREE";
+  const isWorktree = item.resourceKind === "WORKTREE";
   const color = item.worktree?.highlightColor;
   const worktreePath = item.worktree
     ? (item.worktree.relativePath ?? worktreeName(item.worktree.folder))
     : null;
   const worktreeLocation =
-    dirtyWorktree && item.summary
+    isWorktree && item.summary
       ? `${item.summary} · ${worktreePath}`
       : worktreePath;
   const worktreeLabel = item.worktree
@@ -127,7 +130,7 @@ export function ActionCenterItem({
   const branch =
     item.request?.branch ??
     item.worktree?.branch ??
-    (dirtyWorktree ? worktreesT("detached") : "—");
+    (isWorktree ? worktreesT("detached") : "—");
   const rawWorktreeSummary =
     item.resourceKind === "WORKFLOW" &&
     item.worktree &&
@@ -142,18 +145,21 @@ export function ActionCenterItem({
       ? runLabels.phase(item.phase)
       : formatEnumLabel(item.phase)
     : null;
-  const reasonBadge =
-    item.request && item.reason === "FAILED" ? null : (
+  const reasonBadges = [item.reason, item.secondaryReason].map((reason) => {
+    if (!reason || (item.request && reason === "FAILED")) return null;
+    return (
       <Badge
+        key={reason}
         className={cn(
           compact && "h-4 px-1.5 py-0 text-[9px] leading-none",
-          reasonClass(item.reason),
+          reasonClass(reason),
         )}
-        variant={item.reason === "FAILED" ? "destructive" : "outline"}
+        variant={reason === "FAILED" ? "destructive" : "outline"}
       >
-        {t(`reasons.${item.reason}`)}
+        {t(`reasons.${reason}`)}
       </Badge>
     );
+  });
 
   const acknowledgeFailure = async () => {
     setAcknowledging(true);
@@ -200,7 +206,7 @@ export function ActionCenterItem({
             failingPipelines={item.request.failingPipelines ?? []}
           />
         )}
-      {!compact && dirtyWorktree && item.worktree?.codebaseRepositoryId && (
+      {!compact && isWorktree && item.worktree?.codebaseRepositoryId && (
         <WorktreeQuickActions
           key={`${item.worktree.id}:${item.worktree.branch}:${item.worktree.headSha}`}
           kind="STANDARD"
@@ -265,7 +271,7 @@ export function ActionCenterItem({
     >
       <GitBranch className="size-3 shrink-0" />
       <span className="min-w-0 truncate">
-        {compact || dirtyWorktree ? branch : worktreeLabel}
+        {compact || isWorktree ? branch : worktreeLabel}
       </span>
     </Link>
   );
@@ -295,7 +301,7 @@ export function ActionCenterItem({
 
   if (compact) {
     const question = item.questionBatches[0]?.questions[0];
-    const description = dirtyWorktree ? worktreeLocation : item.label;
+    const description = isWorktree ? worktreeLocation : item.label;
     return (
       <div
         className={cn(
@@ -328,11 +334,13 @@ export function ActionCenterItem({
                 </p>
               )}
           </div>
-          {!item.request && reasonBadge}
+          {!item.request && (
+            <div className="flex flex-col items-end gap-1">{reasonBadges}</div>
+          )}
         </div>
         {item.request && (
           <RequestStatus item={item} compact>
-            {reasonBadge}
+            {reasonBadges}
           </RequestStatus>
         )}
         {question && (
@@ -411,7 +419,7 @@ export function ActionCenterItem({
             >
               {item.request ? (
                 item.request.repositoryName
-              ) : dirtyWorktree ? (
+              ) : isWorktree ? (
                 worktreeLocation
               ) : rawWorktreeSummary && item.worktree ? (
                 <Link
@@ -435,15 +443,21 @@ export function ActionCenterItem({
       <CardContent className="space-y-4">
         {item.request ? (
           <RequestStatus item={item}>
-            {reasonBadge}
+            {reasonBadges}
             <span className="text-xs text-muted-foreground">
               <DateTime value={item.updatedAt} />
             </span>
           </RequestStatus>
         ) : (
           <div className="flex flex-wrap items-center gap-2">
-            {reasonBadge}
-            {!dirtyWorktree && <Badge variant="secondary">{statusLabel}</Badge>}
+            {reasonBadges}
+            {isWorktree && item.worktree?.codebaseRepositoryId && (
+              <WorktreeQuickActionBadges
+                repositoryId={item.worktree.codebaseRepositoryId}
+                worktreeId={item.worktree.id}
+              />
+            )}
+            {!isWorktree && <Badge variant="secondary">{statusLabel}</Badge>}
             {item.phase && item.phase !== item.status && (
               <Badge variant="outline">{phaseLabel}</Badge>
             )}

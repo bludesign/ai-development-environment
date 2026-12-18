@@ -267,6 +267,14 @@ afterEach(() => {
 });
 
 describe("merge readiness", () => {
+  test("reports the source checkout origin for a fork merge request", async () => {
+    const { service } = setup();
+    expect(await service.summary(mr)).toMatchObject({
+      sourceOrigin: "gitlab.test/fork/repo",
+      projectPath: "team/repo",
+    });
+  });
+
   test("distinguishes immediate blockers from requirements native auto-merge may wait for", () => {
     expect(
       gitLabMergeBlocker(

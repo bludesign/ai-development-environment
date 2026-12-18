@@ -5,10 +5,11 @@ Prebuilt Next.js standalone server for the [AI Development Environment](https://
 ## Install
 
 ```bash
-npm install -g @ai-development-environment/server
+npm install -g --allow-scripts=better-sqlite3,prisma,re2,@prisma/engines \
+  @ai-development-environment/server
 ```
 
-Requires Node.js 24 (`>=24.16.0 <25`).
+Requires Node.js 26 (`>=26.15.1 <27`). The `--allow-scripts` flag lets npm 12 install the native binaries and Prisma engines for this command.
 
 ## Run
 

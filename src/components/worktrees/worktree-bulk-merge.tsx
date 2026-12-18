@@ -96,7 +96,11 @@ type Batch = {
   updatedAt: string;
 };
 
-type Scope = { appId: string | null; agentId: string | null };
+type Scope = {
+  surface: "WORKTREES" | "ACTION_CENTER";
+  appId: string | null;
+  agentId: string | null;
+};
 const wrappingButton =
   "h-auto max-w-full min-w-0 py-1.5 wrap-anywhere whitespace-normal";
 
@@ -222,7 +226,7 @@ function useMergeBatches(scope: Scope, onReload: () => Promise<void>) {
   const [error, setError] = useState<string | null>(null);
   const latest = useRef<Batch[]>([]);
   const revision = useRef(0);
-  const { appId, agentId } = scope;
+  const { surface, appId, agentId } = scope;
 
   const record = useCallback((batch: Batch) => {
     ++revision.current;
@@ -238,10 +242,10 @@ function useMergeBatches(scope: Scope, onReload: () => Promise<void>) {
         const { worktreeMergeBatches: next = [] } = await controlPlaneRequest<{
           worktreeMergeBatches: Batch[];
         }>(
-          `query WorktreeMergeBatches($appId: ID, $agentId: ID) {
-          worktreeMergeBatches(appId: $appId, agentId: $agentId) { ${BATCH_FIELDS} }
+          `query WorktreeMergeBatches($surface: WorktreeMergeSurface!, $appId: ID, $agentId: ID) {
+          worktreeMergeBatches(surface: $surface, appId: $appId, agentId: $agentId) { ${BATCH_FIELDS} }
         }`,
-          { appId, agentId },
+          { surface, appId, agentId },
           { signal },
         );
         if (signal?.aborted || current !== revision.current) return;
@@ -291,7 +295,7 @@ function useMergeBatches(scope: Scope, onReload: () => Promise<void>) {
           setError(errorMessage(value));
       }
     },
-    [agentId, appId, onReload],
+    [agentId, appId, onReload, surface],
   );
 
   const activeCount = batches.filter(
@@ -331,12 +335,14 @@ function useMergeBatches(scope: Scope, onReload: () => Promise<void>) {
 }
 
 export function WorktreeBulkMerge({
+  surface = "WORKTREES",
   appId,
   agentId,
   disabled,
   onReload,
   renderHeader,
 }: {
+  surface?: Scope["surface"];
   appId?: string;
   agentId: string | null;
   disabled: boolean;
@@ -344,7 +350,8 @@ export function WorktreeBulkMerge({
   renderHeader?: (trigger: ReactNode) => ReactNode;
 }) {
   const t = useTranslations("worktrees.bulkMerge");
-  const scope = { appId: appId ?? null, agentId };
+  const scope = { surface, appId: appId ?? null, agentId };
+  const actionCenter = surface === "ACTION_CENTER";
   const [open, setOpen] = useState(false);
   const [candidates, setCandidates] = useState<Candidate[]>([]);
   const [selected, setSelected] = useState<Map<string, BulkMergeDraft>>(
@@ -431,8 +438,8 @@ export function WorktreeBulkMerge({
       const data = await controlPlaneRequest<{
         worktreeMergeCandidates: Candidate[];
       }>(
-        `query WorktreeMergeCandidates($appId: ID, $agentId: ID) {
-          worktreeMergeCandidates(appId: $appId, agentId: $agentId) { ${CANDIDATE_FIELDS} }
+        `query WorktreeMergeCandidates($surface: WorktreeMergeSurface!, $appId: ID, $agentId: ID) {
+          worktreeMergeCandidates(surface: $surface, appId: $appId, agentId: $agentId) { ${CANDIDATE_FIELDS} }
         }`,
         scope,
         { signal: controller.signal },
@@ -591,7 +598,9 @@ export function WorktreeBulkMerge({
         >
           <DialogHeader className="shrink-0 border-b p-4 pr-12">
             <DialogTitle>{t("button")}</DialogTitle>
-            <DialogDescription>{t("description")}</DialogDescription>
+            <DialogDescription>
+              {t(actionCenter ? "actionCenterDescription" : "description")}
+            </DialogDescription>
           </DialogHeader>
           <div className="min-h-0 min-w-0 flex-1 space-y-5 overflow-y-auto p-4">
             {submitError && (
@@ -651,7 +660,9 @@ export function WorktreeBulkMerge({
                 </Alert>
               )}
               {!loading && !candidateError && rows.length === 0 && (
-                <p className="text-sm text-muted-foreground">{t("empty")}</p>
+                <p className="text-sm text-muted-foreground">
+                  {t(actionCenter ? "actionCenterEmpty" : "empty")}
+                </p>
               )}
               {rows.length > 0 && (
                 <ul className="min-w-0 divide-y rounded-lg border">

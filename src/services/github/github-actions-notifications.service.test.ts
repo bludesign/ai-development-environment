@@ -279,6 +279,7 @@ function setup(
     ),
   };
   mocks.getPrismaClient.mockResolvedValue(prisma);
+  const invalidatePullRequests = vi.fn().mockResolvedValue(undefined);
   const service = new GitHubActionsNotificationsService(
     credentials as never,
     notifications as never,
@@ -287,13 +288,14 @@ function setup(
     workflowEvents as never,
     {
       recordRestCall: mocks.recordRestCall,
-      invalidatePullRequests: vi.fn().mockResolvedValue(undefined),
+      invalidatePullRequests,
     } as never,
     pipelineStatus as never,
     workflowRunCache,
   );
   return {
     service,
+    invalidatePullRequests,
     prisma,
     notifications,
     polling,
@@ -532,7 +534,7 @@ describe("GitHub Actions webhook notifications", () => {
 
   test("correlates pull-request webhook triggers to the worktree and agent", async () => {
     const workflowEvents = { record: vi.fn(async () => ({})) };
-    const { service } = setup(workflowEvents);
+    const { service, invalidatePullRequests } = setup(workflowEvents);
     const input = webhookInput(
       {
         action: "opened",
@@ -558,6 +560,9 @@ describe("GitHub Actions webhook notifications", () => {
 
     await service.handleWebhook({ ...input, event: "pull_request" });
 
+    expect(invalidatePullRequests).toHaveBeenCalledWith({
+      includeBranchLookups: true,
+    });
     expect(workflowEvents.record).toHaveBeenCalledWith(
       expect.objectContaining({
         kind: "GITHUB_PR_STATE",

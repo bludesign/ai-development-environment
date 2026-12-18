@@ -16,6 +16,8 @@ const settings = {
   showWorktreeCountsInSidebar: true,
   showDirtyWorktreesInActionCenter: false,
   showDirtyWorktreesInSidebar: true,
+  showWorktreesWithoutRequestInActionCenter: false,
+  showWorktreesWithoutRequestInSidebar: true,
 };
 
 test("loads enabled defaults and saves the confirmation and both counter switches", async () => {
@@ -48,39 +50,58 @@ test("loads enabled defaults and saves the confirmation and both counter switche
   );
 });
 
-test("dirty cards preserve the sidebar preference independently of the counters", async () => {
-  request.mockResolvedValue({ actionCenterSettings: settings } as never);
-  render(<ActionCenterSettingsCard />);
-  const main = screen.getByRole("checkbox", {
-    name: "Show dirty worktrees under Needs attention",
-  });
-  const sidebar = screen.getByRole("checkbox", {
-    name: "Also show dirty worktrees in the sidebar",
-  });
-  await waitFor(() => expect(main.hasAttribute("disabled")).toBe(false));
-  expect(main.getAttribute("aria-checked")).toBe("false");
-  expect(sidebar.hasAttribute("disabled")).toBe(true);
-  expect(sidebar.getAttribute("aria-checked")).toBe("true");
+test.each([
+  {
+    mainKey: "showDirtyWorktreesInActionCenter",
+    sidebarKey: "showDirtyWorktreesInSidebar",
+    mainLabel: "Show dirty worktrees under needs attention",
+    sidebarLabel: "Also show dirty worktrees in the sidebar",
+  },
+  {
+    mainKey: "showWorktreesWithoutRequestInActionCenter",
+    sidebarKey: "showWorktreesWithoutRequestInSidebar",
+    mainLabel:
+      "Show off-main worktrees with commits and no open PR/MR under needs attention",
+    sidebarLabel: "Also show these worktrees in the sidebar",
+  },
+])(
+  "$mainKey preserves its independent sidebar preference",
+  async ({ mainKey, sidebarKey, mainLabel, sidebarLabel }) => {
+    request.mockResolvedValue({ actionCenterSettings: settings } as never);
+    render(<ActionCenterSettingsCard />);
+    const main = screen.getByRole("checkbox", {
+      name: mainLabel,
+    });
+    const sidebar = screen.getByRole("checkbox", {
+      name: sidebarLabel,
+    });
+    await waitFor(() => expect(main.hasAttribute("disabled")).toBe(false));
+    expect(request.mock.calls[0]?.[0]).toContain(mainKey);
+    expect(request.mock.calls[0]?.[0]).toContain(sidebarKey);
+    expect(main.getAttribute("aria-checked")).toBe("false");
+    expect(sidebar.hasAttribute("disabled")).toBe(true);
+    expect(sidebar.getAttribute("aria-checked")).toBe("true");
 
-  fireEvent.click(main);
-  expect(sidebar.hasAttribute("disabled")).toBe(false);
-  fireEvent.click(sidebar);
-  fireEvent.click(main);
-  expect(sidebar.hasAttribute("disabled")).toBe(true);
-  expect(sidebar.getAttribute("aria-checked")).toBe("false");
-  fireEvent.click(main);
-  expect(sidebar.getAttribute("aria-checked")).toBe("false");
-  fireEvent.click(screen.getByRole("button", { name: "Save settings" }));
-  await waitFor(() =>
-    expect(request).toHaveBeenCalledWith(
-      expect.stringContaining("mutation SaveActionCenterSettings"),
-      {
-        input: {
-          ...settings,
-          showDirtyWorktreesInActionCenter: true,
-          showDirtyWorktreesInSidebar: false,
+    fireEvent.click(main);
+    expect(sidebar.hasAttribute("disabled")).toBe(false);
+    fireEvent.click(sidebar);
+    fireEvent.click(main);
+    expect(sidebar.hasAttribute("disabled")).toBe(true);
+    expect(sidebar.getAttribute("aria-checked")).toBe("false");
+    fireEvent.click(main);
+    expect(sidebar.getAttribute("aria-checked")).toBe("false");
+    fireEvent.click(screen.getByRole("button", { name: "Save settings" }));
+    await waitFor(() =>
+      expect(request).toHaveBeenCalledWith(
+        expect.stringContaining("mutation SaveActionCenterSettings"),
+        {
+          input: {
+            ...settings,
+            [mainKey]: true,
+            [sidebarKey]: false,
+          },
         },
-      },
-    ),
-  );
-});
+      ),
+    );
+  },
+);

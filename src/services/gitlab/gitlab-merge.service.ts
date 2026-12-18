@@ -299,6 +299,7 @@ export class GitLabMergeService {
     const context = await this.context(mr);
     return {
       projectPath: context.projectPath,
+      sourceOrigin: context.sourceOrigin,
       worktreeId: context.worktree?.id ?? null,
       worktreeHighlightColor: context.worktree?.highlightColor ?? null,
       ticketKey: context.ticketKey,

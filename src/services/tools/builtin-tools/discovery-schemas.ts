@@ -65,22 +65,26 @@ export const ActionCenterResourceKindSchema = z.enum([
   "WORKTREE",
 ]);
 
+const ActionCenterReasonSchema = z.enum([
+  "QUESTION",
+  "BLOCKED",
+  "FAILED",
+  "UNRUN_BUILD",
+  "REVIEW_REQUIRED",
+  "READY_TO_MERGE",
+  "DIRTY_WORKTREE",
+  "WORKTREE_WITHOUT_REQUEST",
+  "ACTIVE",
+]);
+
 export const ActionCenterPageSchema = z.object({
   warnings: z.array(z.string()).optional(),
   items: z.array(
     z.object({
       key: z.string(),
       resourceKind: ActionCenterResourceKindSchema,
-      reason: z.enum([
-        "QUESTION",
-        "BLOCKED",
-        "FAILED",
-        "UNRUN_BUILD",
-        "REVIEW_REQUIRED",
-        "READY_TO_MERGE",
-        "DIRTY_WORKTREE",
-        "ACTIVE",
-      ]),
+      reason: ActionCenterReasonSchema,
+      secondaryReason: ActionCenterReasonSchema.nullish(),
       request: z
         .object({
           provider: z.enum(["GITHUB", "GITLAB"]),

@@ -485,6 +485,7 @@ export type GitHubActionsWorkflowRunPage = {
 };
 
 export type GitHubPullRequestView = {
+  sourceOrigin?: string | null;
   updatedAt?: string;
   /** Original GraphQL response time in milliseconds, including on cache hits. */
   headFetchedAt?: number;

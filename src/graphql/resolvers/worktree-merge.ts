@@ -1,6 +1,7 @@
 import type { GraphQLContext } from "@/services/graphql-server/graphql-server.service";
 import type {
   StartWorktreeMergeBatchInput,
+  WorktreeMergeScope,
   WorktreeMergeService,
 } from "@/services/worktrees/worktree-merge.service";
 
@@ -11,15 +12,13 @@ function requireControlPlane(context: GraphQLContext) {
     );
 }
 
-type Scope = { appId?: string | null; agentId?: string | null };
-
 export const createWorktreeMergeResolvers = (
   service: WorktreeMergeService,
 ) => ({
   Query: {
     worktreeMergeCandidates: (
       _: unknown,
-      scope: Scope,
+      scope: WorktreeMergeScope,
       context: GraphQLContext,
     ) => {
       requireControlPlane(context);
@@ -27,7 +26,7 @@ export const createWorktreeMergeResolvers = (
     },
     worktreeMergeBatches: (
       _: unknown,
-      scope: Scope,
+      scope: WorktreeMergeScope,
       context: GraphQLContext,
     ) => {
       requireControlPlane(context);

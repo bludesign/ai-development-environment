@@ -94,7 +94,11 @@ describe("GitLab webhook retries", () => {
           { endpoint: { contains: "/projects/42/" } },
           {
             operation: {
-              in: ["GitLabMergeRequests", "GitLabCommentMergeRequests"],
+              in: [
+                "GitLabMergeRequests",
+                "GitLabCommentMergeRequests",
+                "GitLabWorktreeMergeRequests",
+              ],
             },
             endpoint: { contains: "/api/v4/merge_requests?" },
           },

@@ -36,6 +36,7 @@ import {
   type MergeSyncReadiness,
 } from "@/services/worktrees/merge-branch-sync";
 import type { BulkMergeReview } from "@/services/worktrees/bulk-merge-review";
+import { requestStatusBlocker } from "@/services/action-center/request-pipeline-status";
 import { mapIntegrationRequests } from "@/services/integration-request";
 import {
   CREDENTIALS,
@@ -95,6 +96,7 @@ const MIN_GITLAB_VERSION = { major: 19, minor: 2 };
 const MIN_TTL_SECONDS = 0;
 const MAX_TTL_SECONDS = 24 * 60 * 60;
 const MAX_PAGE_SIZE = 100;
+const MAX_BRANCH_LOOKUP_PAGES = 10;
 const WEBHOOK_REPLAY_WINDOW_SECONDS = 5 * 60;
 export const GITLAB_PIPELINE_STATUS_CHANGED_TOPIC =
   "gitlab:pipeline-status-changed";
@@ -122,7 +124,11 @@ function projectCacheInvalidation(projectId: string) {
       {
         // Global lists can contain this project's newly created or updated MRs.
         operation: {
-          in: ["GitLabMergeRequests", "GitLabCommentMergeRequests"],
+          in: [
+            "GitLabMergeRequests",
+            "GitLabCommentMergeRequests",
+            "GitLabWorktreeMergeRequests",
+          ],
         },
         endpoint: { contains: "/api/v4/merge_requests?" },
       },
@@ -498,6 +504,33 @@ function mapJob(job: RawGitLabJob): GitLabJobView {
     queuedDuration: job.queued_duration ?? null,
     retried: job.retried ?? false,
   };
+}
+
+type MergeRequestApprovals = {
+  approvals_required?: number;
+  approvals_left?: number;
+  user_has_approved?: boolean;
+  approved_by?: Array<{ user: { id: number } }>;
+};
+
+function mergeRequestApprovalState(
+  mr: GitLabMergeRequestView,
+  approval: MergeRequestApprovals | null,
+) {
+  const required = approval?.approvals_required ?? null;
+  const left = approval?.approvals_left ?? null;
+  if (mr.detailedMergeStatus === "requested_changes")
+    return "CHANGES_REQUESTED";
+  if (mr.detailedMergeStatus === "not_approved" || (left != null && left > 0))
+    return "REVIEW_REQUIRED";
+  if (required != null && required > 0) return left === 0 ? "APPROVED" : null;
+  if (approval?.approved_by?.length) return "APPROVED";
+  if (
+    required === 0 ||
+    (required === null && left === null && Array.isArray(approval?.approved_by))
+  )
+    return "NOT_REQUIRED";
+  return null;
 }
 
 function mapMergeRequest(mr: RawGitLabMergeRequest): GitLabMergeRequestView {
@@ -889,27 +922,37 @@ export class GitLabService {
     return this.mergeCoordinator.options(projectId, iid, worktreeId);
   }
 
+  private async mergeRequestApprovals(
+    projectId: string,
+    iid: number,
+    force: boolean,
+    allowStaleOnError = !force,
+  ) {
+    const response = await this.get<MergeRequestApprovals>({
+      path: `/projects/${encodeURIComponent(projectId)}/merge_requests/${iid}/approvals`,
+      operation: "GitLabMergeRequestApprovals",
+      source: "MERGE_REQUESTS_PAGE",
+      allowStaleOnError,
+      force,
+    });
+    return response.data;
+  }
+
   async actionCenterApproval(
     projectId: string,
     iid: number,
     viewerId: string,
     force = false,
   ): Promise<boolean> {
-    const response = await this.get<{
-      user_has_approved?: boolean;
-      approved_by?: Array<{ user: { id: number } }>;
-    }>({
-      path: `/projects/${encodeURIComponent(projectId)}/merge_requests/${iid}/approvals`,
-      operation: "GitLabMergeRequestApprovals",
-      source: "MERGE_REQUESTS_PAGE",
-      allowStaleOnError: false,
+    const approval = await this.mergeRequestApprovals(
+      projectId,
+      iid,
       force,
-    });
+      false,
+    );
     return (
-      response.data.user_has_approved ??
-      response.data.approved_by?.some(
-        ({ user }) => String(user.id) === viewerId,
-      ) ??
+      approval.user_has_approved ??
+      approval.approved_by?.some(({ user }) => String(user.id) === viewerId) ??
       false
     );
   }
@@ -1229,24 +1272,12 @@ export class GitLabService {
       };
     const prefix = `/projects/${encodeURIComponent(mr.projectId)}/merge_requests/${mr.iid}`;
     const [approval, threads, context] = await Promise.all([
-      this.get<{
-        approvals_required?: number;
-        approvals_left?: number;
-        approved_by?: unknown[];
-      }>({
-        path: `${prefix}/approvals`,
-        operation: "GitLabMergeRequestApprovals",
-        source: "MERGE_REQUESTS_PAGE",
-        force,
-        allowStaleOnError: !force,
-      })
-        .then((r) => r.data)
-        .catch(() => {
-          onWarning?.("Could not refresh GitLab approvals. Try again.", [
-            "APPROVAL_STATE",
-          ]);
-          return null;
-        }),
+      this.mergeRequestApprovals(mr.projectId, mr.iid, force).catch(() => {
+        onWarning?.("Could not refresh GitLab approvals. Try again.", [
+          "APPROVAL_STATE",
+        ]);
+        return null;
+      }),
       discussions
         ? Promise.resolve(discussions)
         : this.allPages<RawGitLabDiscussion>({
@@ -1266,33 +1297,13 @@ export class GitLabService {
       this.mergeCoordinator?.summary(mr).catch(() => ({})) ??
         Promise.resolve({}),
     ]);
-    const required = approval?.approvals_required ?? null;
-    const left = approval?.approvals_left ?? null;
-    const approvalState =
-      mr.detailedMergeStatus === "requested_changes"
-        ? "CHANGES_REQUESTED"
-        : mr.detailedMergeStatus === "not_approved" ||
-            (left != null && left > 0)
-          ? "REVIEW_REQUIRED"
-          : required != null && required > 0
-            ? left === 0
-              ? "APPROVED"
-              : null
-            : approval?.approved_by?.length
-              ? "APPROVED"
-              : required === 0 ||
-                  (required === null &&
-                    left === null &&
-                    Array.isArray(approval?.approved_by))
-                ? "NOT_REQUIRED"
-                : null;
     return {
       ...mr,
       ...context,
       headPipeline: mr.headPipeline ?? null,
-      approvalState,
-      approvalsRequired: required,
-      approvalsLeft: left,
+      approvalState: mergeRequestApprovalState(mr, approval),
+      approvalsRequired: approval?.approvals_required ?? null,
+      approvalsLeft: approval?.approvals_left ?? null,
       unresolvedDiscussionsCount: threads
         ? threads.filter((d) =>
             d.notes.some((n) => n.resolvable && !n.resolved),
@@ -2083,22 +2094,66 @@ export class GitLabService {
     projectId: string,
     branch: string,
     force = false,
+    { allowStaleOnError = !force }: { allowStaleOnError?: boolean } = {},
   ): Promise<GitLabMergeRequestView | null> {
-    const response = await this.get<RawGitLabMergeRequest[]>({
-      path: `/projects/${encodeURIComponent(projectId)}/merge_requests`,
+    const lookup = {
       operation: "GitLabWorktreeMergeRequests",
-      source: "WORKTREES",
+      source: "WORKTREES" as const,
       query: {
+        scope: "all",
         state: "opened",
         source_branch: branch,
         order_by: "updated_at",
         sort: "desc",
-        per_page: 1,
       },
       force,
-      allowStaleOnError: !force,
+      allowStaleOnError,
+    };
+    const matches = (mr: RawGitLabMergeRequest) =>
+      mr.source_branch === branch && String(mr.source_project_id) === projectId;
+
+    // Check access to this project first. Its list contains incoming MRs,
+    // including those from other forks with the same branch name.
+    const { data } = await this.get<RawGitLabMergeRequest[]>({
+      ...lookup,
+      path: `/projects/${encodeURIComponent(projectId)}/merge_requests`,
+      query: { ...lookup.query, per_page: 1 },
     });
-    return response.data[0] ? mapMergeRequest(response.data[0]) : null;
+    if (data[0] && matches(data[0])) return mapMergeRequest(data[0]);
+
+    // Outgoing MRs against another project only appear in the global list.
+    // Common branch names can match thousands of unrelated public projects.
+    let missingSource = data.some((mr) => mr.source_project_id == null);
+    for (let page = 1; page <= MAX_BRANCH_LOOKUP_PAGES; page++) {
+      const response = await this.get<RawGitLabMergeRequest[]>({
+        ...lookup,
+        path: "/merge_requests",
+        query: { ...lookup.query, page, per_page: MAX_PAGE_SIZE },
+      });
+      const request = response.data.find(matches);
+      if (request) return mapMergeRequest(request);
+      missingSource ||= response.data.some(
+        (mr) => mr.source_project_id == null,
+      );
+      const next = response.headers.get("x-next-page");
+      if (
+        next === "" ||
+        (next === null && response.data.length < MAX_PAGE_SIZE)
+      ) {
+        if (missingSource)
+          throw new Error(
+            "GitLab could not confirm the merge request source project.",
+          );
+        return null;
+      }
+      if (next !== null && pageValue(next) !== page + 1)
+        throw new Error(
+          "GitLab returned an invalid merge request pagination cursor.",
+        );
+    }
+    throw new Error(
+      "GitLab branch lookup exceeded the merge request page limit.",
+    );
   }
 
   async mergeRequestSummary(
@@ -3158,7 +3213,16 @@ export class GitLabService {
       sourceOrigin,
       mr.sourceBranch,
       async (reservation) => {
-        const fresh = await this.mergeRequestState(input.projectId, input.iid);
+        const [fresh, approval] = await Promise.all([
+          this.mergeRequestState(input.projectId, input.iid),
+          review?.requireActionCenterReadiness
+            ? this.mergeRequestApprovals(
+                input.projectId,
+                input.iid,
+                true,
+              ).catch(() => null)
+            : null,
+        ]);
         if (
           review &&
           (!matchesReview(fresh) ||
@@ -3177,6 +3241,22 @@ export class GitLabService {
           fresh.sha !== mr.sha
         )
           throw new Error("The merge request source changed before merging.");
+        if (review?.requireActionCenterReadiness) {
+          const reason = requestStatusBlocker(
+            fresh.headPipeline?.status ?? "NONE",
+            mergeRequestApprovalState(fresh, approval) ?? "UNKNOWN",
+          );
+          if (reason) throw new MergeSyncNotSubmittedError(reason);
+          if (
+            fresh.headPipeline &&
+            !(await this.mergeRequestPipelineForRevision(fresh).catch(
+              () => null,
+            ))
+          )
+            throw new MergeSyncNotSubmittedError(
+              "Could not confirm a GitLab pipeline for the reviewed revision.",
+            );
+        }
         await reservation.markSubmitted();
         try {
           const data = await this.mutate<RawGitLabMergeRequest>({

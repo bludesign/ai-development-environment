@@ -127,6 +127,69 @@ beforeEach(() => {
   request.mockReset();
 });
 
+test("submits in the Action Center scope and reloads the queue at start and completion", async () => {
+  const onReload = vi.fn().mockResolvedValue(undefined);
+  const candidate = github("search");
+  const batch = {
+    id: "action-center-batch",
+    status: "ACTIVE",
+    items: [{ ...candidate, id: "item", status: "SUBMITTING" }],
+    createdAt,
+    updatedAt: createdAt,
+  };
+  let submitted = false;
+  request.mockImplementation(async (query) => {
+    if (query.includes("query WorktreeMergeCandidates"))
+      return { worktreeMergeCandidates: submitted ? [] : [candidate] } as never;
+    if (query.includes("mutation StartWorktreeMergeBatch")) {
+      submitted = true;
+      return { startWorktreeMergeBatch: batch } as never;
+    }
+    return {
+      worktreeMergeBatches: submitted
+        ? [
+            {
+              ...batch,
+              status: "COMPLETED",
+              items: [{ ...batch.items[0], status: "MERGED" }],
+            },
+          ]
+        : [],
+    } as never;
+  });
+  render(
+    <WorktreeBulkMerge
+      surface="ACTION_CENTER"
+      agentId={null}
+      disabled={false}
+      onReload={onReload}
+    />,
+  );
+  const sheet = dialog();
+  fireEvent.click(
+    await sheet.findByRole("checkbox", { name: "Select feature/search" }),
+  );
+  fireEvent.click(sheet.getByRole("button", { name: "Merge 1 request" }));
+  await sheet.findByRole("heading", { name: "Bulk Merge running" });
+  expect(request).toHaveBeenCalledWith(
+    expect.stringContaining("mutation StartWorktreeMergeBatch"),
+    {
+      input: expect.objectContaining({
+        surface: "ACTION_CENTER",
+        appId: null,
+        agentId: null,
+        items: [expect.objectContaining({ worktreeId: "search" })],
+      }),
+    },
+  );
+  expect(onReload).toHaveBeenCalledTimes(1);
+  fireEvent.click(
+    sheet.getByRole("button", { name: "Refresh merge readiness" }),
+  );
+  await sheet.findByRole("heading", { name: "Bulk Merge completed" });
+  expect(onReload).toHaveBeenCalledTimes(2);
+});
+
 test("selects distinct requests, retains each reviewed draft on refresh, and submits only the selected settings", async () => {
   const blocked = {
     ...github("draft"),
@@ -234,6 +297,7 @@ test("selects distinct requests, retains each reviewed draft on refresh, and sub
   expect(variables).toEqual({
     input: {
       ...scope,
+      surface: "WORKTREES",
       requestId: expect.any(String),
       items: [
         {
@@ -337,7 +401,7 @@ test("recovers the scoped completed batch even when the checkout was removed", a
     request.mock.calls.find(([query]) =>
       query.includes("query WorktreeMergeBatches"),
     )?.[1],
-  ).toEqual(scope);
+  ).toEqual({ ...scope, surface: "WORKTREES" });
 });
 
 test("recovers and retains a tracked batch that completes after a newer batch", async () => {

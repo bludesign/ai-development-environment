@@ -44,8 +44,9 @@ const componentNodeTestIncludes = [
 export default defineConfig({
   plugins: [mdx({ remarkPlugins: [remarkGfm] }), react()],
   resolve: {
-    tsconfigPaths: true,
     alias: [
+      // Explicitly resolve imports inside dot directories such as app/.well-known.
+      { find: "@", replacement: path.resolve(rootDirectory, "src") },
       {
         find: "server-only",
         replacement: path.resolve(rootDirectory, "test/mocks/server-only.ts"),

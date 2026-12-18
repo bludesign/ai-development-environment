@@ -25,6 +25,7 @@ const review: BulkMergeReview = {
   instanceUrl: "https://gitlab.example",
 };
 const input = { projectId: "21", iid: 42, sha: review.headSha };
+const actionCenter = { ...review, requireActionCenterReadiness: true };
 const request = {
   state: "OPENED",
   sourceProjectId: "8",
@@ -48,10 +49,102 @@ function setup() {
     },
     "mutate",
   );
-  return { service, state, mutate };
+  const get = vi.spyOn(
+    service as unknown as {
+      get(input: Record<string, unknown>): Promise<unknown>;
+    },
+    "get",
+  );
+  return { service, state, mutate, get };
 }
 
 beforeEach(() => vi.clearAllMocks());
+
+test.each([
+  ["FAILED", 0, "pipeline failed"],
+  ["RUNNING", 0, "Wait for checks"],
+  ["SUCCESS", 1, "approval status"],
+  ["SUCCESS", null, "approval status"],
+] as const)(
+  "rechecks Action Center with %s CI and %s approvals left",
+  async (status, left, message) => {
+    const { service, state, mutate, get } = setup();
+    state.mockResolvedValueOnce(request).mockResolvedValueOnce({
+      ...request,
+      headPipeline: {
+        status,
+        sha: request.sha,
+      } as GitLabMergeRequestView["headPipeline"],
+    });
+    if (left == null)
+      get.mockRejectedValueOnce(new Error("Approval unavailable"));
+    else
+      get.mockResolvedValueOnce({
+        data: { approvals_required: 1, approvals_left: left },
+      });
+    await expect(
+      service.mergeMergeRequestDirect(input, actionCenter),
+    ).rejects.toThrow(message);
+    expect(get).toHaveBeenCalledWith(
+      expect.objectContaining({
+        path: "/projects/21/merge_requests/42/approvals",
+        force: true,
+        allowStaleOnError: false,
+      }),
+    );
+    expect(mock.markSubmitted).not.toHaveBeenCalled();
+    expect(mutate).not.toHaveBeenCalled();
+  },
+);
+
+test("rejects a green Action Center pipeline belonging to an older commit", async () => {
+  const { service, state, get, mutate } = setup();
+  state.mockResolvedValueOnce(request).mockResolvedValueOnce({
+    ...request,
+    headPipeline: {
+      status: "SUCCESS",
+      sha: "old-head",
+      source: "push",
+    } as GitLabMergeRequestView["headPipeline"],
+  });
+  get.mockResolvedValueOnce({ data: { approvals_required: 0 } });
+  await expect(
+    service.mergeMergeRequestDirect(input, actionCenter),
+  ).rejects.toThrow("reviewed revision");
+  expect(mock.markSubmitted).not.toHaveBeenCalled();
+  expect(mutate).not.toHaveBeenCalled();
+});
+
+test.each(["SUCCESS", "SKIPPED", null] as const)(
+  "accepts Action Center requests with %s CI and no required approvals",
+  async (status) => {
+    const { service, state, get, mutate } = setup();
+    state.mockResolvedValueOnce(request).mockResolvedValueOnce({
+      ...request,
+      headPipeline:
+        status &&
+        ({
+          status,
+          sha: request.sha,
+        } as GitLabMergeRequestView["headPipeline"]),
+    });
+    get.mockResolvedValueOnce({ data: { approvals_required: 0 } });
+    mutate.mockResolvedValueOnce({
+      state: "merged",
+      source_project_id: 8,
+      source_branch: review.sourceBranch,
+      target_branch: review.targetBranch,
+      sha: input.sha,
+      author: { id: 1 },
+    });
+    await expect(
+      service.mergeMergeRequestDirect(input, actionCenter),
+    ).resolves.toMatchObject({
+      state: "MERGED",
+    });
+    expect(mock.markSubmitted).toHaveBeenCalledOnce();
+  },
+);
 
 test("rejects a target change before sending a merge", async () => {
   const { service, state, mutate } = setup();

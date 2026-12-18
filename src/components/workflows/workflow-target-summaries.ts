@@ -241,6 +241,9 @@ export function createWorkflowTargetSummaryStore() {
 
 const store = createWorkflowTargetSummaryStore();
 
+// Launchers can refresh mounted run controls without subscribing a second time.
+export const refreshWorkflowTargetSummary = store.refresh;
+
 export function useWorkflowTargetSummary(target: WorkflowTarget) {
   const { resourceKind, resourceId } = target;
   const subscribe = useCallback(

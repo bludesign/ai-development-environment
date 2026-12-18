@@ -199,6 +199,10 @@ beforeEach(() => {
   } as never);
   request.mockImplementation(async (query) => {
     const operation = String(query);
+    if (operation.includes("query WorktreeMergeBatches"))
+      return { worktreeMergeBatches: [] } as never;
+    if (operation.includes("query WorktreeMergeCandidates"))
+      return { worktreeMergeCandidates: [] } as never;
     if (operation.includes("query ActionCenter")) {
       return both(
         dismissedUnrun
@@ -245,6 +249,33 @@ function renderPage() {
 }
 
 describe("ActionCenterPage", () => {
+  test("opens the full queue's Bulk Merge dialog even with no requests on the current page", async () => {
+    renderPage();
+    await screen.findByRole("link", { name: "Plan #4" });
+    const merge = screen.getByRole("button", { name: "Bulk Merge" });
+    expect(merge.nextElementSibling).toBe(
+      screen.getByRole("button", { name: "Refresh Pull Requests" }),
+    );
+    expect(
+      request.mock.calls.some(([query]) =>
+        query.includes("WorktreeMergeCandidates"),
+      ),
+    ).toBe(false);
+    fireEvent.click(merge);
+    const dialog = within(screen.getByRole("dialog", { name: "Bulk Merge" }));
+    expect(dialog.getByText(/from all Action Center pages/)).toBeDefined();
+    await dialog.findByText(
+      /No pull requests or merge requests in Action Center/,
+    );
+    for (const name of ["worktreeMergeBatches", "worktreeMergeCandidates"]) {
+      expect(request).toHaveBeenCalledWith(
+        expect.stringContaining(`${name}(surface: $surface`),
+        { surface: "ACTION_CENTER", appId: null, agentId: null },
+        expect.anything(),
+      );
+    }
+  });
+
   test("renders prioritized items with resource and worktree links", async () => {
     renderPage();
 
@@ -260,7 +291,7 @@ describe("ActionCenterPage", () => {
     ).toBe("/dashboard/worktrees/worktree-1");
     expect(screen.getByText("xcodebuild failed")).toBeDefined();
     expect(
-      screen.getByRole("heading", { name: "Needs attention" }),
+      screen.getByRole("heading", { name: "needs attention" }),
     ).toBeDefined();
     expect(
       document.querySelector('[data-slot="action-center-items"]')?.className,
@@ -399,6 +430,10 @@ describe("MiniActionCenter", () => {
     );
 
     expect(await screen.findByText("Approach")).toBeDefined();
+    expect(screen.queryByRole("button", { name: "Bulk Merge" })).toBeNull();
+    expect(
+      request.mock.calls.some(([query]) => query.includes("WorktreeMerge")),
+    ).toBe(false);
     expect(screen.getByText("Queued · Waiting for worktree")).toBeDefined();
     expect(screen.queryByRole("radio", { name: "Recommended" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Submit answer" })).toBeNull();
@@ -464,7 +499,7 @@ describe("MiniActionCenter", () => {
   });
 });
 
-describe("Action Center dirty worktrees", () => {
+describe("Action Center worktrees", () => {
   const worktree = {
     ...question.worktree,
     codebaseRepositoryId: "local-repo",
@@ -484,6 +519,25 @@ describe("Action Center dirty worktrees", () => {
     phase: null,
     worktree,
   };
+  const withoutRequest = {
+    ...dirty,
+    reason: "WORKTREE_WITHOUT_REQUEST",
+    status: "NO_OPEN_REQUEST",
+  };
+  const dirtyCase = { card: dirty, badges: ["Dirty"] };
+  const worktreeCases = [
+    dirtyCase,
+    { card: withoutRequest, badges: ["No open PR/MR"] },
+    {
+      card: { ...dirty, secondaryReason: withoutRequest.reason },
+      badges: ["Dirty", "No open PR/MR"],
+    },
+  ];
+  const badgeLabels = (card: Element) =>
+    Array.from(
+      card.querySelectorAll('[data-slot="badge"]'),
+      (badge) => badge.textContent,
+    );
   const dirtyPage = {
     ...page,
     items: [dirty],
@@ -492,6 +546,28 @@ describe("Action Center dirty worktrees", () => {
     activeCount: 0,
   };
   const menuName = /Quick actions for Studio Mac · projects\/feature-aide/;
+  const review = {
+    id: "review-changes",
+    name: "Check changes",
+    quickActionIconKey: "search",
+    hasPlainTrigger: true,
+    triggerChoices: [],
+  };
+  const reviewRun = {
+    id: "run-1",
+    workflowId: review.id,
+    displayNumber: 1,
+    status: "RUNNING",
+  };
+  const manageReview = { name: `Manage running ${review.name}` };
+  const summary = (
+    activeRuns: (typeof reviewRun)[] = [],
+    resourceId = worktree.id,
+  ) => ({
+    resourceKind: "WORKTREE",
+    resourceId,
+    activeRuns,
+  });
 
   test("adds and removes dirty cards through the shared Action Center subscription", async () => {
     vi.useFakeTimers();
@@ -530,17 +606,20 @@ describe("Action Center dirty worktrees", () => {
   });
 
   test.each([
-    { branch: worktree.branch, headSha: worktree.headSha, choice: null },
-    { branch: null, headSha: worktree.headSha, choice: "review" },
-    { branch: worktree.branch, headSha: null, choice: null },
+    ...worktreeCases.map((example) => ({
+      ...example,
+      branch: worktree.branch,
+      headSha: worktree.headSha,
+      choice: null,
+    })),
+    { ...dirtyCase, branch: null, headSha: worktree.headSha, choice: "review" },
+    { ...dirtyCase, branch: worktree.branch, headSha: null, choice: null },
   ])(
-    "launches a standard workflow with the displayed checkout ($branch, $headSha)",
-    async ({ branch, headSha, choice }) => {
-      const item = { ...dirty, worktree: { ...worktree, branch, headSha } };
+    "launches a standard workflow with the displayed checkout ($badges, $branch, $headSha)",
+    async ({ card, badges, branch, headSha, choice }) => {
+      const item = { ...card, worktree: { ...worktree, branch, headSha } };
       const workflow = {
-        id: "review-changes",
-        name: "Check changes",
-        quickActionIconKey: "search",
+        ...review,
         hasPlainTrigger: !choice,
         triggerChoices: choice ? [{ key: choice, label: "Review diff" }] : [],
       };
@@ -559,6 +638,8 @@ describe("Action Center dirty worktrees", () => {
           ) as never;
         if (query.includes("workflowQuickActions"))
           return { workflowQuickActions: [workflow] } as never;
+        if (query.includes("workflowTargetSummaries"))
+          return { workflowTargetSummaries: [summary()] } as never;
         if (query.includes("triggerWorkflow")) {
           cleaned = true;
           return { triggerWorkflow: { id: "run-1" } } as never;
@@ -569,14 +650,18 @@ describe("Action Center dirty worktrees", () => {
 
       const button = await screen.findByRole("button", { name: menuName });
       const attention = within(
-        screen.getByRole("region", { name: "Needs attention" }),
+        screen.getByRole("region", { name: "needs attention" }),
       );
       const title = attention.getByRole("link", { name: dirty.label });
       expect(title.getAttribute("href")).toBe(dirty.href);
-      expect(title.closest('[data-slot="card"]')?.className).toContain(
-        "bg-blue-500/10",
-      );
-      expect(attention.getByText("Dirty")).toBeDefined();
+      const displayed = title.closest('[data-slot="card"]')!;
+      expect(displayed.className).toContain("bg-blue-500/10");
+      expect(badgeLabels(displayed)).toEqual(badges);
+      expect(
+        request.mock.calls.find(([query]) =>
+          query.includes("query ActionCenter("),
+        )?.[0],
+      ).toContain("secondaryReason");
       expect(
         attention.getByText("Studio Mac · projects/feature-aide"),
       ).toBeDefined();
@@ -617,9 +702,186 @@ describe("Action Center dirty worktrees", () => {
           },
         },
       );
-      await waitFor(() => expect(screen.queryByText("Dirty")).toBeNull());
+      await waitFor(() => expect(screen.queryByText(dirty.label)).toBeNull());
     },
   );
+
+  test("refreshes the queue and retries failed run summaries for a listed worktree", async () => {
+    let recovered = false;
+    request.mockImplementation(async (query) => {
+      if (query.includes("workflowQuickActions"))
+        return { workflowQuickActions: [review] } as never;
+      if (query.includes("workflowTargetSummaries")) {
+        if (!recovered) throw new Error("Runs unavailable");
+        return { workflowTargetSummaries: [summary([reviewRun])] } as never;
+      }
+      if (query.includes("refreshActionCenter"))
+        return { refreshActionCenter: true } as never;
+      return both(dirtyPage) as never;
+    });
+    renderPage();
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "Runs unavailable",
+    );
+    expect(screen.queryByRole("button", manageReview)).toBeNull();
+
+    recovered = true;
+    request.mockClear();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Refresh Action Center" }),
+    );
+
+    expect(await screen.findByRole("button", manageReview)).toBeDefined();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(request).toHaveBeenCalledWith(
+      expect.stringContaining("query ActionCenter("),
+      expect.anything(),
+      expect.anything(),
+    );
+  });
+
+  test("shows a dirty worktree's run after launch and clears it on completion", async () => {
+    const subscribe = vi.fn(
+      (
+        _operation: { query: string },
+        _sink: { next: (value: unknown) => void },
+      ) => vi.fn(),
+    );
+    subscriptions.mockReturnValue({ subscribe } as never);
+    let runs: (typeof reviewRun)[] = [];
+    request.mockImplementation(async (query) => {
+      if (query.includes("workflowQuickActions"))
+        return { workflowQuickActions: [review] } as never;
+      if (query.includes("workflowTargetSummaries"))
+        return { workflowTargetSummaries: [summary(runs)] } as never;
+      if (query.includes("triggerWorkflow")) {
+        runs = [reviewRun];
+        return { triggerWorkflow: reviewRun } as never;
+      }
+      return both(dirtyPage) as never;
+    });
+    renderPage();
+    await waitFor(() =>
+      expect(request).toHaveBeenCalledWith(
+        expect.stringContaining("workflowTargetSummaries"),
+        { targets: [{ resourceKind: "WORKTREE", resourceId: worktree.id }] },
+        expect.anything(),
+      ),
+    );
+    expect(screen.queryByRole("button", manageReview)).toBeNull();
+    fireEvent.keyDown(screen.getByRole("button", { name: menuName }), {
+      key: "Enter",
+    });
+    fireEvent.click(await screen.findByRole("menuitem", { name: review.name }));
+    const badge = await screen.findByRole("button", manageReview);
+    expect(badgeLabels(screen.getByText("Dirty").parentElement!)).toEqual([
+      "Dirty",
+      review.name,
+    ]);
+    expect(badge.querySelector('[data-slot="spinner"]')).not.toBeNull();
+
+    runs = [];
+    const [, sink] = subscribe.mock.calls.find(([{ query }]) =>
+      query.includes("WorkflowTargetRuns"),
+    )!;
+    await act(async () =>
+      sink.next({ data: { workflowChanges: { definitionsChanged: false } } }),
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole("button", manageReview)).toBeNull(),
+    );
+    expect(screen.getByText("Dirty")).toBeDefined();
+    expect(screen.getByRole("button", { name: menuName })).toBeDefined();
+  });
+
+  test("groups eligible runs once on a combined card and manages the selected run", async () => {
+    const publish = {
+      ...review,
+      id: "publish",
+      name: "Publish",
+      hasPlainTrigger: false,
+      triggerChoices: [{ key: "draft", label: "Draft" }],
+    };
+    const ineligible = {
+      ...review,
+      id: "disabled",
+      name: "Disabled",
+      hasPlainTrigger: false,
+    };
+    const card = { ...dirty, secondaryReason: withoutRequest.reason };
+    let runs = [
+      reviewRun,
+      { ...reviewRun, id: "run-2", displayNumber: 2, status: "QUEUED" },
+      { ...reviewRun, id: "run-3", displayNumber: 3, workflowId: publish.id },
+      {
+        ...reviewRun,
+        id: "run-4",
+        displayNumber: 4,
+        workflowId: ineligible.id,
+      },
+      { ...reviewRun, id: "run-5", displayNumber: 5, workflowId: "unrelated" },
+    ];
+    request.mockImplementation(async (query, variables) => {
+      if (query.includes("workflowQuickActions"))
+        return { workflowQuickActions: [review, publish, ineligible] } as never;
+      if (query.includes("workflowTargetSummaries"))
+        return { workflowTargetSummaries: [summary(runs)] } as never;
+      if (query.includes("cancelWorkflowRun")) {
+        runs = runs.filter(({ id }) => id !== variables?.id);
+        return {
+          cancelWorkflowRun: { id: variables?.id, status: "CANCELLED" },
+        } as never;
+      }
+      return both({ ...dirtyPage, items: [card] }) as never;
+    });
+    render(
+      <ActionCenterProvider>
+        <ActionCenterPage />
+        <MiniActionCenter />
+      </ActionCenterProvider>,
+    );
+    const badge = await screen.findByRole("button", manageReview);
+    expect(badge.textContent).toContain(review.name);
+    expect(badge.textContent).toContain("2");
+    expect(
+      screen.getByRole("button", { name: "Manage running Publish" }),
+    ).toBeDefined();
+    expect(
+      screen.getAllByRole("button", { name: /Manage running/ }),
+    ).toHaveLength(2);
+    const sidebar = within(
+      screen.getByRole("region", { name: "Mini Action Center" }),
+    );
+    expect(sidebar.getByText("No open PR/MR")).toBeDefined();
+    expect(
+      sidebar.queryByRole("button", { name: /Manage running/ }),
+    ).toBeNull();
+
+    fireEvent.keyDown(badge, { key: "Enter" });
+    expect(await screen.findByText("Workflow run #1")).toBeDefined();
+    expect(screen.getByText("Workflow run #2")).toBeDefined();
+    expect(screen.getAllByRole("menuitem", { name: "Pause" })).toHaveLength(1);
+    expect(
+      screen
+        .getAllByRole("menuitem", { name: "View" })
+        .map((link) => link.getAttribute("href")),
+    ).toEqual([
+      "/dashboard/workflows/runs/run-1",
+      "/dashboard/workflows/runs/run-2",
+    ]);
+    fireEvent.click(
+      screen.getAllByRole("menuitem", { name: "Cancel run" })[1]!,
+    );
+    expect(request).toHaveBeenCalledWith(
+      expect.stringContaining("cancelWorkflowRun"),
+      { id: "run-2" },
+    );
+    await waitFor(() =>
+      expect(screen.getByRole("button", manageReview).textContent).toBe(
+        review.name,
+      ),
+    );
+  });
 
   test("distinguishes matching checkouts on different agents in cards and quick actions", async () => {
     const second = {
@@ -630,33 +892,39 @@ describe("Action Center dirty worktrees", () => {
       summary: "Build Mac",
       worktree: { ...worktree, id: "worktree-2" },
     };
-    request.mockImplementation(
-      async (query) =>
-        (query.includes("workflowQuickActions")
-          ? {
-              workflowQuickActions: [
-                {
-                  id: "review",
-                  name: "Review",
-                  hasPlainTrigger: true,
-                  triggerChoices: [],
-                },
-              ],
-            }
-          : both({
-              ...dirtyPage,
-              items: [dirty, second],
-              totalCount: 2,
-              needsAttentionCount: 2,
-            })) as never,
-    );
+    request.mockImplementation(async (query) => {
+      if (query.includes("workflowQuickActions"))
+        return { workflowQuickActions: [review] } as never;
+      if (query.includes("workflowTargetSummaries"))
+        return {
+          workflowTargetSummaries: [
+            summary([reviewRun]),
+            summary([], second.resourceId),
+          ],
+        } as never;
+      return both({
+        ...dirtyPage,
+        items: [withoutRequest, second],
+        totalCount: 2,
+        needsAttentionCount: 2,
+      }) as never;
+    });
     renderPage();
-    for (const item of [dirty, second]) {
+    const badge = await screen.findByRole("button", manageReview);
+    expect(
+      request.mock.calls.filter(([query]) =>
+        query.includes("workflowQuickActions"),
+      ),
+    ).toHaveLength(1);
+    for (const item of [withoutRequest, second]) {
       const location = `${item.summary} · ${worktree.relativePath}`;
       const button = await screen.findByRole("button", {
         name: `Quick actions for ${location} · ${worktree.branch}`,
       });
       const card = within(button.closest<HTMLElement>('[data-slot="card"]')!);
+      expect(card.queryByRole("button", manageReview)).toBe(
+        item === withoutRequest ? badge : null,
+      );
       expect(card.getByText(location)).toBeDefined();
       expect(
         card.getByRole("link", { name: item.label }).getAttribute("href"),
@@ -683,26 +951,36 @@ describe("Action Center dirty worktrees", () => {
       ),
     );
     expect(screen.queryByRole("button", { name: menuName })).toBeNull();
-  });
-
-  test("shows the compact worktree without requesting or rendering quick actions", async () => {
-    request.mockResolvedValue(both(dirtyPage) as never);
-    render(<MiniActionCenter />);
-    expect(await screen.findByText("Dirty")).toBeDefined();
-    expect(
-      screen.getByRole("link", { name: dirty.label }).getAttribute("href"),
-    ).toBe(dirty.href);
-    expect(
-      screen.getByText("Studio Mac · projects/feature-aide"),
-    ).toBeDefined();
-    expect(screen.getByText(worktree.branch)).toBeDefined();
-    expect(screen.queryByRole("button", { name: menuName })).toBeNull();
     expect(
       request.mock.calls.some(([query]) =>
-        query.includes("workflowQuickActions"),
+        query.includes("workflowTargetSummaries"),
       ),
     ).toBe(false);
   });
+
+  test.each(worktreeCases)(
+    "shows compact worktree badges without quick actions ($badges)",
+    async ({ card, badges }) => {
+      request.mockResolvedValue(both({ ...dirtyPage, items: [card] }) as never);
+      render(<MiniActionCenter />);
+      const title = await screen.findByRole("link", { name: card.label });
+      expect(title.getAttribute("href")).toBe(card.href);
+      const displayed = title.closest(
+        '[data-slot="action-center-compact-item"]',
+      )!;
+      expect(badgeLabels(displayed)).toEqual(badges);
+      expect(
+        screen.getByText("Studio Mac · projects/feature-aide"),
+      ).toBeDefined();
+      expect(screen.getByText(worktree.branch)).toBeDefined();
+      expect(screen.queryByRole("button", { name: menuName })).toBeNull();
+      expect(
+        request.mock.calls.some(([query]) =>
+          /workflowQuickActions|workflowTargetSummaries/.test(query),
+        ),
+      ).toBe(false);
+    },
+  );
 });
 
 describe("Action Center requests", () => {
@@ -799,7 +1077,7 @@ describe("Action Center requests", () => {
         screen.getByRole("region", { name: "Active" }),
       );
       const attention = within(
-        screen.getByRole("region", { name: "Needs attention" }),
+        screen.getByRole("region", { name: "needs attention" }),
       );
       expect(activeSection.getByText("Pending")).toBeDefined();
       expect(activeSection.getByText("1")).toBeDefined();
@@ -820,7 +1098,7 @@ describe("Action Center requests", () => {
     ["GITHUB", "PULL_REQUEST", "NONE"],
     ["GITLAB", "MERGE_REQUEST", "NOT_REQUIRED"],
   ] as const)(
-    "shows a neutral no-decision badge and Merge under Needs attention for %s",
+    "shows a neutral no-decision badge and Merge under needs attention for %s",
     async (provider, resourceKind, approvalStatus) => {
       request.mockResolvedValue(
         both({
@@ -836,7 +1114,7 @@ describe("Action Center requests", () => {
       );
       renderPage();
       const attention = within(
-        await screen.findByRole("region", { name: "Needs attention" }),
+        await screen.findByRole("region", { name: "needs attention" }),
       );
       expect(attention.getByText("No decision").className).not.toContain(
         "amber",
@@ -844,7 +1122,7 @@ describe("Action Center requests", () => {
       expect(attention.getByRole("button", { name: "Merge" })).toBeDefined();
     },
   );
-  test("shows failed request CI under Needs attention and colors missing required approval amber", async () => {
+  test("shows failed request CI under needs attention and colors missing required approval amber", async () => {
     request.mockResolvedValue(
       both({
         ...page,
@@ -864,7 +1142,7 @@ describe("Action Center requests", () => {
     );
     renderPage();
     const attention = within(
-      await screen.findByRole("region", { name: "Needs attention" }),
+      await screen.findByRole("region", { name: "needs attention" }),
     );
     expect(attention.getByRole("link", { name: "Failure" })).toBeDefined();
     expect(attention.getByText("Not approved").className).toContain("amber");

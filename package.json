@@ -6,7 +6,7 @@
     "packages/*"
   ],
   "engines": {
-    "node": ">=24.16.0 <25"
+    "node": ">=26.15.1 <27"
   },
   "scripts": {
     "dev": "npm run generate && npm run dev:generated",
@@ -68,14 +68,13 @@
     "full-check": "npm run generate && npm run format && npm run lint:fix && npm run type-check:generated && npm run test:run && npm run agent:test:run && npm run check-translations && npm run build:generated && npm run postbuild",
     "full-check:ci": "npm run generate && npm run format:check && npm run lint && npm run type-check:generated && npm run test:run && npm run agent:test:run && npm run check-translations && npm run build:generated && npm run postbuild",
     "full-check:dev": "npm run full-check && npm run dev:generated",
-    "upgrade": "ncu -u --cooldown 48h && npm install --min-release-age=2 && npm upgrade --min-release-age=2",
-    "upgrade:check": "ncu --cooldown 48h"
+    "upgrade": "ncu -u --cooldown 48h --pre 0 --workspaces && npm install --min-release-age=2 && npm upgrade --min-release-age=2",
+    "upgrade:check": "ncu --cooldown 48h --pre 0 --workspaces --format cooldown"
   },
   "dependencies": {
     "@ai-development-environment/agent-contract": "*",
-    "@apollo/server": "5.5.4",
+    "@apollo/server": "6.0.0",
     "@apollo/subgraph": "2.17.1",
-    "@as-integrations/next": "4.1.0",
     "@base-ui/react": "1.9.0",
     "@better-auth/api-key": "1.7.30",
     "@better-auth/cimd": "1.7.30",
@@ -93,7 +92,7 @@
     "@modelcontextprotocol/node": "2.1.2",
     "@modelcontextprotocol/server": "2.5.0",
     "@napi-rs/keyring": "2.1.3",
-    "@next/mdx": "16.5.1",
+    "@next/mdx": "16.5.2",
     "@peculiar/x509": "3.1.0",
     "@prisma/adapter-better-sqlite3": "7.10.1",
     "@prisma/client": "7.10.1",
@@ -106,7 +105,7 @@
     "ajv-formats": "3.0.1",
     "asn1js": "4.1.0",
     "better-auth": "1.7.30",
-    "better-sqlite3": "12.11.1",
+    "better-sqlite3": "13.2.0",
     "class-variance-authority": "0.7.1",
     "clsx": "2.1.1",
     "cmdk": "1.1.1",
@@ -114,14 +113,14 @@
     "diff": "9.0.0",
     "extended-markdown-adf-parser": "2.6.0",
     "fflate": "0.8.4",
-    "graphql": "^16",
+    "graphql": "^17.1.0",
     "graphql-tag": "2.13.0",
     "graphql-ws": "6.5.0",
     "jira.js": "6.4.0",
     "jira2md": "3.0.1",
     "jose": "6.3.1",
-    "lucide-react": "1.91.0",
-    "next": "16.5.1",
+    "lucide-react": "1.92.0",
+    "next": "16.5.2",
     "next-intl": "4.17.3",
     "pdfkit": "0.21.0",
     "pixelmatch": "8.0.0",
@@ -140,7 +139,7 @@
     "server-only": "0.0.1",
     "shadcn": "4.24.1",
     "tailwind-merge": "3.7.3",
-    "tw-animate-css": "1.4.0",
+    "tw-animate-css": "1.5.0",
     "undici": "8.14.1",
     "web-push": "4.0.0",
     "ws": "8.23.2",
@@ -148,48 +147,43 @@
     "zod": "4.6.7"
   },
   "devDependencies": {
-    "@babel/plugin-transform-runtime": "7.29.0",
     "@graphql-codegen/cli": "8.0.0",
-    "@graphql-codegen/typescript": "7.0.1",
+    "@graphql-codegen/typescript": "7.0.2",
     "@graphql-codegen/typescript-resolvers": "7.0.1",
     "@mdx-js/rollup": "3.1.1",
     "@playwright/test": "1.66.0",
     "@svgr/webpack": "8.1.0",
-    "@tailwindcss/postcss": "4.3",
+    "@tailwindcss/postcss": "4.3.5",
     "@testing-library/dom": "10.4.2",
     "@testing-library/react": "16.3.3",
     "@types/better-sqlite3": "9.6.0",
-    "@types/node": "^24",
+    "@types/node": "^26.6.12",
     "@types/pdfkit": "0.17.7",
     "@types/proper-lockfile": "4.1.4",
-    "@types/react": "19.3",
-    "@types/react-dom": "19.3",
+    "@types/react": "19.3.4",
+    "@types/react-dom": "19.3.0",
     "@types/web-push": "3.6.4",
     "@types/ws": "8.18.2",
     "@types/yauzl": "3.4.0",
+    "@typescript/native": "npm:typescript@7.0.2",
     "@vitejs/plugin-react": "6.3.1",
     "@vitest/coverage-v8": "5.1.2",
     "concurrently": "10.1.0",
     "dotenv": "18.0.10",
     "esbuild": "0.28.2",
-    "eslint": "^9",
-    "eslint-config-next": "16.5.1",
-    "jsdom": "30.0.1",
+    "eslint": "^10.17.0",
+    "eslint-config-next": "16.5.2",
+    "jsdom": "31.3.0",
     "npm-check-updates": "23.1.1",
     "prettier": "3.10.3",
     "prisma": "7.10.1",
-    "tailwindcss": "4.3",
+    "tailwindcss": "4.3.5",
     "tsx": "4.23.16",
-    "typescript": "^6",
+    "typescript": "npm:@typescript/typescript6@6.0.2",
     "vitest": "5.1.2"
   },
   "optionalDependencies": {
     "@apollo/rover": "1.1.0"
-  },
-  "overrides": {
-    "@apollo/server@5.5.4": {
-      "@graphql-tools/utils": "12.1.0"
-    }
   },
   "allowScripts": {
     "better-sqlite3@12.11.1": true,
@@ -200,6 +194,25 @@
     "@parcel/watcher@2.6.0": true,
     "@prisma/engines@7.10.1": true,
     "re2@1.27.2": true,
-    "@swc/core@1.16.30": true
+    "@swc/core@1.16.31": true,
+    "better-sqlite3@13.2.0": false,
+    "fsevents@2.3.3": false
+  },
+  "overrides": {
+    "@prisma/config": {
+      "effect": "^3.22.6"
+    },
+    "@tailwindcss/typography": {
+      "postcss-selector-parser": "^6.1.6"
+    },
+    "graphql-config@6": {
+      "minimatch": "^11.0.13"
+    },
+    "svgo@3.3.5": {
+      "css-what": "^8.1.0",
+      "css-select": {
+        "css-what": "^8.1.0"
+      }
+    }
   }
 }

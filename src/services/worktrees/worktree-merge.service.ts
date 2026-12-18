@@ -6,6 +6,9 @@ import { validGitBranchName } from "@ai-development-environment/agent-contract/w
 import { getPrismaClient } from "@/data/prisma-client";
 import type { Prisma, WorktreeMergeItem } from "@/generated/prisma/client";
 import { isDefaultWorktreeBranch } from "@/lib/default-branches";
+import type { ActionCenterService } from "@/services/action-center";
+import type { ActionCenterRequestView } from "@/services/action-center/action-center-requests";
+import { requestStatusBlocker } from "@/services/action-center/request-pipeline-status";
 import type {
   GitHubPullRequestMergeInput,
   GitHubPullRequestMergeOptions,
@@ -29,6 +32,7 @@ import {
   type BulkMergeReview,
 } from "./bulk-merge-review";
 import type { WorktreeAutomationService } from "./worktree-automation.service";
+import type { WorktreesService } from "./worktrees.service";
 
 const ACTIVE_GITHUB = ["ACTIVE", "POST_MERGE", ...MANAGED_MERGE_STATES];
 const POLL_MS = 5_000;
@@ -48,7 +52,11 @@ type Target = Prisma.WorktreeGetPayload<{ include: typeof targetInclude }>;
 type Batch = Prisma.WorktreeMergeBatchGetPayload<{
   include: typeof batchInclude;
 }>;
-type Scope = { appId?: string | null; agentId?: string | null };
+export type WorktreeMergeScope = {
+  surface?: "WORKTREES" | "ACTION_CENTER" | null;
+  appId?: string | null;
+  agentId?: string | null;
+};
 type Settings =
   | { provider: "GITHUB"; input: GitHubPullRequestMergeInput }
   | {
@@ -64,7 +72,7 @@ type MergeItemInput = {
   github?: GitHubPullRequestMergeInput | null;
   gitlab?: SubmitGitLabMergeRequestMergeInput | null;
 };
-export type StartWorktreeMergeBatchInput = Scope & {
+export type StartWorktreeMergeBatchInput = WorktreeMergeScope & {
   requestId: string;
   items: MergeItemInput[];
 };
@@ -85,7 +93,17 @@ type Options = {
   gitlabOptions: GitLabMergeOptions | null;
 };
 
-function scopeWhere(scope: Scope): Prisma.WorktreeWhereInput {
+function pageScope(scope: WorktreeMergeScope) {
+  const { appId = null, agentId = null } = scope;
+  const surface = scope.surface ?? "WORKTREES";
+  if (surface === "ACTION_CENTER" && (appId !== null || agentId !== null))
+    throw new Error("Action Center Bulk Merge spans all apps and agents.");
+  return { surface, appId, agentId };
+}
+
+function scopeWhere(
+  scope: Pick<WorktreeMergeScope, "appId" | "agentId">,
+): Prisma.WorktreeWhereInput {
   return {
     codebase: {
       ...(scope.agentId ? { agentId: scope.agentId } : {}),
@@ -102,6 +120,41 @@ function githubKey(repository: string, number: number) {
 
 function gitlabKey(instance: string | null, projectId: string, iid: number) {
   return JSON.stringify(["GITLAB", instance, projectId, iid]);
+}
+
+function matchesCard(
+  target: Target,
+  card: ActionCenterRequestView | undefined,
+): card is ActionCenterRequestView {
+  if (!card || target.branch !== card.branch) return false;
+  if (
+    card.sourceOrigin &&
+    target.codebase.repository.canonicalOrigin.toLowerCase() !==
+      card.sourceOrigin.toLowerCase()
+  )
+    return false;
+  return card.provider === "GITHUB"
+    ? target.pullRequest?.repositoryGithubId === card.repositoryId
+    : target.gitLabMergeRequest?.webUrl === card.url;
+}
+
+function actionCenterBlocker(
+  request: ActionCenterRequestView,
+  headSha?: string | null,
+) {
+  if (request.draft) return "Draft requests cannot be merged.";
+  if (!request.canMerge)
+    return (
+      request.mergeBlockedReason ||
+      requestStatusBlocker(request.pipelineStatus, request.approvalStatus) ||
+      "Action Center has not confirmed that this request is ready to merge."
+    );
+  if (
+    request.headMatches === false ||
+    (headSha !== undefined && request.headSha !== headSha)
+  )
+    return "The source commit changed. Refresh Pull Requests before merging.";
+  return null;
 }
 
 function linkedRequest(
@@ -165,6 +218,7 @@ function blocked(reason: string): Options {
 function batchView(batch: Batch) {
   return {
     id: batch.id,
+    surface: batch.surface,
     appId: batch.appId,
     agentId: batch.agentId,
     status: batch.status,
@@ -297,6 +351,14 @@ export class WorktreeMergeService {
     private readonly gitlab: GitLabService,
     private readonly githubMerges: WorktreeAutomationService,
     private readonly gitlabMerges: GitLabMergeService,
+    private readonly actionCenter: Pick<
+      ActionCenterService,
+      "bulkMergeRequests"
+    >,
+    private readonly worktrees: Pick<
+      WorktreesService,
+      "resolveActionCenterLinks"
+    >,
     private readonly polling?: PollingService,
   ) {}
 
@@ -328,6 +390,23 @@ export class WorktreeMergeService {
   private async gitlabInstance() {
     const settings = await this.gitlab.getSettings();
     return settings.configured ? settings.baseUrl : null;
+  }
+
+  // One queue item can correspond to multiple checkouts across agents.
+  // Use the provider identity, not the single checkout displayed on the card.
+  private async actionCenterIndex(
+    instance: string | null,
+    only?: { provider: Request["provider"]; id: string },
+  ) {
+    const requests = await this.actionCenter.bulkMergeRequests(only);
+    return new Map(
+      requests.map((request) => [
+        request.provider === "GITHUB"
+          ? githubKey(request.repositoryName, request.number)
+          : gitlabKey(instance, request.repositoryId, request.number),
+        request,
+      ]),
+    );
   }
 
   private async options(target: Target, request: Request): Promise<Options> {
@@ -404,8 +483,15 @@ export class WorktreeMergeService {
     };
   }
 
-  async candidates(scope: Scope) {
+  async candidates(scope: WorktreeMergeScope) {
+    const { surface } = pageScope(scope);
     const prisma = await getPrismaClient();
+    // Discovery can link a new request to a checkout before Worktrees has
+    // loaded it. Confirm those links, then read the current queue and targets.
+    if (surface === "ACTION_CENTER")
+      await this.worktrees.resolveActionCenterLinks(
+        await this.actionCenter.bulkMergeRequests(),
+      );
     const targets = await prisma.worktree.findMany({
       where: {
         ...scopeWhere(scope),
@@ -428,9 +514,16 @@ export class WorktreeMergeService {
     )
       ? await this.gitlabInstance().catch(() => null)
       : null;
+    const queue =
+      surface === "ACTION_CENTER"
+        ? await this.actionCenterIndex(instance)
+        : null;
     const candidates = targets.flatMap((target) => {
       const request = linkedRequest(target, instance);
-      return request ? [{ target, request }] : [];
+      if (!request) return [];
+      const card = queue?.get(request.requestKey);
+      if (queue && !matchesCard(target, card)) return [];
+      return [{ target, request, card }];
     });
     const active = await activeRequests(
       candidates.map(({ request }) => request.requestKey),
@@ -441,21 +534,34 @@ export class WorktreeMergeService {
         ...(await Promise.all(
           candidates
             .slice(index, index + 4)
-            .map(async ({ target, request }) => ({
-              ...request,
-              worktreeId: target.id,
-              repositoryName: target.codebase.repository.name,
-              agentName: target.codebase.agent.name,
-              branch: target.branch!,
-              folder: target.folder,
-              ...(active.has(request.requestKey)
-                ? blocked(ACTIVE_REQUEST)
+            .map(async ({ target, request, card }) => {
+              const reason = active.has(request.requestKey)
+                ? ACTIVE_REQUEST
                 : request.provider === "GITLAB" && !instance
-                  ? blocked("GitLab is not configured.")
-                  : await this.options(target, request).catch((error) =>
-                      blocked(message(error)),
-                    )),
-            })),
+                  ? "GitLab is not configured."
+                  : card
+                    ? actionCenterBlocker(card)
+                    : null;
+              const options = reason
+                ? blocked(reason)
+                : await this.options(target, request).catch((error) =>
+                    blocked(message(error)),
+                  );
+              return {
+                ...request,
+                worktreeId: target.id,
+                repositoryName: target.codebase.repository.name,
+                agentName: target.codebase.agent.name,
+                branch: target.branch!,
+                folder: target.folder,
+                ...options,
+                blockedReason:
+                  options.blockedReason ??
+                  (card
+                    ? actionCenterBlocker(card, options.reviewedHeadSha)
+                    : null),
+              };
+            }),
         )),
       );
     }
@@ -469,12 +575,9 @@ export class WorktreeMergeService {
     return row ? batchView(row) : null;
   }
 
-  async batches(scope: Scope) {
+  async batches(scope: WorktreeMergeScope) {
     const prisma = await getPrismaClient();
-    const where = {
-      appId: scope.appId ?? null,
-      agentId: scope.agentId ?? null,
-    };
+    const where = pageScope(scope);
     const [active, recent] = await Promise.all([
       prisma.worktreeMergeBatch.findMany({
         where: { ...where, status: "ACTIVE" },
@@ -495,8 +598,7 @@ export class WorktreeMergeService {
     const requestId = input.requestId.trim();
     if (!requestId || !input.items.length)
       throw new Error("Select at least one worktree to merge.");
-    const appId = input.appId ?? null;
-    const agentId = input.agentId ?? null;
+    const { surface, appId, agentId } = pageScope(input);
     const selections = input.items.map(({ github, gitlab, ...item }) => ({
       ...item,
       settings: normalizedSettings({ ...item, github, gitlab }),
@@ -508,7 +610,13 @@ export class WorktreeMergeService {
         selections.length
     )
       throw new Error("Select only one worktree per pull or merge request.");
-    const digest = fingerprint({ appId, agentId, selections });
+    // Preserve the fingerprint of Worktrees submissions made before surfaces existed.
+    const digest = fingerprint({
+      ...(surface === "ACTION_CENTER" ? { surface } : {}),
+      appId,
+      agentId,
+      selections,
+    });
     const prisma = await getPrismaClient();
     const existing = async () => {
       const row = await prisma.worktreeMergeBatch.findUnique({
@@ -532,14 +640,28 @@ export class WorktreeMergeService {
       throw new Error(
         "Some selected worktrees no longer exist or are outside this page's scope.",
       );
+    const queue =
+      surface === "ACTION_CENTER"
+        ? await this.actionCenterIndex(
+            selections.some(({ settings }) => settings.provider === "GITLAB")
+              ? await this.gitlabInstance()
+              : null,
+          )
+        : null;
     const items = selections.map(({ settings, ...item }, position) => {
       const target = byId.get(item.worktreeId)!;
+      const card = queue?.get(item.requestKey);
+      if (queue && !matchesCard(target, card))
+        throw new Error(
+          "A selected request is no longer in Action Center. Refresh the selection.",
+        );
       const request = linkedRequest(
         target,
         settings.provider === "GITLAB" ? settings.instanceUrl : null,
       );
       const error =
         targetBlocked(target) ??
+        (card ? actionCenterBlocker(card, item.reviewedHeadSha) : null) ??
         (request?.requestKey === item.requestKey
           ? null
           : "The linked pull or merge request changed after review.");
@@ -597,6 +719,7 @@ export class WorktreeMergeService {
             id: randomUUID(),
             requestId,
             fingerprint: digest,
+            surface,
             appId,
             agentId,
             status: active ? "ACTIVE" : "COMPLETED",
@@ -877,12 +1000,33 @@ export class WorktreeMergeService {
       await this.finish(item, "SKIPPED", error);
       return true;
     }
+    if (batch.surface === "ACTION_CENTER") {
+      // Earlier rows may have taken long enough for eligibility to change.
+      const queue = await this.actionCenterIndex(instance, {
+        provider: request.provider,
+        id:
+          request.provider === "GITHUB"
+            ? target.pullRequest!.githubId
+            : `${request.projectId}:${request.requestNumber}`,
+      });
+      const card = queue.get(item.requestKey);
+      const reason = matchesCard(target, card)
+        ? actionCenterBlocker(card, item.reviewedHeadSha)
+        : "The request is no longer in Action Center.";
+      if (reason) {
+        await this.finish(item, "SKIPPED", reason);
+        return true;
+      }
+    }
     const startedAt = new Date();
     if (!(await this.updateItem(item, { status: "SUBMITTING", startedAt })))
       return false;
     const submitting = { ...item, status: "SUBMITTING", startedAt };
     const review: BulkMergeReview = {
       itemId: item.id,
+      ...(batch.surface === "ACTION_CENTER" && {
+        requireActionCenterReadiness: true,
+      }),
       headSha: item.reviewedHeadSha,
       sourceBranch: item.branch,
       sourceOrigin: item.sourceOrigin,

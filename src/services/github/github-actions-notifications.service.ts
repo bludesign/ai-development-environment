@@ -1494,7 +1494,13 @@ export class GitHubActionsNotificationsService {
           this.recordWebhookTrigger(target, event, action, deliveryId, payload),
         ]);
         if (event.startsWith("pull_request") || event === "push")
-          await this.cache.invalidatePullRequests();
+          await this.cache.invalidatePullRequests({
+            includeBranchLookups:
+              event === "pull_request" &&
+              (action === "opened" ||
+                action === "closed" ||
+                action === "reopened"),
+          });
         if (event.startsWith("pull_request")) {
           const request = payload.pull_request as
             Record<string, unknown> | undefined;

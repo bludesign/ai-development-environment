@@ -8,7 +8,7 @@ Control agent for the [AI Development Environment](https://github.com/bludesign/
 npm install -g @ai-development-environment/control-agent
 ```
 
-Requires Node.js 24 (`>=24.16.0 <25`). Saved commands use the agent user's login shell and require no additional runtime.
+Requires Node.js 26 (`>=26.15.1 <27`). Saved commands use the agent user's login shell and require no additional runtime.
 
 ## Usage
 
@@ -67,11 +67,11 @@ control-agent doctor
 ## OpenCode 2
 
 The OpenCode integration requires OpenCode `>=2.1.1 <3`. The agent uses
-`@opencode/client` 2.1.1; the Docker image includes `@opencode/cli` 2.1.1.
+`@opencode/client` 2.5.1; the Docker image includes `@opencode/cli` 2.5.1.
 Install the CLI on each machine running a control agent:
 
 ```bash
-npm install -g @opencode/cli@2.1.1
+npm install -g --min-release-age=2 --allow-scripts=@opencode/cli@2.5.1 @opencode/cli@2.5.1
 # Or, on macOS:
 brew install anomalyco/tap/opencode-v2
 opencode --version
