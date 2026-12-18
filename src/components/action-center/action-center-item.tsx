@@ -15,7 +15,10 @@ import {
 import type { LucideIcon } from "lucide-react";
 import { useTranslations } from "next-intl";
 
-import { WorktreeQuickActions } from "./worktree-quick-actions";
+import {
+  WorktreeQuickActionBadges,
+  WorktreeQuickActions,
+} from "./worktree-quick-actions";
 import { RequestMergeAction, RequestStatus } from "./request-status";
 import { DateTime } from "@/components/common/date-time";
 import { RunBuildControls } from "@/components/builds/run-build-controls";
@@ -448,6 +451,12 @@ export function ActionCenterItem({
         ) : (
           <div className="flex flex-wrap items-center gap-2">
             {reasonBadges}
+            {isWorktree && item.worktree?.codebaseRepositoryId && (
+              <WorktreeQuickActionBadges
+                repositoryId={item.worktree.codebaseRepositoryId}
+                worktreeId={item.worktree.id}
+              />
+            )}
             {!isWorktree && <Badge variant="secondary">{statusLabel}</Badge>}
             {item.phase && item.phase !== item.status && (
               <Badge variant="outline">{phaseLabel}</Badge>

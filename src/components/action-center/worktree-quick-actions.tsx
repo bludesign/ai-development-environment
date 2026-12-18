@@ -15,7 +15,11 @@ import {
   useWorkflowQuickActions,
   WorkflowQuickActionMenuItems,
 } from "@/components/workflows/workflow-quick-action-menu";
-import { useWorktreeQuickAction } from "@/components/workflows/workflow-quick-actions";
+import {
+  useWorktreeQuickAction,
+  WorkflowQuickActionBadges,
+} from "@/components/workflows/workflow-quick-actions";
+import { refreshWorkflowTargetSummary } from "@/components/workflows/workflow-target-summaries";
 import type { FailingPipeline } from "@/services/worktrees/pipeline-repair";
 
 import { useActionCenter } from "./action-center-provider";
@@ -56,25 +60,48 @@ function pipelineSessionData(failingPipelines: FailingPipeline[]) {
   };
 }
 
+function useAvailableWorkflows(
+  kind: WorktreeQuickActionsProps["kind"],
+  repositoryId: string,
+) {
+  return useWorkflowQuickActions(kind, "WORKTREE", repositoryId).filter(
+    ({ hasPlainTrigger, triggerChoices }) =>
+      hasPlainTrigger || triggerChoices.length,
+  );
+}
+
+export function WorktreeQuickActionBadges({
+  repositoryId,
+  worktreeId,
+}: Pick<WorktreeQuickActionsProps, "repositoryId" | "worktreeId">) {
+  const workflows = useAvailableWorkflows("STANDARD", repositoryId);
+  if (!workflows.length) return null;
+  return (
+    <WorkflowQuickActionBadges worktreeId={worktreeId} workflows={workflows} />
+  );
+}
+
 export function WorktreeQuickActions(props: WorktreeQuickActionsProps) {
   const { kind, compact, name, repositoryId, worktreeId, branch, headSha } =
     props;
   const t = useTranslations("actionCenter");
   const workflowsT = useTranslations("workflows");
   const { reportError, refresh } = useActionCenter();
-  const workflows = useWorkflowQuickActions(
-    kind,
-    "WORKTREE",
-    repositoryId,
-  ).filter(
-    ({ hasPlainTrigger, triggerChoices }) =>
-      hasPlainTrigger || triggerChoices.length,
-  );
+  const workflows = useAvailableWorkflows(kind, repositoryId);
   const { triggering, trigger } = useWorktreeQuickAction({
     worktreeId,
     expectedWorktree: { branch, headSha },
     onError: reportError,
-    refresh,
+    refresh: async () => {
+      if (kind !== "STANDARD") return refresh();
+      await Promise.all([
+        refresh(),
+        refreshWorkflowTargetSummary({
+          resourceKind: "WORKTREE",
+          resourceId: worktreeId,
+        }),
+      ]);
+    },
     // The server hydrates the current worktree context from its ID.
     sessionData:
       props.kind === "FAILING_PIPELINE"

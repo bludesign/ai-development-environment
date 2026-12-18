@@ -17,6 +17,7 @@ import {
 } from "@/components/ui/empty";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
+import { refreshWorkflowTargetSummary } from "@/components/workflows/workflow-target-summaries";
 import { WorktreeBulkMerge } from "@/components/worktrees/worktree-bulk-merge";
 
 import { ActionCenterItem } from "./action-center-item";
@@ -49,6 +50,15 @@ function ActionCenterPageContent() {
   const attention = items.filter(({ reason }) => reason !== "ACTIVE");
   const active = items.filter(({ reason }) => reason === "ACTIVE");
 
+  const refreshActionCenter = () => {
+    void refreshRequests();
+    // Cards that stay in the queue keep their existing run summaries.
+    for (const { resourceKind, resourceId } of items) {
+      if (resourceKind === "WORKTREE")
+        void refreshWorkflowTargetSummary({ resourceKind, resourceId });
+    }
+  };
+
   const renderHeader = (mergeTrigger: ReactNode) => (
     <div className="flex flex-wrap items-start justify-between gap-3">
       <div>
@@ -75,7 +85,7 @@ function ActionCenterPageContent() {
         <Button
           aria-label={t("refresh")}
           disabled={loading}
-          onClick={() => void refreshRequests()}
+          onClick={refreshActionCenter}
           size="icon"
           title={t("refresh")}
           variant="outline"

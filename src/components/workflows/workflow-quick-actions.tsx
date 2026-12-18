@@ -5,6 +5,7 @@ import { useTranslations } from "next-intl";
 import { useState } from "react";
 
 import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -24,7 +25,10 @@ import {
   WorkflowChoiceMenu,
   type WorkflowTriggerChoice,
 } from "./workflow-choice-menu";
-import { useWorkflowTargetSummary } from "./workflow-target-summaries";
+import {
+  useWorkflowTargetSummary,
+  type WorkflowActiveRunSummary,
+} from "./workflow-target-summaries";
 
 type QuickActionWorkflow = {
   id: string;
@@ -97,27 +101,13 @@ export function useWorktreeQuickAction({
   return { triggering, trigger };
 }
 
-function WorkflowQuickActionButtons({
-  worktreeId,
-  sessionData,
-  workflows,
-  className,
-  activeOnly = false,
-  canLaunch = true,
-}: WorkflowQuickActionsProps) {
-  const t = useTranslations("workflows");
+function useQuickActionRuns(worktreeId: string) {
   const summary = useWorkflowTargetSummary({
     resourceKind: "WORKTREE",
     resourceId: worktreeId,
   });
   const [managingRun, setManagingRun] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const { triggering, trigger } = useWorktreeQuickAction({
-    worktreeId,
-    sessionData,
-    onError: setError,
-    refresh: summary.refresh,
-  });
   const active: Record<string, typeof summary.activeRuns> = {};
   for (const run of summary.activeRuns)
     (active[run.workflowId] ??= []).push(run);
@@ -140,7 +130,155 @@ function WorkflowQuickActionButtons({
     }
   };
 
-  const displayedError = error ?? summary.error;
+  return {
+    active,
+    error: error ?? summary.error,
+    setError,
+    refresh: summary.refresh,
+    menu: { disabled: managingRun !== null, onManage: lifecycle },
+  };
+}
+
+function WorkflowRunMenu({
+  name,
+  runs,
+  variant,
+  disabled,
+  onManage,
+}: {
+  name: string;
+  runs: WorkflowActiveRunSummary[];
+  variant: "badge" | "split" | "standalone";
+  disabled: boolean;
+  onManage: (runId: string, action: "pause" | "cancel") => Promise<void>;
+}) {
+  const t = useTranslations("workflows");
+  const label = t("manageRuns", { name });
+  const count =
+    runs.length > 1 ? t("runCount", { count: runs.length }) : undefined;
+  const indicator = (
+    <>
+      <Spinner aria-hidden="true" className="shrink-0" />
+      {variant !== "split" && <span className="truncate">{name}</span>}
+      {runs.length > 1 && (
+        <span className="text-xs tabular-nums">{runs.length}</span>
+      )}
+    </>
+  );
+  return (
+    <DropdownMenu>
+      {variant === "badge" ? (
+        <Badge
+          asChild
+          variant="outline"
+          className="max-w-full cursor-pointer border-blue-500/40 bg-blue-500/10 text-blue-700 hover:bg-blue-500/20 data-[state=open]:bg-blue-500/20 pointer-coarse:h-8 dark:text-blue-300"
+        >
+          <DropdownMenuTrigger
+            aria-label={label}
+            aria-description={count}
+            title={label}
+          >
+            {indicator}
+          </DropdownMenuTrigger>
+        </Badge>
+      ) : (
+        <DropdownMenuTrigger asChild>
+          <Button
+            aria-label={label}
+            aria-description={count}
+            className={variant === "split" ? "rounded-r-none" : undefined}
+            size="sm"
+            variant="outline"
+          >
+            {indicator}
+          </Button>
+        </DropdownMenuTrigger>
+      )}
+      <DropdownMenuContent align="start" className="min-w-48">
+        {runs.map((run, index) => (
+          <div key={run.id}>
+            {index > 0 && <DropdownMenuSeparator />}
+            {runs.length > 1 && (
+              <DropdownMenuLabel className="text-xs text-muted-foreground">
+                {t("runNumber", { number: run.displayNumber })}
+              </DropdownMenuLabel>
+            )}
+            {["RUNNING", "WAITING", "BLOCKED"].includes(run.status) && (
+              <DropdownMenuItem
+                disabled={disabled}
+                onSelect={() => void onManage(run.id, "pause")}
+              >
+                <CirclePause />
+                {t("pause")}
+              </DropdownMenuItem>
+            )}
+            <DropdownMenuItem
+              disabled={disabled}
+              onSelect={() => void onManage(run.id, "cancel")}
+            >
+              <CircleStop />
+              {t("cancelRun")}
+            </DropdownMenuItem>
+            <DropdownMenuItem asChild>
+              <Link href={`/dashboard/workflows/runs/${run.id}`}>
+                <ExternalLink />
+                {t("quickActionView")}
+              </Link>
+            </DropdownMenuItem>
+          </div>
+        ))}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
+
+export function WorkflowQuickActionBadges({
+  worktreeId,
+  workflows,
+}: {
+  worktreeId: string;
+  workflows: Pick<QuickActionWorkflow, "id" | "name">[];
+}) {
+  const { active, error, menu } = useQuickActionRuns(worktreeId);
+  return (
+    <>
+      {workflows.map(({ id, name }) =>
+        active[id]?.length ? (
+          <WorkflowRunMenu
+            key={id}
+            name={name}
+            runs={active[id]}
+            variant="badge"
+            {...menu}
+          />
+        ) : null,
+      )}
+      {error && (
+        <Alert variant="destructive">
+          <AlertDescription>{error}</AlertDescription>
+        </Alert>
+      )}
+    </>
+  );
+}
+
+function WorkflowQuickActionButtons({
+  worktreeId,
+  sessionData,
+  workflows,
+  className,
+  activeOnly = false,
+  canLaunch = true,
+}: WorkflowQuickActionsProps) {
+  const t = useTranslations("workflows");
+  const { active, error, setError, refresh, menu } =
+    useQuickActionRuns(worktreeId);
+  const { triggering, trigger } = useWorktreeQuickAction({
+    worktreeId,
+    sessionData,
+    onError: setError,
+    refresh,
+  });
   const visibleWorkflows =
     activeOnly || !canLaunch
       ? workflows.filter(
@@ -159,60 +297,12 @@ function WorkflowQuickActionButtons({
           return (
             <div className="flex" key={workflow.id}>
               {runs.length > 0 && (
-                <DropdownMenu>
-                  <DropdownMenuTrigger asChild>
-                    <Button
-                      aria-label={t("manageRuns", { name: workflow.name })}
-                      className={canLaunch ? "rounded-r-none" : undefined}
-                      size="sm"
-                      variant="outline"
-                    >
-                      <Spinner />
-                      {!canLaunch && <span>{workflow.name}</span>}
-                      {runs.length > 1 && (
-                        <span className="text-xs tabular-nums">
-                          {runs.length}
-                        </span>
-                      )}
-                    </Button>
-                  </DropdownMenuTrigger>
-                  <DropdownMenuContent align="start" className="min-w-48">
-                    {runs.map((run, index) => (
-                      <div key={run.id}>
-                        {index > 0 && <DropdownMenuSeparator />}
-                        {runs.length > 1 && (
-                          <DropdownMenuLabel className="text-xs text-muted-foreground">
-                            {t("runNumber", { number: run.displayNumber })}
-                          </DropdownMenuLabel>
-                        )}
-                        {["RUNNING", "WAITING", "BLOCKED"].includes(
-                          run.status,
-                        ) && (
-                          <DropdownMenuItem
-                            disabled={managingRun !== null}
-                            onSelect={() => void lifecycle(run.id, "pause")}
-                          >
-                            <CirclePause />
-                            {t("pause")}
-                          </DropdownMenuItem>
-                        )}
-                        <DropdownMenuItem
-                          disabled={managingRun !== null}
-                          onSelect={() => void lifecycle(run.id, "cancel")}
-                        >
-                          <CircleStop />
-                          {t("cancelRun")}
-                        </DropdownMenuItem>
-                        <DropdownMenuItem asChild>
-                          <Link href={`/dashboard/workflows/runs/${run.id}`}>
-                            <ExternalLink />
-                            {t("quickActionView")}
-                          </Link>
-                        </DropdownMenuItem>
-                      </div>
-                    ))}
-                  </DropdownMenuContent>
-                </DropdownMenu>
+                <WorkflowRunMenu
+                  name={workflow.name}
+                  runs={runs}
+                  variant={canLaunch ? "split" : "standalone"}
+                  {...menu}
+                />
               )}
               {canLaunch && (
                 <WorkflowChoiceMenu
@@ -249,9 +339,9 @@ function WorkflowQuickActionButtons({
           );
         })}
       </div>
-      {displayedError && (
+      {error && (
         <Alert variant="destructive">
-          <AlertDescription>{displayedError}</AlertDescription>
+          <AlertDescription>{error}</AlertDescription>
         </Alert>
       )}
     </div>
