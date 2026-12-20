@@ -15,6 +15,7 @@ import {
   describeActivity,
   groupActivity,
   itemGroupTitle,
+  type ActivityDescriptor,
   type ActivityDetailRow,
 } from "./activity";
 import { MarkdownView } from "./markdown-view";
@@ -110,31 +111,37 @@ function DetailRows({ rows }: { rows: ActivityDetailRow[] }) {
   );
 }
 
-/**
- * The body of an expanded row. Parsed detail leads, with the raw payload behind
- * a toggle; an event with nothing parsed shows the raw payload outright, and one
- * with no payload at all says so rather than leaving an empty panel.
- */
+/** Keep raw payloads behind the toggle, including for events with no detail. */
 function ActivityDetail({
   event,
+  rows: parsedRows,
+  raw = event.raw,
   showRaw,
   onToggleRaw,
 }: {
   event: RunEventView;
+  rows: ActivityDetailRow[];
+  raw?: unknown;
   showRaw: boolean;
   onToggleRaw: () => void;
 }) {
   const t = useTranslations("runs");
-  const locale = useLocale();
-  const descriptor = describeActivity(event, locale);
-  const rows = descriptor.detailRows;
-  const markdown = event.detailMarkdown?.trim() ? event.detailMarkdown : null;
+  // Persistence trims Markdown. Compare trimmed copies, but render the original
+  // Markdown for message text and the original field for literal output.
+  const normalizedMarkdown = event.detailMarkdown?.trim();
+  const rows = normalizedMarkdown
+    ? parsedRows.filter(
+        (row) =>
+          row.label !== "Text" || row.value.trim() !== normalizedMarkdown,
+      )
+    : parsedRows;
+  const markdown =
+    normalizedMarkdown &&
+    !rows.some((row) => row.value.trim() === normalizedMarkdown)
+      ? event.detailMarkdown
+      : null;
   const hasRendered = rows.length > 0 || Boolean(markdown);
-  const hasRaw = event.raw !== null && event.raw !== undefined;
-
-  if (!hasRendered && !hasRaw)
-    return <p className="text-xs text-muted-foreground">{t("noDetail")}</p>;
-  if (!hasRendered) return <RawJson value={event.raw} />;
+  const hasRaw = raw !== null && raw !== undefined;
 
   const rawToggle = hasRaw ? (
     <Button onClick={onToggleRaw} size="xs" type="button" variant="outline">
@@ -145,11 +152,14 @@ function ActivityDetail({
   return (
     <div className="space-y-2">
       {showRaw && hasRaw ? (
-        <RawJson action={rawToggle} value={event.raw} />
+        <RawJson action={rawToggle} value={raw} />
       ) : (
         <>
           {rawToggle}
           <div className="space-y-3">
+            {!hasRendered && (
+              <p className="text-xs text-muted-foreground">{t("noDetail")}</p>
+            )}
             {rows.length > 0 && <DetailRows rows={rows} />}
             {markdown && <MarkdownView showActions={false} value={markdown} />}
           </div>
@@ -162,7 +172,7 @@ function ActivityDetail({
 function ActivityRow({
   event,
   title,
-  line,
+  descriptor,
   indent = false,
   expanded,
   onToggle,
@@ -171,15 +181,14 @@ function ActivityRow({
 }: {
   event: RunEventView;
   title: string;
-  line: string;
+  descriptor: ActivityDescriptor;
   indent?: boolean;
   expanded: boolean;
   onToggle: () => void;
   showRaw: boolean;
   onToggleRaw: () => void;
 }) {
-  const locale = useLocale();
-  const Icon = describeActivity(event, locale).icon;
+  const Icon = descriptor.icon;
   return (
     <>
       <TableRow
@@ -199,7 +208,9 @@ function ActivityRow({
           </span>
         </TableCell>
         <TableCell className="h-8 max-w-0 py-1 text-xs">
-          <span className="block min-w-0 truncate">{line}</span>
+          <span className="block min-w-0 truncate">
+            {descriptor.line || event.summary}
+          </span>
         </TableCell>
         {/*
          * `table-fixed` sizes the column but does not clip it, so a long title
@@ -227,6 +238,7 @@ function ActivityRow({
               <ActivityDetail
                 event={event}
                 onToggleRaw={onToggleRaw}
+                rows={descriptor.detailRows}
                 showRaw={showRaw}
               />
             </div>
@@ -276,7 +288,7 @@ export function ActivityRows({ events }: { events: RunEventView[] }) {
               event={node.event}
               expanded={expanded.has(node.key)}
               key={node.key}
-              line={descriptor.line || node.event.summary}
+              descriptor={descriptor}
               onToggle={() => toggleExpanded(node.key)}
               onToggleRaw={() => toggleRaw(node.event.id)}
               showRaw={rawShown.has(node.event.id)}
@@ -288,6 +300,8 @@ export function ActivityRows({ events }: { events: RunEventView[] }) {
         }
         const descriptor = describeActivity(node.representative, locale);
         const groupExpanded = expanded.has(node.key);
+        const repeated =
+          node.detailMode === "repeated" && node.children.length > 1;
         const Icon = descriptor.icon;
         return (
           <Fragment key={node.key}>
@@ -312,9 +326,10 @@ export function ActivityRows({ events }: { events: RunEventView[] }) {
                   <span className="min-w-0 truncate">
                     {descriptor.line || node.representative.summary}
                   </span>
-                  {node.detailMode === "children" && (
+                  {(node.detailMode === "children" || repeated) && (
                     <span className="shrink-0 text-muted-foreground">
-                      {node.children.length}
+                      {repeated && "×"}
+                      {node.children.length.toLocaleString(locale)}
                     </span>
                   )}
                 </span>
@@ -334,13 +349,19 @@ export function ActivityRows({ events }: { events: RunEventView[] }) {
                 />
               </TableCell>
             </TableRow>
-            {groupExpanded && node.detailMode === "representative" && (
+            {groupExpanded && node.detailMode !== "children" && (
               <TableRow className="hover:bg-transparent">
                 <TableCell className={DETAIL_CELL_CLASS} colSpan={4}>
                   <div className="w-full min-w-0 space-y-2 break-words">
                     <ActivityDetail
                       event={node.representative}
+                      raw={
+                        repeated
+                          ? node.children.map((child) => child.raw)
+                          : undefined
+                      }
                       onToggleRaw={() => toggleRaw(node.key)}
+                      rows={descriptor.detailRows}
                       showRaw={rawShown.has(node.key)}
                     />
                   </div>
@@ -357,7 +378,7 @@ export function ActivityRows({ events }: { events: RunEventView[] }) {
                     expanded={expanded.has(child.id)}
                     indent
                     key={child.id}
-                    line={childDescriptor.line || child.summary}
+                    descriptor={childDescriptor}
                     onToggle={() => toggleExpanded(child.id)}
                     onToggleRaw={() => toggleRaw(child.id)}
                     showRaw={rawShown.has(child.id)}

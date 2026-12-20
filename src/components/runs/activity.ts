@@ -17,6 +17,7 @@ import {
   Plug,
   Server,
   Settings2,
+  Shield,
   Terminal,
   Unplug,
   Wrench,
@@ -25,26 +26,29 @@ import {
 
 import { formatEnumLabel } from "@/lib/enum-label";
 
+import {
+  asRecord,
+  describeFields,
+  describeToolInput,
+  formatMethodTitle,
+  linePreview,
+  text,
+  type ActivityDetailRow,
+} from "./activity-fields";
+import {
+  describeModeration,
+  moderationChecks,
+  MODERATION_METHOD,
+} from "./activity-moderation";
 import type { RunEventView } from "./types";
 
+export { formatMethodTitle, type ActivityDetailRow } from "./activity-fields";
+
 /**
- * The activity feed carries three shapes of event in one stream: the events the
- * control agent writes itself (SCREAMING_SNAKE types like `SYSTEM`), Codex
- * app-server JSON-RPC notifications (a `method`/`params` envelope in `raw`), and
- * OpenCode SDK events. This module turns each into a glanceable row — an icon, a
- * readable title, a one-line summary, and a set of parsed detail rows — without
- * the caller having to know which protocol produced it.
+ * The feed combines control agent events, Codex JSON-RPC notifications, and
+ * OpenCode and Claude SDK events. Each becomes a row with an icon, a title,
+ * a one-line summary and parsed details.
  */
-
-function asRecord(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {};
-}
-
-function text(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value : null;
-}
 
 function finiteNumber(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
@@ -64,15 +68,18 @@ function codexParams(event: RunEventView): Record<string, unknown> {
   return asRecord(rawRecord(event).params);
 }
 
-/** OpenCode SDK events carry a dotted event name and a `properties` payload. */
+/** Imported OpenCode snapshots use properties, live v2 notifications use data. */
 export function opencodeEventType(event: RunEventView): string | null {
   const raw = rawRecord(event);
   const type = text(raw.type);
-  return type && raw.properties ? type : null;
+  return type && (raw.properties || (type.includes(".") && raw.data))
+    ? type
+    : null;
 }
 
 function opencodeProperties(event: RunEventView): Record<string, unknown> {
-  return asRecord(rawRecord(event).properties);
+  const raw = rawRecord(event);
+  return asRecord(raw.properties ?? raw.data);
 }
 
 function claudeRecord(event: RunEventView): Record<string, unknown> | null {
@@ -90,27 +97,6 @@ function claudeRecord(event: RunEventView): Record<string, unknown> | null {
   )
     return raw;
   return null;
-}
-
-/**
- * Renders a protocol identifier as a title: `mcpServer/startupStatus/updated`
- * becomes `Mcp Server Startup Status Updated`. Segments split on the delimiters
- * providers use (`/._-`) and on camel-case and letter/number boundaries, so a
- * name assembled from any of them reads as words.
- */
-export function formatMethodTitle(method: string): string {
-  return method
-    .split(/[/._-]/)
-    .flatMap((segment) =>
-      segment
-        .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
-        .replace(/([A-Za-z])([0-9])/g, "$1 $2")
-        .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
-        .split(" "),
-    )
-    .filter((word) => /[a-z0-9]/i.test(word))
-    .map((word) => word[0]!.toUpperCase() + word.slice(1))
-    .join(" ");
 }
 
 function shortId(value: unknown): string {
@@ -142,28 +128,6 @@ function formatCost(value: number): string {
   const digits = value > 0 && value < 0.01 ? 6 : 2;
   return `$${value.toFixed(digits).replace(/0+$/, "").replace(/\.$/, "")}`;
 }
-
-function linePreview(value: string, max = 180): string {
-  const line = value.replace(/\s+/g, " ").trim();
-  return line.length > max ? `${line.slice(0, max - 1)}…` : line;
-}
-
-function formattedValue(value: unknown): string | null {
-  const direct = text(value);
-  if (direct) return direct;
-  if (typeof value === "number" && Number.isFinite(value)) return String(value);
-  if (typeof value === "boolean") return value ? "Yes" : "No";
-  if (Array.isArray(value) && value.length)
-    return value
-      .map((entry) => text(entry) ?? truncateJson(entry, 240))
-      .filter(Boolean)
-      .join(", ");
-  const record = asRecord(value);
-  return Object.keys(record).length ? truncateJson(record, 500) : null;
-}
-
-/** One line of parsed detail: a technical field name and its formatted value. */
-export type ActivityDetailRow = { label: string; value: string };
 
 export type ActivityDescriptor = {
   icon: LucideIcon;
@@ -198,6 +162,7 @@ const ITEM_ICONS: Array<[RegExp, LucideIcon]> = [
 ];
 
 const METHOD_ICONS: Array<[RegExp, LucideIcon]> = [
+  [/^item\/commandExecution\//, Terminal],
   [/tokenusage/i, Gauge],
   [/mcpserver/i, Server],
   [/settings/i, Settings2],
@@ -238,6 +203,7 @@ function pickIcon(
 function activityIcon(event: RunEventView): LucideIcon {
   const method = codexMethod(event);
   if (method) {
+    if (method === MODERATION_METHOD) return Shield;
     const type = itemType(event);
     if (type) return pickIcon(ITEM_ICONS, type) ?? CircleDot;
     return pickIcon(METHOD_ICONS, method) ?? Bot;
@@ -318,6 +284,13 @@ function firstArrayText(value: unknown): string | null {
   return null;
 }
 
+/** Keep structured command output intact in the details without filling the row with it. */
+function outputPreview(value: string | null) {
+  return value && !/^\s*(?:\{\s*["}]|\[\s*["{\]])/.test(value)
+    ? linePreview(value)
+    : null;
+}
+
 function unifiedDiffDetails(
   diff: string,
   number: (value: number) => string,
@@ -344,19 +317,6 @@ function unifiedDiffDetails(
   };
 }
 
-/** A compact single-line JSON rendering for events without a parsed shape. */
-export function truncateJson(value: unknown, max = 160): string {
-  let json: string;
-  try {
-    json = JSON.stringify(value) ?? "";
-  } catch {
-    json = String(value);
-  }
-  json = json.replace(/\s+/g, " ").trim();
-  if (json === "{}" || json === "null" || json === "") return "";
-  return json.length > max ? `${json.slice(0, max - 1)}…` : json;
-}
-
 function primitiveRows(
   record: Record<string, unknown>,
   skip: Set<string> = new Set(),
@@ -378,14 +338,84 @@ function primitiveRows(
 
 /**
  * Parses a Codex notification into a summary line and detail rows. Returns
- * `null` for methods with no parsed shape, so the caller falls back to a
- * truncated `params` rendering.
+ * `null` for methods that should use the generic field formatter.
  */
 function describeCodex(
   method: string,
   params: Record<string, unknown>,
   number: (value: number) => string,
 ): { line: string; detailRows: ActivityDetailRow[] } | null {
+  if (method === MODERATION_METHOD)
+    return describeModeration(params.metadata, number);
+
+  if (method === "thread/readState/changed") {
+    const state = asRecord(params.readState);
+    const unread = asRecord(state.firstUnread);
+    const turn = shortId(unread.turnId);
+    const status =
+      state.firstUnread === null
+        ? "Read"
+        : text(unread.type) || turn
+          ? "Unread"
+          : "Read state updated";
+    const detailRows = [{ label: "Status", value: status }];
+    if (turn) detailRows.push({ label: "First unread turn", value: turn });
+    return { line: turn ? `${status} · Turn ${turn}` : status, detailRows };
+  }
+
+  if (method === "turn/plan/updated") {
+    const plan = Array.isArray(params.plan)
+      ? params.plan.map(asRecord).filter((entry) => text(entry.step))
+      : [];
+    const explanation = text(params.explanation);
+    if (!plan.length && !explanation) return null;
+    const completed = plan.filter(
+      (entry) => entry.status === "completed",
+    ).length;
+    const active = plan.find((entry) => entry.status === "inProgress");
+    const detailRows = plan.map((entry) => ({
+      label: formatMethodTitle(text(entry.status) ?? "Step"),
+      value: text(entry.step)!,
+    }));
+    if (explanation)
+      detailRows.unshift({ label: "Explanation", value: explanation });
+    const progress = `${number(completed)} of ${number(plan.length)} ${plan.length === 1 ? "step" : "steps"} completed`;
+    return {
+      line: linePreview(
+        plan.length
+          ? [progress, active?.step].filter(Boolean).join(" · ")
+          : explanation!,
+      ),
+      detailRows,
+    };
+  }
+
+  // A page or a search result can start midway through a command.
+  if (method === "item/commandExecution/outputDelta") {
+    const output = text(params.delta);
+    return {
+      line: ["Command output", outputPreview(output)]
+        .filter(Boolean)
+        .join(" · "),
+      detailRows: output ? [{ label: "Output", value: output }] : [],
+    };
+  }
+
+  if (method === "item/commandExecution/terminalInteraction") {
+    const processId = text(params.processId);
+    const input = params.stdin;
+    if (typeof input !== "string") return null;
+    // A bare Enter or space still sends input to the terminal.
+    const status = input ? "Sent terminal input" : "Waiting for output";
+    const detailRows = [{ label: "Interaction", value: status }];
+    if (processId) detailRows.push({ label: "Process ID", value: processId });
+    if (input) detailRows.push({ label: "Input", value: input });
+    return {
+      line: processId ? `${status} · Process ${processId}` : status,
+      detailRows,
+    };
+  }
+
   if (/tokenusage/i.test(method)) {
     const usage = asRecord(params.tokenUsage ?? params.usage);
     const total = asRecord(usage.total ?? usage);
@@ -439,7 +469,7 @@ function describeCodex(
       : { line: "No file changes", detailRows: [] };
   }
 
-  if (/^turn\//i.test(method)) {
+  if (/^turn\//i.test(method) && params.turn) {
     const turn = asRecord(params.turn);
     const status = text(turn.status);
     const duration = finiteNumber(turn.durationMs);
@@ -452,8 +482,8 @@ function describeCodex(
       detailRows.push({ label: "Status", value: formatMethodTitle(status) });
     if (duration !== null)
       detailRows.push({ label: "Duration", value: formatDuration(duration) });
-    if (text(turn.error))
-      detailRows.push({ label: "Error", value: text(turn.error)! });
+    const error = text(turn.error) ?? text(asRecord(turn.error).message);
+    if (error) detailRows.push({ label: "Error", value: error });
     return { line: parts.filter(Boolean).join(" · "), detailRows };
   }
 
@@ -611,12 +641,160 @@ function pushTokenRows(
   }
 }
 
+function describeOpenCodeUsage(
+  part: Record<string, unknown>,
+  number: (value: number) => string,
+  usageOnly = false,
+) {
+  const reason = text(part.reason) ?? text(part.finish);
+  const tokens = asRecord(part.tokens);
+  const input = finiteNumber(tokens.input);
+  const output = finiteNumber(tokens.output);
+  const reasoning = finiteNumber(tokens.reasoning);
+  const cost = finiteNumber(part.cost);
+  const detailRows: ActivityDetailRow[] = [];
+  if (reason)
+    detailRows.push({
+      label: "Finish reason",
+      value: formatMethodTitle(reason),
+    });
+  pushTokenRows(detailRows, tokens, number);
+  if (cost !== null)
+    detailRows.push({ label: "Reported cost", value: formatCost(cost) });
+  if (text(part.snapshot))
+    detailRows.push({ label: "Snapshot", value: text(part.snapshot)! });
+  return {
+    methodTitle: usageOnly ? "Session Usage" : "Step Finished",
+    line: [
+      reason ? formatMethodTitle(reason) : usageOnly ? "Usage" : "Finished",
+      input !== null ? `↑${number(input)}` : null,
+      output !== null ? `↓${number(output)}` : null,
+      reasoning ? `${number(reasoning)} reasoning` : null,
+      cost ? formatCost(cost) : null,
+    ]
+      .filter(Boolean)
+      .join(" · "),
+    detailRows,
+  };
+}
+
 function describeOpenCode(
   event: RunEventView,
   eventType: string,
   number: (value: number) => string,
 ): Omit<ActivityDescriptor, "icon"> {
   const properties = opencodeProperties(event);
+
+  if (
+    eventType === "session.usage.updated" ||
+    eventType === "session.step.ended"
+  ) {
+    return describeOpenCodeUsage(
+      properties,
+      number,
+      eventType === "session.usage.updated",
+    );
+  }
+
+  if (eventType === "session.step.started") {
+    const model = asRecord(properties.model);
+    const agent = text(properties.agent);
+    const detailRows: ActivityDetailRow[] = [];
+    if (text(model.id))
+      detailRows.push({ label: "Model", value: text(model.id)! });
+    if (text(model.providerID))
+      detailRows.push({ label: "Provider", value: text(model.providerID)! });
+    if (text(model.variant))
+      detailRows.push({ label: "Variant", value: text(model.variant)! });
+    if (agent) detailRows.push({ label: "Agent", value: agent });
+    return {
+      methodTitle: "Step Started",
+      line:
+        [text(model.id), agent, text(model.variant)]
+          .filter(Boolean)
+          .join(" · ") || "Started",
+      detailRows,
+    };
+  }
+
+  if (
+    eventType === "session.tool.input.ended" ||
+    eventType === "session.tool.called"
+  ) {
+    const input = describeToolInput(properties.input ?? properties.text);
+    const status =
+      eventType === "session.tool.called"
+        ? "Tool called"
+        : "Tool input received";
+    return {
+      methodTitle:
+        eventType === "session.tool.called" ? "Tool Call" : "Tool Input",
+      line: input.line || status,
+      detailRows: input.detailRows.length
+        ? input.detailRows
+        : [{ label: "Status", value: status }],
+    };
+  }
+
+  if (
+    eventType === "session.tool.success" ||
+    eventType === "session.tool.failed"
+  ) {
+    const status =
+      eventType === "session.tool.success" ? "Completed" : "Failed";
+    const metadata = asRecord(properties.metadata);
+    const exit = finiteNumber(metadata.exit);
+    const error =
+      text(properties.error) ?? text(asRecord(properties.error).message);
+    const content = properties.content;
+    const output = Array.isArray(content)
+      ? content
+          .map((part) => text(asRecord(part).text) ?? text(part))
+          .filter(Boolean)
+          .join("\n")
+      : text(content);
+    const detailRows = [{ label: "Status", value: status }];
+    if (exit !== null)
+      detailRows.push({ label: "Exit code", value: number(exit) });
+    if (error) detailRows.push({ label: "Error", value: error });
+    if (output) detailRows.push({ label: "Output", value: output });
+    return {
+      methodTitle: "Tool Result",
+      line: [
+        status,
+        exit !== null ? `exit ${number(exit)}` : null,
+        outputPreview(error ?? output),
+      ]
+        .filter(Boolean)
+        .join(" · "),
+      detailRows,
+    };
+  }
+
+  if (eventType === "session.instructions.updated") {
+    const sections = Object.keys(asRecord(properties.delta));
+    return {
+      methodTitle: "Session Instructions",
+      line: sections.length
+        ? `${number(sections.length)} ${sections.length === 1 ? "section" : "sections"} updated`
+        : "Instructions updated",
+      detailRows: [
+        { label: "Sections", value: sections.join(", ") || "Unknown" },
+      ],
+    };
+  }
+
+  if (
+    eventType === "session.text.ended" ||
+    eventType === "session.reasoning.ended"
+  ) {
+    const body = text(properties.text) ?? event.summary;
+    return {
+      methodTitle: eventType === "session.text.ended" ? "Text" : "Reasoning",
+      line: linePreview(body),
+      detailRows: [{ label: "Text", value: body }],
+    };
+  }
 
   if (eventType === "session.status") {
     const status = text(asRecord(properties.status).type) ?? "Unknown";
@@ -779,12 +957,11 @@ function describeOpenCode(
     if (partType === "tool") {
       const tool = text(part.tool) ?? "Tool";
       const state = asRecord(part.state);
-      const input = asRecord(state.input);
+      const input = describeToolInput(state.input);
       const metadata = asRecord(state.metadata);
       const time = asRecord(state.time);
       const status = text(state.status);
-      const command = text(input.command);
-      const title = text(state.title) ?? command;
+      const title = text(state.title);
       const start = finiteNumber(time.start);
       const end = finiteNumber(time.end);
       const duration = start !== null && end !== null ? end - start : null;
@@ -795,21 +972,18 @@ function describeOpenCode(
       ];
       if (status)
         detailRows.push({ label: "Status", value: formatMethodTitle(status) });
-      if (title) detailRows.push({ label: "Title", value: title });
-      if (command && command !== title)
-        detailRows.push({ label: "Command", value: command });
+      if (title && title !== input.line)
+        detailRows.push({ label: "Title", value: title });
       if (duration !== null)
         detailRows.push({ label: "Duration", value: formatDuration(duration) });
       if (exit !== null)
         detailRows.push({ label: "Exit code", value: number(exit) });
-      const inputValue = formattedValue(input);
-      if (inputValue && !command)
-        detailRows.push({ label: "Input", value: inputValue });
+      detailRows.push(...input.detailRows);
       if (output) detailRows.push({ label: "Output", value: output });
       return {
         methodTitle: `${formatMethodTitle(tool)} Tool`,
         line: [
-          title ?? formatMethodTitle(tool),
+          title || input.line || formatMethodTitle(tool),
           status ? formatMethodTitle(status) : null,
           duration !== null ? formatDuration(duration) : null,
           exit !== null ? `exit ${number(exit)}` : null,
@@ -831,54 +1005,14 @@ function describeOpenCode(
       };
     }
 
-    if (partType === "step-finish") {
-      const reason = text(part.reason);
-      const tokens = asRecord(part.tokens);
-      const input = finiteNumber(tokens.input);
-      const output = finiteNumber(tokens.output);
-      const reasoning = finiteNumber(tokens.reasoning);
-      const cost = finiteNumber(part.cost);
-      const detailRows: ActivityDetailRow[] = [];
-      if (reason)
-        detailRows.push({
-          label: "Finish reason",
-          value: formatMethodTitle(reason),
-        });
-      pushTokenRows(detailRows, tokens, number);
-      if (cost !== null)
-        detailRows.push({ label: "Reported cost", value: formatCost(cost) });
-      if (text(part.snapshot))
-        detailRows.push({ label: "Snapshot", value: text(part.snapshot)! });
-      return {
-        methodTitle: "Step Finished",
-        line: [
-          reason ? formatMethodTitle(reason) : "Finished",
-          input !== null ? `↑${number(input)}` : null,
-          output !== null ? `↓${number(output)}` : null,
-          reasoning ? `${number(reasoning)} reasoning` : null,
-          cost ? formatCost(cost) : null,
-        ]
-          .filter(Boolean)
-          .join(" · "),
-        detailRows,
-      };
-    }
+    if (partType === "step-finish") return describeOpenCodeUsage(part, number);
 
-    return {
-      methodTitle: formatMethodTitle(partType),
-      line: formatMethodTitle(partType),
-      detailRows: primitiveRows(
-        part,
-        new Set(["id", "messageID", "sessionID"]),
-      ),
-    };
+    const methodTitle = formatMethodTitle(partType);
+    return { methodTitle, ...describeFields(methodTitle, part) };
   }
 
-  return {
-    methodTitle: formatMethodTitle(eventType),
-    line: truncateJson(properties) || event.summary || "",
-    detailRows: primitiveRows(properties),
-  };
+  const methodTitle = formatMethodTitle(eventType);
+  return { methodTitle, ...describeFields(methodTitle, properties) };
 }
 
 function claudeContent(
@@ -1038,12 +1172,20 @@ function describeClaude(
         });
       return {
         methodTitle: "Tool Result",
-        line: linePreview(
-          output || (isError ? "Tool failed" : "Tool completed"),
-        ),
+        line:
+          outputPreview(output) ?? (isError ? "Tool failed" : "Tool completed"),
         detailRows,
       };
     }
+    const body = text(asRecord(raw.message).content) ?? firstArrayText(blocks);
+    if (body)
+      return {
+        methodTitle: null,
+        line: linePreview(body),
+        detailRows: event.detailMarkdown
+          ? []
+          : [{ label: "Text", value: body }],
+      };
   }
 
   if (type === "assistant") {
@@ -1058,11 +1200,11 @@ function describeClaude(
     pushTokenRows(detailRows, usage, number);
     if (tool) {
       const name = text(tool.name) ?? "Tool";
-      const input = formattedValue(tool.input);
-      if (input) detailRows.push({ label: "Input", value: input });
+      const input = describeToolInput(tool.input);
+      detailRows.push(...input.detailRows);
       return {
         methodTitle: `${formatMethodTitle(name)} Tool Call`,
-        line: [name, input].filter(Boolean).join(" · "),
+        line: [name, input.line].filter(Boolean).join(" · "),
         detailRows,
       };
     }
@@ -1126,11 +1268,19 @@ function describeClaude(
     };
   }
 
+  const methodTitle = subtype ? formatMethodTitle(`Claude ${subtype}`) : null;
+  const fallback = describeFields(methodTitle ?? formatMethodTitle(type), raw);
   return {
-    methodTitle: subtype ? formatMethodTitle(`Claude ${subtype}`) : null,
-    line: linePreview(event.summary || truncateJson(raw)),
-    detailRows: primitiveRows(raw, new Set(["uuid", "session_id"])),
+    methodTitle,
+    line: outputPreview(event.summary) ?? fallback.line,
+    detailRows: fallback.detailRows,
   };
+}
+
+function codexTitle(method: string) {
+  return method === MODERATION_METHOD
+    ? "Moderation Check"
+    : formatMethodTitle(method);
 }
 
 /** The full parsed descriptor for one activity event. */
@@ -1143,14 +1293,19 @@ export function describeActivity(
   const formatter = new Intl.NumberFormat(locale ?? "en-US");
   const number = (value: number) => formatter.format(value);
   if (method) {
-    const parsed = describeCodex(method, codexParams(event), number);
-    const line =
-      parsed?.line || truncateJson(codexParams(event)) || event.summary || "";
+    const params = codexParams(event);
+    const methodTitle = codexTitle(method);
+    const parsed = describeCodex(method, params, number);
+    if (parsed?.line && parsed.detailRows.length)
+      return { icon, methodTitle, ...parsed };
+    const fallback = describeFields(methodTitle, params);
     return {
       icon,
-      methodTitle: formatMethodTitle(method),
-      line,
-      detailRows: parsed?.detailRows ?? [],
+      methodTitle,
+      line: parsed?.line || fallback.line,
+      detailRows: parsed?.detailRows.length
+        ? parsed.detailRows
+        : fallback.detailRows,
     };
   }
 
@@ -1196,7 +1351,7 @@ export function itemGroupTitle(event: RunEventView): string {
     if (partType) return formatMethodTitle(partType);
   }
   const method = codexMethod(event);
-  return method ? formatMethodTitle(method) : formatEnumLabel(event.type);
+  return method ? codexTitle(method) : formatEnumLabel(event.type);
 }
 
 function eventItemId(event: RunEventView): string | null {
@@ -1219,9 +1374,11 @@ export type ActivityNode =
       /** The event whose parsed content best represents the finished item. */
       representative: RunEventView;
       children: RunEventView[];
-      /** Whether expansion shows transport events or the logical result. */
-      detailMode: "children" | "representative";
+      /** Repeated notifications share a result but retain every raw payload. */
+      detailMode: "children" | "representative" | "repeated";
     };
+
+type ActivityGroup = Extract<ActivityNode, { kind: "group" }>;
 
 function opencodePart(event: RunEventView): Record<string, unknown> {
   return asRecord(opencodeProperties(event).part);
@@ -1239,7 +1396,7 @@ function opencodeMessageId(event: RunEventView): string | null {
 }
 
 function combinedOpenCodeText(
-  group: Extract<ActivityNode, { kind: "group" }>,
+  group: ActivityGroup,
   type: "REASONING" | "ASSISTANT_MESSAGE",
 ): RunEventView {
   const value = group.children
@@ -1262,15 +1419,16 @@ function combinedOpenCodeText(
  */
 export function groupActivity(events: RunEventView[]): ActivityNode[] {
   const nodes: ActivityNode[] = [];
-  const openCodex = new Map<string, Extract<ActivityNode, { kind: "group" }>>();
-  const openCodeParts = new Map<
-    string,
-    Extract<ActivityNode, { kind: "group" }>
-  >();
+  const openCodex = new Map<string, ActivityGroup>();
+  const openCodeParts = new Map<string, ActivityGroup>();
   const messagePartIds = new Map<string, string[]>();
   const messageFinishes = new Map<string, string>();
   const latestTokenUsage = new Map<string, string>();
   const seenDiffSnapshots = new Set<string>();
+  const lastModeration = new Map<
+    string,
+    { signature: string; group: ActivityGroup }
+  >();
 
   for (const event of events) {
     if (codexMethod(event) === "thread/tokenUsage/updated") {
@@ -1297,6 +1455,39 @@ export function groupActivity(events: RunEventView[]): ActivityNode[] {
 
   for (const event of events) {
     const method = codexMethod(event);
+    if (method === MODERATION_METHOD) {
+      const params = codexParams(event);
+      const turn = text(params.turnId);
+      const checks = moderationChecks(params.metadata);
+      // An unknown result interrupts grouping, even if its thread ID is missing.
+      if (!turn || !checks.length) {
+        if (turn) lastModeration.delete(turn);
+        nodes.push({ kind: "single", key: event.id, event });
+        continue;
+      }
+      const signature = JSON.stringify([
+        event.runId,
+        event.attemptId,
+        text(params.threadId),
+        checks,
+      ]);
+      const previous = lastModeration.get(turn);
+      if (previous?.signature === signature) {
+        previous.group.children.push(event);
+        continue;
+      }
+      const group: ActivityGroup = {
+        kind: "group",
+        key: `moderation:${event.id}`,
+        head: event,
+        representative: event,
+        children: [event],
+        detailMode: "repeated",
+      };
+      lastModeration.set(turn, { signature, group });
+      nodes.push(group);
+      continue;
+    }
     if (method === "thread/tokenUsage/updated") {
       const params = codexParams(event);
       const key = text(params.turnId) ?? text(params.threadId) ?? "thread";
@@ -1359,7 +1550,7 @@ export function groupActivity(events: RunEventView[]): ActivityNode[] {
         continue;
       }
 
-      const group: Extract<ActivityNode, { kind: "group" }> = {
+      const group: ActivityGroup = {
         kind: "group",
         key: `opencode:${partId}`,
         head: event,
