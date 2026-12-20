@@ -114,7 +114,7 @@ function DetailRows({ rows }: { rows: ActivityDetailRow[] }) {
 /** Keep raw payloads behind the toggle, including for events with no detail. */
 function ActivityDetail({
   event,
-  rows,
+  rows: parsedRows,
   raw = event.raw,
   showRaw,
   onToggleRaw,
@@ -126,11 +126,18 @@ function ActivityDetail({
   onToggleRaw: () => void;
 }) {
   const t = useTranslations("runs");
+  // Persistence trims Markdown. Compare trimmed copies, but render the original
+  // Markdown for message text and the original field for literal output.
+  const normalizedMarkdown = event.detailMarkdown?.trim();
+  const rows = normalizedMarkdown
+    ? parsedRows.filter(
+        (row) =>
+          row.label !== "Text" || row.value.trim() !== normalizedMarkdown,
+      )
+    : parsedRows;
   const markdown =
-    event.detailMarkdown?.trim() &&
-    !rows.some(
-      (row) => row.label === "Output" && row.value === event.detailMarkdown,
-    )
+    normalizedMarkdown &&
+    !rows.some((row) => row.value.trim() === normalizedMarkdown)
       ? event.detailMarkdown
       : null;
   const hasRendered = rows.length > 0 || Boolean(markdown);

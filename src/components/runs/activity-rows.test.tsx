@@ -208,19 +208,50 @@ describe("ActivityRows", () => {
     expect(container.querySelector("pre")).toBeNull();
   });
 
-  test("shows standalone output once even when the adapter also saved it as Markdown", () => {
-    const delta = "First line\nSecond line";
+  test("shows the original command output once when stored Markdown is trimmed", () => {
+    const delta = "  First line\nSecond line\n";
     const output = codexEvent(
       "item/commandExecution/outputDelta",
       { itemId: "cmd", delta },
       "delta",
     );
-    renderRows([{ ...output, detailMarkdown: delta }]);
+    renderRows([{ ...output, detailMarkdown: delta.trim() }]);
     fireEvent.click(
       screen.getByText("Command output · First line Second line"),
     );
-    expect(screen.getAllByText("First line Second line")).toHaveLength(1);
+    expect(screen.getByText("First line Second line").textContent).toBe(delta);
     expect(screen.getByRole("button", { name: "Raw" })).toBeDefined();
+  });
+
+  test.each([
+    ["warning", { message: "Try again" }, "Message"],
+    [
+      "error",
+      { error: { message: "Try again" }, willRetry: true },
+      "Error · Message",
+    ],
+  ] as const)(
+    "shows the %s message once in expanded details",
+    (method, params, label) => {
+      const event = codexEvent(method, params, "notice");
+      renderRows([{ ...event, detailMarkdown: "Try again" }]);
+      fireEvent.click(screen.getByText(`${label} · Try again`));
+      expect(screen.getByText(label)).toBeDefined();
+      expect(screen.getByText("Try again")).toBeDefined();
+    },
+  );
+
+  test("keeps message formatting when the same text is also a parsed field", () => {
+    const text = "Read **this**";
+    const event = codexEvent(
+      "item/completed",
+      { item: { type: "agentMessage", text } },
+      "message",
+    );
+    renderRows([{ ...event, detailMarkdown: text }]);
+    fireEvent.click(screen.getByText(text));
+    expect(screen.getByText("this").tagName).toBe("STRONG");
+    expect(screen.getAllByText(text)).toHaveLength(1);
   });
 
   test("offers a raw toggle when an event has parsed detail", () => {

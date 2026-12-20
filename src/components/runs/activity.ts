@@ -403,7 +403,9 @@ function describeCodex(
 
   if (method === "item/commandExecution/terminalInteraction") {
     const processId = text(params.processId);
-    const input = text(params.stdin);
+    const input = params.stdin;
+    if (typeof input !== "string") return null;
+    // A bare Enter or space still sends input to the terminal.
     const status = input ? "Sent terminal input" : "Waiting for output";
     const detailRows = [{ label: "Interaction", value: status }];
     if (processId) detailRows.push({ label: "Process ID", value: processId });

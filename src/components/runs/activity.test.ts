@@ -361,7 +361,7 @@ describe("describeActivity", () => {
     expect(output.icon).toBe(Terminal);
     expect(output.line).toBe("Command output");
     expect(output.detailRows).toEqual([{ label: "Output", value: delta }]);
-    const terminal = (stdin: string) =>
+    const terminal = (stdin: string | undefined) =>
       describeActivity(
         codex("item/commandExecution/terminalInteraction", {
           processId: "123",
@@ -369,10 +369,15 @@ describe("describeActivity", () => {
         }),
       );
     expect(terminal("").line).toBe("Waiting for output · Process 123");
-    expect(terminal("yes\n").detailRows).toContainEqual({
-      label: "Input",
-      value: "yes\n",
-    });
+    expect(terminal(undefined).line).not.toContain("Waiting for output");
+    for (const stdin of ["yes\n", "\n", " ", "\t"]) {
+      const interaction = terminal(stdin);
+      expect(interaction.line).toBe("Sent terminal input · Process 123");
+      expect(interaction.detailRows).toContainEqual({
+        label: "Input",
+        value: stdin,
+      });
+    }
   });
 
   test("describes unread turns, read receipts and plan progress", () => {
