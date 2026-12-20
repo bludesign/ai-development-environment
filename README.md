@@ -103,6 +103,15 @@ resume a Safari page on a second signed-in device. Sign-in on the receiving
 device uses its own session. Enrollment, new and edit forms, and unsupported
 detail pages stay in the browser.
 
+## Homebrew releases
+
+The `update-homebrew` job in `release.yml` runs on `main` in the `homebrew`
+environment. Set the repository variable `HOMEBREW_APP_CLIENT_ID` to the client
+ID of BluDesign Homebrew Publisher. Its GitHub Actions federation policy allows
+pushes and manual runs. The job requests an installation token scoped to
+`homebrew-ai-development-environment` and updates both formulas. To replay an
+existing tag, run **Release** from `main` with the tag as input.
+
 ## Local Ruby and Fastlane tools
 
 `.tool-versions` pins Node.js and Ruby 4.0.9. `Gemfile` and `Gemfile.lock` pin
