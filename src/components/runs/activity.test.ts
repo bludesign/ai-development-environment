@@ -5,6 +5,7 @@ import {
   Gauge,
   MessageSquare,
   Server,
+  Shield,
   Terminal,
 } from "lucide-react";
 
@@ -14,7 +15,6 @@ import {
   formatMethodTitle,
   groupActivity,
   itemGroupTitle,
-  truncateJson,
 } from "./activity";
 import type { RunEventView } from "./types";
 
@@ -43,6 +43,35 @@ function codex(
     raw: { method, params },
     ...overrides,
   });
+}
+
+function moderation(
+  id: string,
+  flags: Record<string, boolean> = { A1: false, "V2+": false },
+  blocked = false,
+  turnId = "turn-1",
+) {
+  return codex(
+    "turn/moderationMetadata",
+    {
+      threadId: "thread",
+      turnId,
+      metadata: {
+        prompt: {
+          omnimod: {
+            protection_type: "omnimod",
+            outputs: [
+              { results: [{ category_flags: flags }], is_blocked: blocked },
+            ],
+          },
+        },
+        generation: {},
+        tool_call: {},
+        tool_response: {},
+      },
+    },
+    { id },
+  );
 }
 
 function opencode(
@@ -287,12 +316,91 @@ describe("describeActivity", () => {
     expect(descriptor.line).toBe("Reasoning");
   });
 
-  test("falls back to a truncated params rendering for unknown methods", () => {
+  test("shows labeled fields for unknown methods without exposing the envelope", () => {
     const descriptor = describeActivity(
-      codex("thread/custom/event", { foo: "bar" }),
+      codex("thread/custom/event", {
+        threadId: "thread",
+        status: "Ready",
+        source: { retryCount: 0, active: false },
+      }),
     );
-    expect(descriptor.line).toBe('{"foo":"bar"}');
-    expect(descriptor.detailRows).toEqual([]);
+    expect(descriptor.line).toBe("Status · Ready");
+    expect(descriptor.detailRows).toEqual([
+      { label: "Status", value: "Ready" },
+      { label: "Source · Retry Count", value: "0" },
+      { label: "Source · Active", value: "No" },
+    ]);
+    expect(
+      describeActivity(codex("thread/custom/event", { threadId: "id" })).line,
+    ).toBe("Thread Custom Event");
+  });
+
+  test("bounds unfamiliar arrays, objects and string previews", () => {
+    const descriptor = describeActivity(
+      opencode("session.custom", {
+        key: "x".repeat(2_000),
+        entries: Array(100).fill("large"),
+        nested: { one: { two: { three: true } } },
+        ...Object.fromEntries(
+          Array.from({ length: 30 }, (_, index) => [`key${index}`, index]),
+        ),
+      }),
+    );
+    expect(descriptor.line).toHaveLength(180);
+    expect(descriptor.detailRows).toHaveLength(12);
+    expect(descriptor.detailRows[0]!.value).toHaveLength(1000);
+    expect(descriptor.detailRows[1]!.value).toBe("100 items");
+    expect(descriptor.detailRows[2]!.value).toBe("1 field");
+  });
+
+  test("parses command activity when its start is outside the loaded page", () => {
+    const delta = '{"test":true}\nsecond line';
+    const output = describeActivity(
+      codex("item/commandExecution/outputDelta", { itemId: "id", delta }),
+    );
+    expect(output.icon).toBe(Terminal);
+    expect(output.line).toBe("Command output");
+    expect(output.detailRows).toEqual([{ label: "Output", value: delta }]);
+    const terminal = (stdin: string) =>
+      describeActivity(
+        codex("item/commandExecution/terminalInteraction", {
+          processId: "123",
+          stdin,
+        }),
+      );
+    expect(terminal("").line).toBe("Waiting for output · Process 123");
+    expect(terminal("yes\n").detailRows).toContainEqual({
+      label: "Input",
+      value: "yes\n",
+    });
+  });
+
+  test("describes unread turns, read receipts and plan progress", () => {
+    const readState = (firstUnread: unknown) =>
+      describeActivity(
+        codex("thread/readState/changed", {
+          readState: { firstUnread, revision: "4" },
+        }),
+      );
+    expect(readState({ type: "turn", turnId: "turn-abc" }).line).toBe(
+      "Unread · Turn abc",
+    );
+    expect(readState(null).line).toBe("Read");
+    const plan = describeActivity(
+      codex("turn/plan/updated", {
+        plan: [
+          { step: "Inspect", status: "completed" },
+          { step: "Verify", status: "inProgress" },
+        ],
+        explanation: "Testing the change",
+      }),
+    );
+    expect(plan.line).toBe("1 of 2 steps completed · Verify");
+    expect(plan.detailRows).toEqual([
+      { label: "Explanation", value: "Testing the change" },
+      { label: "Completed", value: "Inspect" },
+      { label: "In Progress", value: "Verify" },
+    ]);
   });
 
   test("keeps the agent's own events on their summary", () => {
@@ -333,6 +441,116 @@ describe("describeActivity", () => {
       label: "Output",
       value: "On branch feature/activity",
     });
+  });
+
+  test("parses live OpenCode tool inputs without changing literal output", () => {
+    const input = { command: "npm test", workdir: "/repo", timeout: 0 };
+    const live = (type: string, data: unknown) =>
+      describeActivity(
+        event({ raw: { type, data }, summary: JSON.stringify(input) }),
+      );
+    for (const descriptor of [
+      live("session.tool.input.ended", { text: JSON.stringify(input) }),
+      live("session.tool.called", { input }),
+    ]) {
+      expect(descriptor.line).toBe("npm test");
+      expect(descriptor.detailRows).toContainEqual({
+        label: "Workdir",
+        value: "/repo",
+      });
+      expect(descriptor.detailRows).toContainEqual({
+        label: "Timeout",
+        value: "0",
+      });
+    }
+    expect(
+      live("session.tool.input.ended", { text: '{"incomplete":' }).line,
+    ).toBe("Tool input received");
+    const output = '{"done":true}';
+    const result = live("session.tool.success", {
+      content: [{ type: "text", text: output }],
+      metadata: { exit: 0 },
+    });
+    expect(result.line).toBe("Completed · exit 0");
+    expect(result.detailRows).toContainEqual({
+      label: "Output",
+      value: output,
+    });
+    expect(
+      live("session.tool.success", { content: [{ text: "Tests passed" }] })
+        .line,
+    ).toBe("Completed · Tests passed");
+    expect(
+      live("session.tool.failed", { error: { message: "Unavailable" } }).line,
+    ).toBe("Failed · Unavailable");
+  });
+
+  test("parses model and token details from live OpenCode steps", () => {
+    const live = (type: string, data: unknown) =>
+      describeActivity(event({ raw: { type, data } }));
+    expect(
+      live("session.step.started", {
+        agent: "build",
+        model: { id: "model", providerID: "provider" },
+      }).line,
+    ).toBe("model · build");
+    const usage = { tokens: { input: 12, output: 3 }, cost: 0.01 };
+    expect(live("session.usage.updated", usage).line).toBe(
+      "Usage · ↑12 · ↓3 · $0.01",
+    );
+    expect(live("session.step.ended", { ...usage, finish: "stop" }).line).toBe(
+      "Stop · ↑12 · ↓3 · $0.01",
+    );
+    expect(live("session.execution.started", { sessionID: "id" }).line).toBe(
+      "Session Execution Started",
+    );
+  });
+
+  test("uses a file target and named arguments for OpenCode and Claude tools", () => {
+    const input = { file_path: "src/index.ts", offset: 3 };
+    const open = describeActivity(
+      opencode("message.part.updated", {
+        part: {
+          type: "tool",
+          tool: "read",
+          state: { input, status: "completed" },
+        },
+      }),
+    );
+    const tool = describeActivity(
+      claude("assistant", {
+        message: { content: [{ type: "tool_use", name: "Read", input }] },
+      }),
+    );
+    expect(open.line).toBe("src/index.ts · Completed");
+    expect(tool.line).toBe("Read · src/index.ts");
+    for (const descriptor of [open, tool]) {
+      expect(descriptor.detailRows).toContainEqual({
+        label: "File Path",
+        value: "src/index.ts",
+      });
+      expect(descriptor.detailRows).toContainEqual({
+        label: "Offset",
+        value: "3",
+      });
+    }
+  });
+
+  test("leaves user-authored JSON messages and tool output intact", () => {
+    const json = '{"command":"literal text"}';
+    const message = describeActivity(
+      claude("user", {
+        message: { content: [{ type: "text", text: json }] },
+      }),
+    );
+    expect(message.line).toBe(json);
+    const result = describeActivity(
+      claude("user", {
+        message: { content: [{ type: "tool_result", content: json }] },
+      }),
+    );
+    expect(result.line).toBe("Tool completed");
+    expect(result.detailRows).toContainEqual({ label: "Output", value: json });
   });
 
   test("renders imported OpenCode text and reasoning snapshots directly", () => {
@@ -446,11 +664,144 @@ describe("describeActivity", () => {
   });
 });
 
-describe("truncateJson", () => {
-  test("collapses whitespace and truncates", () => {
-    expect(truncateJson({ a: 1, b: 2 })).toBe('{"a":1,"b":2}');
-    expect(truncateJson({}, 10)).toBe("");
-    expect(truncateJson({ value: "x".repeat(300) }).endsWith("…")).toBe(true);
+describe("Codex moderation", () => {
+  test("reports only populated scopes, preserving the provider and category identifiers", () => {
+    const result = describeActivity(moderation("a"));
+    expect(result.icon).toBe(Shield);
+    expect(result.methodTitle).toBe("Moderation Check");
+    expect(result.line).toBe(
+      "Prompt · Not blocked · 0 of 2 categories flagged",
+    );
+    expect(result.detailRows).toEqual([
+      { label: "Scope", value: "Prompt" },
+      { label: "Protection provider", value: "omnimod" },
+      { label: "Blocking status", value: "Not blocked" },
+      { label: "Flagged categories", value: "None" },
+      { label: "Checked categories", value: "A1, V2+" },
+    ]);
+    expect(
+      describeActivity(moderation("b", { A1: true, A2: false })).line,
+    ).toBe("Prompt · Not blocked · 1 of 2 categories flagged");
+  });
+
+  test("prioritizes blocked outputs, counts unique category flags and separates scopes", () => {
+    const descriptor = describeActivity(
+      codex("turn/moderationMetadata", {
+        metadata: {
+          prompt: { omnimod: { outputs: [{ is_blocked: false }] } },
+          tool_response: {
+            custom: {
+              protection_type: "provider",
+              outputs: [
+                {
+                  is_blocked: false,
+                  results: [{ category_flags: { A1: false, A2: true } }],
+                },
+                {
+                  is_blocked: true,
+                  results: [{ category_flags: { A1: true, A2: false } }],
+                },
+              ],
+            },
+          },
+        },
+      }),
+    );
+    expect(descriptor.line).toBe(
+      "Tool Response · Blocked · 2 of 2 categories flagged • Prompt · Not blocked",
+    );
+    expect(descriptor.detailRows).toContainEqual({
+      label: "Protection provider",
+      value: "provider",
+    });
+    expect(descriptor.detailRows).toContainEqual({
+      label: "Flagged categories",
+      value: "A1, A2",
+    });
+  });
+
+  test("never infers a block decision from absent or malformed data", () => {
+    for (const metadata of [
+      null,
+      {},
+      { prompt: [] },
+      { generation: { check: { outputs: [null, { is_blocked: "false" }] } } },
+    ]) {
+      const result = describeActivity(
+        codex("turn/moderationMetadata", { metadata }),
+      );
+      expect(result.line).toBe("Moderation metadata received");
+      expect(result.detailRows).toContainEqual({
+        label: "Blocking status",
+        value: "Unknown",
+      });
+    }
+    const partial = describeActivity(
+      codex("turn/moderationMetadata", {
+        metadata: {
+          commentary: {
+            provider: {
+              outputs: [
+                {
+                  results: [
+                    { category_flags: { A1: true, A2: null, A3: false } },
+                  ],
+                },
+              ],
+            },
+          },
+        },
+      }),
+    );
+    expect(partial.line).toBe("Commentary · 1 of 2 categories flagged");
+    expect(partial.detailRows).toContainEqual({
+      label: "Blocking status",
+      value: "Unknown",
+    });
+  });
+
+  test("folds matching checks across commands, keeping changes and turns in order", () => {
+    const command = codex(
+      "item/completed",
+      { item: { type: "commandExecution", command: "pwd" } },
+      { id: "cmd" },
+    );
+    const nodes = groupActivity([
+      moderation("a"),
+      command,
+      moderation("b", { "V2+": false, A1: false }),
+      moderation("c", { A1: true, A2: false }),
+      moderation("d", { A1: false, A2: true }),
+      moderation("e", { A1: false, A2: true }, true),
+      moderation("f"),
+      moderation("g", undefined, false, "turn-2"),
+    ]);
+    expect(
+      nodes.map((node) =>
+        node.kind === "group" ? node.children.map((e) => e.id) : node.event.id,
+      ),
+    ).toEqual([["a", "b"], "cmd", ["c"], ["d"], ["e"], ["f"], ["g"]]);
+    expect(nodes[0]).toMatchObject({
+      detailMode: "repeated",
+      head: { id: "a" },
+    });
+  });
+
+  test("keeps unknown outcomes and unidentified turns separate", () => {
+    const unknown = codex(
+      "turn/moderationMetadata",
+      { turnId: "turn-1" },
+      { id: "unknown" },
+    );
+    expect(
+      groupActivity([
+        moderation("a"),
+        unknown,
+        moderation("b"),
+        moderation("c", undefined, false, ""),
+        moderation("d", undefined, false, ""),
+      ]),
+    ).toHaveLength(5);
   });
 });
 

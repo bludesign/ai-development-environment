@@ -1,8 +1,14 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 
+import { copyText } from "@/lib/browser-utils";
 import { ActivityRows } from "./activity-rows";
 import type { RunEventView } from "./types";
+
+vi.mock("@/lib/browser-utils", async (original) => ({
+  ...(await original<typeof import("@/lib/browser-utils")>()),
+  copyText: vi.fn().mockResolvedValue(undefined),
+}));
 
 function renderRows(events: RunEventView[]) {
   return render(
@@ -146,12 +152,75 @@ describe("ActivityRows", () => {
     expect(screen.getByText("final_answer")).toBeDefined();
   });
 
-  test("shows only the raw payload with a copy button when nothing is parsed", () => {
+  test("renders unfamiliar fields first and keeps raw JSON behind the toggle", () => {
     renderRows([codexEvent("thread/custom/thing", { foo: "bar" }, "x")]);
-    fireEvent.click(screen.getByText('{"foo":"bar"}'));
+    fireEvent.click(screen.getByText("Foo · bar"));
+    expect(screen.getByText("Foo")).toBeDefined();
+    expect(screen.getByText("bar")).toBeDefined();
+    expect(screen.queryByRole("button", { name: "Copy" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Raw" }));
     expect(screen.getByRole("button", { name: "Copy" })).toBeDefined();
-    expect(screen.queryByRole("button", { name: "Rendered" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Raw" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Rendered" })).toBeDefined();
+  });
+
+  test("renders one repeated moderation result and copies every unchanged payload", async () => {
+    const prompt = {
+      omnimod: {
+        protection_type: "omnimod",
+        outputs: [
+          {
+            is_blocked: false,
+            results: [{ category_flags: { A1: false, "V2+": false } }],
+          },
+        ],
+      },
+    };
+    const events = [{ prompt }, { prompt, commentary: {} }].map(
+      (metadata, index) =>
+        codexEvent(
+          "turn/moderationMetadata",
+          { threadId: "thread", turnId: "turn", metadata },
+          String(index),
+          index,
+        ),
+    );
+    const { container } = renderRows(events);
+    expect(screen.getAllByText("Moderation Check")).toHaveLength(1);
+    expect(screen.getByText("×2")).toBeDefined();
+    fireEvent.click(
+      screen.getByText("Prompt · Not blocked · 0 of 2 categories flagged"),
+    );
+    expect(screen.getByText("omnimod")).toBeDefined();
+    expect(screen.getByText("A1, V2+")).toBeDefined();
+    expect(container.querySelector("pre")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Raw" }));
+    const raw = JSON.stringify(
+      events.map((event) => event.raw),
+      null,
+      2,
+    );
+    expect(container.querySelector("pre")?.textContent).toBe(raw);
+    fireEvent.click(screen.getByRole("button", { name: "Copy" }));
+    expect(await screen.findByText("Copied")).toBeDefined();
+    expect(copyText).toHaveBeenCalledWith(raw);
+    fireEvent.click(screen.getByRole("button", { name: "Rendered" }));
+    expect(screen.getByText("Blocking status")).toBeDefined();
+    expect(container.querySelector("pre")).toBeNull();
+  });
+
+  test("shows standalone output once even when the adapter also saved it as Markdown", () => {
+    const delta = "First line\nSecond line";
+    const output = codexEvent(
+      "item/commandExecution/outputDelta",
+      { itemId: "cmd", delta },
+      "delta",
+    );
+    renderRows([{ ...output, detailMarkdown: delta }]);
+    fireEvent.click(
+      screen.getByText("Command output · First line Second line"),
+    );
+    expect(screen.getAllByText("First line Second line")).toHaveLength(1);
+    expect(screen.getByRole("button", { name: "Raw" })).toBeDefined();
   });
 
   test("offers a raw toggle when an event has parsed detail", () => {
