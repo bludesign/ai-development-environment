@@ -138,8 +138,11 @@ afterEach(() => {
 });
 
 async function choose(ariaLabel: string, option: string | RegExp) {
-  fireEvent.click(screen.getByRole("combobox", { name: ariaLabel }));
+  const trigger = screen.getByRole("combobox", { name: ariaLabel });
+  fireEvent.click(trigger);
   fireEvent.click(await screen.findByRole("option", { name: option }));
+  // Radix restores focus asynchronously, which can dismiss the next dropdown.
+  await waitFor(() => expect(document.activeElement).toBe(trigger));
 }
 
 test("submits the chosen visible worktrees with their own bases and shows mixed outcomes", async () => {

@@ -144,10 +144,12 @@ jobs:
     needs:
       - tag
       - create-github-release
-    if: always() && needs.create-github-release.result == 'success'
+    if: always() && github.ref == 'refs/heads/main' && needs.create-github-release.result == 'success'
+    environment: homebrew
     runs-on: arc-runner-set-macos
     permissions:
       contents: read
+      id-token: write
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -180,12 +182,21 @@ jobs:
 
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
+      - name: Authorize Homebrew updates with GitHub App
+        id: homebrew-token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.HOMEBREW_APP_CLIENT_ID }}
+          owner: bludesign
+          repositories: homebrew-ai-development-environment
+          permission-contents: write
+
       - name: Update Homebrew server and control agent formulas
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           RELEASE_TAG: ${{ steps.release.outputs.tag }}
         with:
-          github-token: ${{ secrets.COMMITTER_TOKEN }}
+          github-token: ${{ steps.homebrew-token.outputs.token }}
           script: |
             const crypto = require("node:crypto");
             const { updateHomebrewFormula } = require("./scripts/homebrew-formula.cjs");
