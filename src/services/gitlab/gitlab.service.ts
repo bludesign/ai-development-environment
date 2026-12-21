@@ -3631,6 +3631,7 @@ export class GitLabService {
     // ALL includes every run in configured projects and keeps the authored
     // request runs that live in an otherwise unmanaged source fork.
     const managed = new Set(projectIds);
+    let forkDiscoveryError: Error | undefined;
     const requests = (
       await mapIntegrationRequests(projectIds, async (projectId) => {
         const authored = await this.allPages<RawGitLabMergeRequest>({
@@ -3640,6 +3641,18 @@ export class GitLabService {
           allowStaleOnError: false,
           inferPagination: true,
           query: { scope: "created_by_me", state: "all" },
+        }).catch((error: unknown) => {
+          if (scope !== "ALL") throw error;
+          // CI can be readable even when merge requests are disabled. For
+          // temporary failures, show managed rows but keep the total unconfirmed.
+          if (
+            error instanceof GitLabRequestError &&
+            [403, 404].includes(error.statusCode ?? 0)
+          )
+            return [];
+          forkDiscoveryError =
+            error instanceof Error ? error : new Error(String(error));
+          return [];
         });
         if (scope === "RELEVANT") {
           const project = await (
@@ -3685,8 +3698,21 @@ export class GitLabService {
       const projectId = String(pipeline.project_id);
       if (scope === "ALL" && managed.has(projectId)) return pipeline.ref;
       const mrRef = /^refs\/merge-requests\/(\d+)\//.exec(pipeline.ref);
-      const direct = mrRef && own.get(`${projectId}:${mrRef[1]}`);
-      if (direct) return direct.source_branch;
+      if (mrRef) {
+        const direct = own.get(`${projectId}:${mrRef[1]}`);
+        if (direct) return direct.source_branch;
+        // A shared commit cannot identify a synthetic ref. For a source
+        // fork, verify the pipeline ID in the target MR's history.
+        for (const mr of requests) {
+          if (
+            mr.source_project_id === pipeline.project_id &&
+            mr.iid === Number(mrRef[1]) &&
+            (await this.mergeRequestHasPipeline(mr, pipeline.id))
+          )
+            return mr.source_branch;
+        }
+        return null;
+      }
       const branch = pipeline.ref.replace(/^refs\/heads\//, "");
       let checkoutError: unknown;
       if (checkouts.get(projectId)?.has(branch)) {
@@ -3729,19 +3755,14 @@ export class GitLabService {
       }
       if (associations) {
         for (const mr of await associations) {
-          const linked = own.get(`${mr.projectId}:${mr.iid}`);
-          if (linked) return mrRef ? linked.source_branch : branch;
+          if (own.has(`${mr.projectId}:${mr.iid}`)) return branch;
         }
       }
-      // A force push can remove old commit associations. Only follow history
-      // for a matching source branch or a synthetic ref on a known MR fork.
+      // A force push can remove old commit associations for the source branch.
       for (const mr of requests) {
         if (
           mr.source_project_id !== pipeline.project_id ||
-          !(
-            mr.source_branch === branch ||
-            (mrRef && mr.iid === Number(mrRef[1]))
-          )
+          mr.source_branch !== branch
         )
           continue;
         if (
@@ -3755,6 +3776,7 @@ export class GitLabService {
       return null;
     };
     return {
+      forkDiscoveryError,
       projectIds:
         scope === "ALL" || requests.length || checkouts.size
           ? [...includedProjects]
@@ -3823,6 +3845,7 @@ export class GitLabService {
           operation: "GitLabScopedPipelines",
           source: "PIPELINES_PAGE",
           allowStaleOnError: false,
+          force: scope === "ALL",
           query: {
             page,
             per_page: MAX_PAGE_SIZE,
@@ -3915,10 +3938,12 @@ export class GitLabService {
     }
     return {
       rows,
-      totalIsExact: streams.every(
-        (stream) =>
-          stream.offset === stream.rows.length && stream.nextPage === null,
-      ),
+      totalIsExact:
+        !context.forkDiscoveryError &&
+        streams.every(
+          (stream) =>
+            stream.offset === stream.rows.length && stream.nextPage === null,
+        ),
     };
   }
 
@@ -3934,6 +3959,7 @@ export class GitLabService {
       projects.map(({ id }) => id),
       scope,
     );
+    if (context.forkDiscoveryError) throw context.forkDiscoveryError;
     const reads = context.projectIds.flatMap((projectId) =>
       ACTIVE_GITLAB_PIPELINE_STATUSES.map((status) => ({ projectId, status })),
     );

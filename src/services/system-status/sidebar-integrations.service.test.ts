@@ -500,6 +500,66 @@ describe("sidebar CI refresh lifecycle", () => {
     expect(gitlab.activePipelinesCount).toHaveBeenCalledOnce();
   });
 
+  test.each([true, false])(
+    "keeps webhook changes that overlap a GitHub scan with sidebar enabled=%s",
+    async (enabled) => {
+      const { service, github } = current;
+      getPrismaClient.mockResolvedValue({
+        actionCenterSettings: {
+          findUnique: vi
+            .fn()
+            .mockResolvedValue({ showIntegrationCountsInSidebar: enabled }),
+        },
+        actionCenterRequest: { groupBy: vi.fn().mockResolvedValue([]) },
+      });
+      const live = Promise.withResolvers<number>();
+      const observed = Promise.withResolvers<number>();
+      github.activeActionsCount.mockReturnValueOnce(live.promise);
+      github.cachedActiveActionsCount.mockReturnValue(observed.promise);
+      service.start();
+      const options = {
+        includeHiddenActivity: true,
+        selectedActivityProviders: { github: true, gitlab: false },
+      };
+      await vi.advanceTimersByTimeAsync(0);
+      const scan = enabled ? service.refresh() : service.counts(options);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(github.activeActionsCount).toHaveBeenCalledOnce();
+      agentEventBus.publish(GITHUB_ACTIONS_COUNT_CHANGED_TOPIC, {});
+      await vi.advanceTimersByTimeAsync(0);
+      live.resolve(0);
+      await vi.advanceTimersByTimeAsync(0);
+      if (enabled)
+        expect((await service.counts()).githubActiveRunsKnown).toBe(false);
+      observed.resolve(1);
+      await scan;
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await service.counts(options)).toMatchObject({
+        actions: 1,
+        githubActiveRunsKnown: true,
+      });
+      expect(github.activeActionsCount).toHaveBeenCalledOnce();
+    },
+  );
+
+  test("a cached zero cannot confirm completion after a failed inventory scan", async () => {
+    const { service, github } = current;
+    github.activeActionsCount.mockResolvedValue(0);
+    github.cachedActiveActionsCount.mockResolvedValue(0);
+    service.start();
+    await service.refresh();
+    github.activeActionsCount.mockRejectedValueOnce(new Error("rate limited"));
+    await service.refresh();
+    agentEventBus.publish(GITHUB_ACTIONS_COUNT_CHANGED_TOPIC, {});
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await service.counts()).toMatchObject({
+      actions: 0,
+      githubActiveRunsKnown: false,
+    });
+    await service.refresh();
+    expect((await service.counts()).githubActiveRunsKnown).toBe(true);
+  });
+
   test("incomplete ownership data cannot turn a cached zero into an end-of-work signal", async () => {
     const { service, github } = current;
     github.activeActionsCount.mockResolvedValue(0);

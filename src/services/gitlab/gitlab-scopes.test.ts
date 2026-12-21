@@ -288,6 +288,105 @@ describe("GitLab user and managed project scopes", () => {
     expect(read.mock.calls.every(([input]) => input.force !== true)).toBe(true);
   });
 
+  test("a shared SHA cannot make another MR's synthetic ref mine", async () => {
+    const { service, read } = setup();
+    vi.mocked(service.projects).mockResolvedValue([
+      { id: "1", enabled: true },
+    ] as never);
+    const mine = { ...mr(1, 7), sha: "shared" };
+    const other = {
+      ...mr(1, 8),
+      sha: "shared",
+      source_branch: "other",
+      author: { ...user, id: 8, username: "bob" },
+    };
+    const rows = [
+      { ...pipeline(12, "refs/merge-requests/8/head"), sha: "shared" },
+      { ...pipeline(11, "refs/merge-requests/7/merge"), sha: "shared" },
+      { ...pipeline(10, "main"), sha: "shared" },
+    ];
+    read.mockImplementation(async ({ path, query }) => {
+      let data: unknown[] = [];
+      if (path === "/projects/1/merge_requests") data = [mine];
+      if (path.endsWith("/commits/shared/merge_requests")) data = [mine, other];
+      if (
+        path === "/projects/1/pipelines" &&
+        (!query?.status || query.status === "running")
+      )
+        data = rows;
+      return { data, headers: new Headers({ "x-next-page": "" }) };
+    });
+    const page = await service.pipelines("1", 1, 25, {
+      scope: "MINE",
+      ref: "feature",
+    });
+    expect(page.items.map((item) => item.id)).toEqual(["11"]);
+    expect(await service.activePipelinesCount("MINE")).toBe(2);
+  });
+
+  test.each([403, 404])(
+    "ALL still shows managed pipelines when MR discovery returns %i",
+    async (status) => {
+      const { service, read } = setup();
+      vi.mocked(service.projects).mockResolvedValue([
+        { id: "1", enabled: true },
+      ] as never);
+      read.mockImplementation(async ({ path, query }) => {
+        if (path === "/projects/1/merge_requests")
+          throw new GitLabRequestError("MRs unavailable", status);
+        return {
+          data:
+            !query?.status || query.status === "running"
+              ? [pipeline(10, "main")]
+              : [],
+          headers: new Headers({ "x-next-page": "" }),
+        };
+      });
+      const page = await service.pipelines("1", 1, 25, { scope: "ALL" });
+      expect(page.items.map((item) => item.id)).toEqual(["10"]);
+      expect(await service.activePipelinesCount("ALL")).toBe(1);
+      await expect(
+        service.pipelines("1", 1, 25, { scope: "MINE" }),
+      ).rejects.toThrow("MRs unavailable");
+    },
+  );
+
+  test("temporary fork discovery failures leave ALL rows visible and totals unconfirmed", async () => {
+    const { service, read } = setup();
+    read.mockImplementation(async ({ path }) => {
+      if (path.endsWith("/merge_requests")) throw new Error("GitLab timed out");
+      return {
+        data: [pipeline(10, "main")],
+        headers: new Headers({ "x-next-page": "" }),
+      };
+    });
+    expect(await service.pipelines("1", 1, 25, { scope: "ALL" })).toMatchObject(
+      {
+        items: [{ id: "10" }],
+        totalIsExact: false,
+      },
+    );
+    await expect(service.activePipelinesCount("ALL")).rejects.toThrow(
+      "GitLab timed out",
+    );
+  });
+
+  test("ALL reads live pipeline pages even within the cache TTL", async () => {
+    const { service, read } = setup();
+    let status = "running";
+    let cached: ReturnType<typeof pipeline> | undefined;
+    read.mockImplementation(async ({ path, force }) => {
+      const headers = new Headers({ "x-next-page": "" });
+      if (path === "/projects/1/merge_requests") return { data: [], headers };
+      if (!cached || force) cached = pipeline(10, "main", status);
+      return { data: [cached], headers };
+    });
+    const list = () => service.pipelines("1", 1, 25, { scope: "ALL" });
+    expect((await list()).items[0].status).toBe("RUNNING");
+    status = "success";
+    expect((await list()).items[0].status).toBe("SUCCESS");
+  });
+
   test.each(["MINE", "RELEVANT"] as const)(
     "does not scan pipelines when %s has no own requests or checked-out branches",
     async (scope) => {

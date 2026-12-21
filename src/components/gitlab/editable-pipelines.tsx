@@ -50,9 +50,9 @@ async function execute(
         ? "failed"
         : execution?.status === "PARTIAL"
           ? "partial"
-          : execution?.status === "UNCERTAIN"
-            ? "uncertain"
-            : "accepted";
+          : execution === null || execution.status === "ACCEPTED"
+            ? "accepted"
+            : "uncertain";
     return { pipeline, outcome, message: execution?.message ?? undefined };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);

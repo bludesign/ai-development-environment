@@ -3767,6 +3767,13 @@ export class GitHubService {
         });
         remaining -= 1;
         next.stream.consumed += 1;
+        // Every ALL candidate qualifies, so hide duplicates before spending
+        // a commit or author lookup on them. Leave the next page untouched.
+        if (scope === "ALL") {
+          if (latestOnly)
+            next.stream.seenGroups.add(actionsLatestGroupKey(next.run));
+          if (batch.length === first) break;
+        }
         await ensureCurrent(next.stream);
       }
       if (!batch.length) break;
@@ -3795,8 +3802,8 @@ export class GitHubService {
           });
         }
         if (!included) continue;
-        // Only a matching run can hide older runs in the same group.
-        if (latestOnly) {
+        // Other scopes must establish membership before hiding older runs.
+        if (latestOnly && scope !== "ALL") {
           const group = actionsLatestGroupKey(run);
           if (stream.seenGroups.has(group)) continue;
           stream.seenGroups.add(group);

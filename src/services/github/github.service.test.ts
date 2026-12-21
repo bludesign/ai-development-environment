@@ -1439,6 +1439,40 @@ describe("GitHub service", () => {
     expect(fetchMock).toHaveBeenCalledTimes(5);
   });
 
+  test("ALL only looks up commit associations for visible latest runs", async () => {
+    const runs = Array.from({ length: 100 }, (_, i) =>
+      rawActionsWorkflowRun(
+        100 - i,
+        "acme/widgets",
+        new Date(Date.UTC(2026, 9, 29, 12, 0, -i)).toISOString(),
+        { workflowId: 1, branch: "main", event: "push" },
+      ),
+    );
+    const fetchMock = vi.fn(async (url: string) =>
+      url.includes("/commits/")
+        ? response([])
+        : response({ total_count: runs.length, workflow_runs: runs }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const page = await new GitHubService().actionsWorkflowRuns(
+      null,
+      25,
+      null,
+      null,
+      null,
+      "ACTIONS_PAGE",
+      true,
+      false,
+      true,
+      "ALL",
+    );
+    expect(page.items.map((item) => item.id)).toEqual(["100"]);
+    expect(page.hasNextPage).toBe(false);
+    expect(
+      fetchMock.mock.calls.filter(([url]) => url.includes("/commits/")),
+    ).toHaveLength(1);
+  });
+
   test("does not scan duplicate history after selecting the final requested row", async () => {
     const runs = Array.from({ length: 100 }, (_, i) =>
       rawActionsWorkflowRun(

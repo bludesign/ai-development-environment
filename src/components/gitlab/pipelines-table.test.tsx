@@ -476,6 +476,29 @@ describe("GitLab pipeline selection", () => {
     ).toBe("false");
   });
 
+  test("reports an existing running dispatch as uncertain until acceptance is confirmed", async () => {
+    request.mockImplementation(async (query, variables) => {
+      if (query.includes("GitLabPipelineEligibility"))
+        return {
+          gitlabPipeline: { canRetry: true, canCancel: false },
+        } as never;
+      const { pipelineId } = variables as { pipelineId: string };
+      return {
+        runGitLabPipelineAction: {
+          skipped: false,
+          execution: {
+            status: pipelineId === "1" ? "RUNNING" : "ACCEPTED",
+            message: null,
+          },
+        },
+      } as never;
+    });
+    render(table(rows.slice(0, 2)));
+    editAll();
+    fireEvent.click(await screen.findByRole("button", { name: "Retry (2)" }));
+    expect(await screen.findByText("1 accepted · 1 uncertain")).toBeDefined();
+  });
+
   test("keeps checks in flight on a refresh, leaves new arrivals unselected and retires removed rows", async () => {
     const response = Promise.withResolvers<unknown>();
     request.mockImplementation(async () => (await response.promise) as never);

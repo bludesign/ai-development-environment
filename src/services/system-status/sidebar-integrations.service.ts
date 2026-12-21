@@ -85,6 +85,8 @@ export class SidebarIntegrationsService {
   private scope: PipelineScope = "MINE";
   private immediateRefreshPending = false;
   private cachedRead = 0;
+  private githubScan: { changed: boolean } | null = null;
+  private completeGithubGeneration: number | null = null;
   private readonly pending = new Set<Provider>();
   private readonly refreshDeadlines = new Map<Provider, number>();
   private lastStarted = -Infinity;
@@ -146,30 +148,14 @@ export class SidebarIntegrationsService {
     };
     this.observe(CODEBASE_CHANGED_TOPIC, refreshCheckouts);
     this.observe(WORKTREE_CHANGED_TOPIC, refreshCheckouts);
-    const refreshCachedActions = () => {
+    const inventoryChanged = () => {
       if (!this.enabled && !this.demandRefreshes.has("github")) return;
-      const generation = this.snapshots.github.generation;
-      const read = ++this.cachedRead;
-      void this.github
-        .cachedActiveActionsCount(this.scope)
-        .catch(() => null)
-        .then((count) => {
-          if (
-            !this.active ||
-            read !== this.cachedRead ||
-            (!this.enabled && !this.demandRefreshes.has("github")) ||
-            generation !== this.snapshots.github.generation
-          )
-            return;
-          if (this.snapshots.github.configured) {
-            this.snapshots.github.confirmed = count !== null;
-            if (count !== null) this.snapshots.github.count = count;
-          }
-          this.publish();
-        });
+      this.snapshots.github.confirmed = false;
+      if (this.githubScan) this.githubScan.changed = true;
+      else void this.refreshCachedActions();
     };
-    this.observe(GITHUB_ACTIONS_COUNT_CHANGED_TOPIC, refreshCachedActions);
-    this.observe(GITHUB_PIPELINE_STATUS_CHANGED_TOPIC, refreshCachedActions);
+    this.observe(GITHUB_ACTIONS_COUNT_CHANGED_TOPIC, inventoryChanged);
+    this.observe(GITHUB_PIPELINE_STATUS_CHANGED_TOPIC, inventoryChanged);
     // Reconciliation and age-setting changes affect request totals without scanning CI again.
     this.observe(ACTION_CENTER_CHANGED_TOPIC, () => this.publish());
     this.observe(ACTION_CENTER_SETTINGS_CHANGED_TOPIC, (event) => {
@@ -307,6 +293,62 @@ export class SidebarIntegrationsService {
     return snapshot;
   }
 
+  private async refreshCachedActions(): Promise<void> {
+    const snapshot = this.snapshots.github;
+    const generation = snapshot.generation;
+    const read = ++this.cachedRead;
+    const count = await this.github
+      .cachedActiveActionsCount(this.scope)
+      .catch(() => null);
+    if (
+      !this.active ||
+      read !== this.cachedRead ||
+      (!this.enabled && !this.demandRefreshes.has("github")) ||
+      generation !== snapshot.generation
+    )
+      return;
+    if (snapshot.configured) {
+      // A local read can resolve missing ownership, but cannot establish
+      // that discovery covered every repository after a failed scan.
+      snapshot.confirmed =
+        count !== null && this.completeGithubGeneration === generation;
+      if (count !== null) snapshot.count = count;
+    }
+    this.publish();
+  }
+
+  private async refreshCount(
+    provider: Provider,
+    snapshot: Snapshot,
+  ): Promise<void> {
+    const generation = snapshot.generation;
+    const scan = provider === "github" ? { changed: false } : null;
+    if (scan) {
+      ++this.cachedRead;
+      this.completeGithubGeneration = null;
+      this.githubScan = scan;
+    }
+    let count: number;
+    try {
+      count =
+        provider === "github"
+          ? await this.github.activeActionsCount(this.scope)
+          : await this.gitlab.activePipelinesCount(this.scope);
+      if (generation !== snapshot.generation) return;
+      if (scan) {
+        if (this.githubScan !== scan) return;
+        this.completeGithubGeneration = generation;
+      }
+    } finally {
+      if (scan && this.githubScan === scan) this.githubScan = null;
+    }
+    // Reconciliation and webhooks can both write inventory during a scan.
+    // Read it once after ownership lookups finish before confirming a zero.
+    if (scan?.changed) return this.refreshCachedActions();
+    snapshot.count = count;
+    snapshot.confirmed = true;
+  }
+
   async refresh(providers: Provider[] = ["github", "gitlab"]): Promise<void> {
     if (!this.active) return;
     if (this.running) {
@@ -337,18 +379,9 @@ export class SidebarIntegrationsService {
           try {
             const snapshot = await this.configuration(provider);
             if (!this.active || !this.enabled || scope !== this.scope) return;
-            const generation = snapshot.generation;
-            if (snapshot.configured) {
-              const count =
-                provider === "github"
-                  ? await this.github.activeActionsCount(scope)
-                  : await this.gitlab.activePipelinesCount(scope);
-              if (!this.active || !this.enabled) return;
-              if (generation !== snapshot.generation) continue;
-              if (provider === "github") ++this.cachedRead;
-              snapshot.count = count;
-              snapshot.confirmed = true;
-            }
+            if (snapshot.configured)
+              await this.refreshCount(provider, snapshot);
+            if (!this.active || !this.enabled || scope !== this.scope) return;
           } catch (error) {
             if (scope === this.scope)
               this.snapshots[provider].confirmed = false;
@@ -475,15 +508,7 @@ export class SidebarIntegrationsService {
     } = { generation, startedAt: Date.now() };
     refresh.pending = (async () => {
       try {
-        const count =
-          provider === "github"
-            ? await this.github.activeActionsCount(this.scope)
-            : await this.gitlab.activePipelinesCount(this.scope);
-        if (snapshot.generation === generation) {
-          if (provider === "github") ++this.cachedRead;
-          snapshot.count = count;
-          snapshot.confirmed = true;
-        }
+        await this.refreshCount(provider, snapshot);
       } catch {
         // Preserve this connection's last successful count; an unseen provider remains unknown.
         if (snapshot.generation === generation) snapshot.confirmed = false;
