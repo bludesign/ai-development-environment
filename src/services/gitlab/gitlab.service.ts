@@ -47,6 +47,7 @@ import {
 } from "@/services/credentials";
 import {
   gitlabConnectionSettings,
+  readConnectionCredentials,
   readConnectionSettings,
   type GitLabConnectionSettings,
 } from "@/services/credentials/connection-settings";
@@ -1410,14 +1411,19 @@ export class GitLabService {
     baseUrl: string;
     token: string;
   }> {
-    const [settings, token] = await Promise.all([
-      readConnectionSettings(
-        this.credentials,
-        CREDENTIALS.gitlabConnectionSettings,
-        gitlabConnectionSettings,
-      ),
-      this.credentials.getText(CREDENTIALS.gitlabAccessToken),
-    ]);
+    const [settings, token] = await readConnectionCredentials(
+      CREDENTIALS.gitlabConnectionSettings,
+      CREDENTIALS.gitlabAccessToken,
+      () =>
+        Promise.all([
+          readConnectionSettings(
+            this.credentials,
+            CREDENTIALS.gitlabConnectionSettings,
+            gitlabConnectionSettings,
+          ),
+          this.credentials.getText(CREDENTIALS.gitlabAccessToken),
+        ]),
+    );
     if (!settings || !token)
       throw new Error("GitLab credentials are not configured");
     return { baseUrl: settings.value.baseUrl, token };

@@ -1,4 +1,5 @@
 import { CredentialStoreOperationError } from "./driver";
+import { withCredentialRead } from "./mutation-locks";
 import type { CredentialDescriptor } from "./types";
 
 export type JiraConnectionSettings = {
@@ -57,6 +58,25 @@ type JsonCredentialReader = {
     validate: (value: unknown) => T,
   ): Promise<{ value: T; createdAt: Date; updatedAt: Date } | null>;
 };
+
+// A settings save can rotate the host and its secret together. Keep both
+// read groups alive until the entire connection is ready, even if one
+// lookup finishes early. Retry a superseded pair once, never a failed read.
+export async function readConnectionCredentials<T>(
+  settings: CredentialDescriptor,
+  secret: CredentialDescriptor,
+  read: () => Promise<T>,
+): Promise<T> {
+  const ids = [settings.id, secret.id];
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const result = await withCredentialRead(ids, async (isCurrent) => {
+      const value = await read();
+      return isCurrent() ? { value } : null;
+    });
+    if (result) return result.value;
+  }
+  throw new Error("Connection credentials changed during lookup");
+}
 
 export async function readConnectionSettings<T>(
   credentials: JsonCredentialReader,

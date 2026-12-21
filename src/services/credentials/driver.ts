@@ -17,12 +17,20 @@ export interface CredentialDriver {
   // Only the Vault driver can report true; database and keychain are always writable.
   readonly readOnly: boolean;
   initialize(): Promise<void>;
-  get(descriptor: CredentialDescriptor): Promise<Buffer | null>;
+  // Ordinary reads can be superseded while waiting to dispatch a request.
+  // Mutation snapshots already hold the lock and omit this check.
+  get(
+    descriptor: CredentialDescriptor,
+    isCurrent?: () => boolean,
+  ): Promise<Buffer | null>;
   set(descriptor: CredentialDescriptor, value: Uint8Array): Promise<void>;
   delete(descriptor: CredentialDescriptor): Promise<void>;
   // Describes one stored credential without returning its value. Absent when the backend
   // owns the metadata itself and has nothing to adopt.
-  describe?(id: string): Promise<AdoptableCredential | null>;
+  describe?(
+    id: string,
+    isCurrent?: () => boolean,
+  ): Promise<AdoptableCredential | null>;
   // Enumerates stored credential IDs. Absent when the backend cannot be enumerated.
   list?(): Promise<string[]>;
 }

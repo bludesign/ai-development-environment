@@ -54,6 +54,20 @@ const request = (id: string, extra = {}) => ({
   ...extra,
 });
 
+const mergeRequest = {
+  id: "7",
+  iid: 7,
+  projectId: "2",
+  title: "MR",
+  state: "OPENED",
+  sha: "sha",
+  sourceBranch: "feature",
+  webUrl: "https://gitlab.example/x/y/-/merge_requests/7",
+  createdAt: now,
+  updatedAt: now,
+  approvalState: "REVIEW_REQUIRED",
+};
+
 function observation(
   headSha = "new",
   fetchedAt = 200,
@@ -1079,6 +1093,65 @@ describe("Action Center request discovery", () => {
     expect(index.getWarnings().join()).toContain("GitLab offline");
   });
 
+  test.each(["GITHUB", "GITLAB"] as const)(
+    "retains %s requests during a Vault failure, updates the other provider and clears the warning on recovery",
+    async (provider) => {
+      const index = service();
+      github.pullRequests.mockResolvedValue({
+        items: [request("pr")],
+        hasNextPage: false,
+        endCursor: null,
+      });
+      gitlab.mergeRequests.mockResolvedValue({
+        items: [mergeRequest],
+        nextPage: null,
+      });
+      const approvals = () =>
+        prisma.actionCenterRequest.findMany({
+          orderBy: { provider: "asc" },
+          select: { accountKey: true, requiresMyApproval: true },
+        });
+      const githubRow = { accountKey: "alice", requiresMyApproval: true };
+      const gitlabRow = {
+        accountKey: "https://gitlab.example:1",
+        requiresMyApproval: true,
+      };
+      await index.refresh();
+      expect(await approvals()).toEqual([githubRow, gitlabRow]);
+
+      github.actionCenterRequestState.mockResolvedValue({
+        viewerHasApproved: true,
+        canMerge: true,
+        mergeBlockedReason: null,
+      });
+      gitlab.actionCenterApproval.mockResolvedValue(true);
+      const failure = new Error(
+        "Vault credential read failed (TIMEOUT, 2 attempts, 12000 ms)",
+      );
+      if (provider === "GITHUB")
+        github.pullRequests.mockRejectedValueOnce(failure);
+      else gitlab.getSettings.mockRejectedValueOnce(failure);
+
+      await index.refresh();
+      expect(index.getWarnings()).toEqual([
+        provider === "GITHUB"
+          ? `GITHUB: ${failure.message}`
+          : `GITLAB: ${failure}`,
+      ]);
+      expect(await approvals()).toEqual([
+        { ...githubRow, requiresMyApproval: provider === "GITHUB" },
+        { ...gitlabRow, requiresMyApproval: provider === "GITLAB" },
+      ]);
+
+      await index.refresh();
+      expect(index.getWarnings()).toEqual([]);
+      expect(await approvals()).toEqual([
+        { ...githubRow, requiresMyApproval: false },
+        { ...gitlabRow, requiresMyApproval: false },
+      ]);
+    },
+  );
+
   test("replaces account keys after reconciling a changed identity", async () => {
     const index = service();
     await index.refresh();
@@ -1310,21 +1383,7 @@ describe("Action Center request discovery", () => {
   });
   test("filters GitLab personal approval independently of overall approval", async () => {
     gitlab.mergeRequests.mockResolvedValue({
-      items: [
-        {
-          id: "7",
-          iid: 7,
-          projectId: "2",
-          title: "MR",
-          state: "OPENED",
-          sha: "sha",
-          sourceBranch: "feature",
-          webUrl: "https://gitlab.example/x/y/-/merge_requests/7",
-          createdAt: now,
-          updatedAt: now,
-          approvalState: "REVIEW_REQUIRED",
-        },
-      ],
+      items: [mergeRequest],
       nextPage: null,
     });
     gitlab.actionCenterApproval.mockResolvedValue(true);

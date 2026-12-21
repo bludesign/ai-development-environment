@@ -12,7 +12,10 @@ import {
 } from "./config";
 import { DatabaseCredentialDriver } from "./database-driver";
 import { CredentialStoreOperationError, type CredentialDriver } from "./driver";
-import { withCredentialMutationLocks } from "./mutation-locks";
+import {
+  withCredentialMutationLocks,
+  withCredentialRead,
+} from "./mutation-locks";
 import {
   KeychainCredentialDriver,
   type KeychainModuleLoader,
@@ -36,6 +39,12 @@ import {
   type VaultDispatcherFactory,
   type VaultRequest,
 } from "./vault-driver";
+
+type CredentialWithMetadata = {
+  value: Buffer;
+  createdAt: Date;
+  updatedAt: Date;
+};
 
 type CredentialServiceOptions = {
   env?: CredentialEnvironment;
@@ -109,6 +118,10 @@ export class CredentialService {
   private readonly prismaFactory: () => Promise<PrismaClient>;
   private prismaPromise: Promise<PrismaClient> | null = null;
   private driverPromise: Promise<CredentialDriver> | null = null;
+  private readonly pendingVaultReads = new Map<
+    string,
+    { promise: Promise<Buffer | null>; isCurrent: () => boolean }
+  >();
   private initializationPromise: Promise<void> | null = null;
   private runtimeIssue: CredentialStoreIssue | null = null;
   private adoptionIssue: CredentialStoreIssue | null = null;
@@ -232,18 +245,22 @@ export class CredentialService {
   private async recordForDescriptor(
     driver: CredentialDriver,
     descriptor: CredentialDescriptor,
+    isCurrent?: () => boolean,
   ): Promise<Credential | null> {
     const prisma = await this.prisma();
     let record = await prisma.credential.findUnique({
       where: { id: descriptor.id },
     });
-    if (!driver.describe) return record;
+    if (!driver.describe || isCurrent?.() === false) return record;
     // A row this backend already owns is authoritative. Anything else — no row, or a row
     // left behind by the backend this install used to be configured for — is decided by
     // the configured backend, the only one a read can reach.
     if (record && record.storageType === driver.storageType) return record;
 
-    const described = await driver.describe(descriptor.id);
+    const described = await driver.describe(descriptor.id, isCurrent);
+    // A queued deletion or rollback supersedes the probe. Let the reader
+    // recheck metadata before it can recreate a row for a removed secret.
+    if (isCurrent?.() === false) return record;
     // Without a secret in the configured backend there is nothing to repoint the row to,
     // so a stale row stays as it is and reports the mismatch to its caller.
     if (!described) return record;
@@ -288,13 +305,55 @@ export class CredentialService {
     return record;
   }
 
-  async getWithMetadata(descriptor: CredentialDescriptor): Promise<{
-    value: Buffer;
-    createdAt: Date;
-    updatedAt: Date;
-  } | null> {
+  // Mutation snapshots bypass this path and always call the driver directly.
+  private async readVaultValue(
+    driver: CredentialDriver,
+    descriptor: CredentialDescriptor,
+    isCurrent: () => boolean,
+  ): Promise<Buffer | null> {
+    const key = JSON.stringify([
+      descriptor.id,
+      descriptor.kind,
+      descriptor.ownerId ?? null,
+    ]);
+    let pending = this.pendingVaultReads.get(key);
+    if (!pending?.isCurrent()) {
+      const promise = driver.get(descriptor, isCurrent).finally(() => {
+        if (this.pendingVaultReads.get(key)?.promise === promise) {
+          this.pendingVaultReads.delete(key);
+        }
+      });
+      pending = { promise, isCurrent };
+      this.pendingVaultReads.set(key, pending);
+    }
+    const value = await pending.promise;
+    return value && Buffer.from(value);
+  }
+
+  async getWithMetadata(
+    descriptor: CredentialDescriptor,
+  ): Promise<CredentialWithMetadata | null> {
     const driver = await this.requireCurrentDriver();
-    const record = await this.recordForDescriptor(driver, descriptor);
+    if (driver.storageType === "vault") {
+      return withCredentialRead([descriptor.id], (isCurrent) =>
+        this.readWithMetadata(driver, descriptor, isCurrent),
+      );
+    }
+    return this.readWithMetadata(driver, descriptor);
+  }
+
+  private async readWithMetadata(
+    driver: CredentialDriver,
+    descriptor: CredentialDescriptor,
+    isCurrent?: () => boolean,
+  ): Promise<CredentialWithMetadata | null> {
+    const record = await this.recordForDescriptor(
+      driver,
+      descriptor,
+      isCurrent,
+    );
+    // A write queued during the metadata lookup can change or remove the row.
+    if (isCurrent?.() === false) return this.getWithMetadata(descriptor);
     if (!record) return null;
     if (record.kind !== descriptor.kind) {
       throw new CredentialStoreOperationError(
@@ -311,15 +370,15 @@ export class CredentialService {
     const value =
       driver instanceof DatabaseCredentialDriver
         ? driver.getFromRecord(descriptor, record)
-        : await driver.get(descriptor);
+        : isCurrent
+          ? await this.readVaultValue(driver, descriptor, isCurrent)
+          : await driver.get(descriptor);
     if (!value) {
       throw new Error(
         `Credential ${descriptor.id} is missing from ${driver.storageType}; re-enter it in its owning settings form`,
       );
     }
-    return value
-      ? { value, createdAt: record.createdAt, updatedAt: record.updatedAt }
-      : null;
+    return { value, createdAt: record.createdAt, updatedAt: record.updatedAt };
   }
 
   async get(descriptor: CredentialDescriptor): Promise<Buffer | null> {
@@ -381,15 +440,15 @@ export class CredentialService {
 
   async isConfigured(descriptor: CredentialDescriptor): Promise<boolean> {
     await this.ensureInitializedForRead();
-    let driver: CredentialDriver;
-    try {
-      driver = await this.driver();
-    } catch {
-      return false;
-    }
     let record;
     try {
-      record = await this.recordForDescriptor(driver, descriptor);
+      const driver = await this.driver();
+      record =
+        driver.storageType === "vault"
+          ? await withCredentialRead([descriptor.id], (isCurrent) =>
+              this.recordForDescriptor(driver, descriptor, isCurrent),
+            )
+          : await this.recordForDescriptor(driver, descriptor);
     } catch {
       return false;
     }

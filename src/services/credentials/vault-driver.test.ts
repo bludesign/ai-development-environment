@@ -46,6 +46,325 @@ describe("VaultCredentialDriver", () => {
     );
   });
 
+  describe("credential data reads", () => {
+    const descriptor = CREDENTIALS.jiraApiToken;
+    const valid = response(200, {
+      data: {
+        data: {
+          value: Buffer.from("synthetic").toString("base64"),
+          version: 1,
+          kind: descriptor.kind,
+        },
+      },
+    });
+
+    function setup() {
+      vi.useFakeTimers();
+      vi.spyOn(Math, "random").mockReturnValue(0);
+      const request = vi.fn();
+      const driver = new VaultCredentialDriver(
+        config(),
+        request as never,
+        () => ({}) as never,
+      );
+      return { driver, request };
+    }
+
+    function stalled(signal: AbortSignal) {
+      return new Promise<never>((_, reject) => {
+        signal.addEventListener("abort", () => reject(new Error("secret")));
+      });
+    }
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    });
+
+    test.each(["headers", "body"])(
+      "recovers from an expired signal waiting for %s",
+      async (stage) => {
+        const { driver, request } = setup();
+        request
+          .mockImplementationOnce(async (_, { signal }) =>
+            stage === "headers"
+              ? stalled(signal)
+              : { statusCode: 200, body: { text: () => stalled(signal) } },
+          )
+          .mockResolvedValueOnce(valid);
+        const result = expect(driver.get(descriptor)).resolves.toEqual(
+          Buffer.from("synthetic"),
+        );
+        await vi.advanceTimersByTimeAsync(10_099);
+        expect(request).toHaveBeenCalledOnce();
+        expect(request.mock.calls[0][1].signal.aborted).toBe(true);
+        await vi.advanceTimersByTimeAsync(1);
+        await result;
+        expect(request).toHaveBeenCalledTimes(2);
+        expect(request.mock.calls[1][1]).toMatchObject({
+          signal: expect.any(AbortSignal),
+          headersTimeout: 1_900,
+          bodyTimeout: 1_900,
+        });
+        expect(request.mock.calls[1][1].signal.aborted).toBe(false);
+      },
+    );
+
+    test.each([
+      new DOMException("secret", "TimeoutError"),
+      { code: "ECONNRESET" },
+      { code: "ETIMEDOUT" },
+      { code: "UND_ERR_SOCKET" },
+      { code: "UND_ERR_CONNECT_TIMEOUT" },
+      { cause: { code: "UND_ERR_HEADERS_TIMEOUT" } },
+      { cause: { code: "UND_ERR_BODY_TIMEOUT" } },
+      { cause: new DOMException("secret", "TimeoutError") },
+    ])("recovers from a transient failure %o", async (error) => {
+      const { driver, request } = setup();
+      request.mockRejectedValueOnce(error).mockResolvedValueOnce(valid);
+      const result = expect(driver.get(descriptor)).resolves.toEqual(
+        Buffer.from("synthetic"),
+      );
+      await vi.advanceTimersByTimeAsync(100);
+      await result;
+      expect(request).toHaveBeenCalledTimes(2);
+      expect(request.mock.calls[1][1].signal).not.toBe(
+        request.mock.calls[0][1].signal,
+      );
+      expect(request.mock.calls[1][1].headersTimeout).toBe(10_000);
+    });
+
+    test("discards a retry response if a write started while it was in flight", async () => {
+      const { driver, request } = setup();
+      const retry = Promise.withResolvers<typeof valid>();
+      let current = true;
+      request
+        .mockResolvedValueOnce(response(503))
+        .mockReturnValueOnce(retry.promise);
+      const read = driver.get(descriptor, () => current);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(request).toHaveBeenCalledTimes(2);
+      current = false;
+      retry.resolve(valid);
+      await expect(read).rejects.toThrow("credential changed");
+    });
+
+    test.each([502, 503, 504])(
+      "cleans up HTTP %i before retrying",
+      async (status) => {
+        const { driver, request } = setup();
+        request
+          .mockResolvedValueOnce(response(status, { errors: ["secret-body"] }))
+          .mockResolvedValueOnce(valid);
+        const result = expect(driver.get(descriptor)).resolves.toEqual(
+          Buffer.from("synthetic"),
+        );
+        await vi.advanceTimersByTimeAsync(99);
+        expect(request).toHaveBeenCalledOnce();
+        expect(request.mock.calls[0][1].signal.aborted).toBe(true);
+        await vi.advanceTimersByTimeAsync(1);
+        await result;
+        expect(request).toHaveBeenCalledTimes(2);
+        expect(request.mock.calls[1][1].signal).not.toBe(
+          request.mock.calls[0][1].signal,
+        );
+      },
+    );
+
+    test("reports the final gateway status after the maximum jitter", async () => {
+      const { driver, request } = setup();
+      vi.mocked(Math.random).mockReturnValue(0.999);
+      request.mockResolvedValue(
+        response(503, { errors: ["vault-token-secret"] }),
+      );
+      const failure = expect(driver.get(descriptor)).rejects.toMatchObject({
+        message: "Vault credential read failed (HTTP 503, 2 attempts, 250 ms)",
+      });
+      await vi.advanceTimersByTimeAsync(250);
+      await failure;
+      expect(request).toHaveBeenCalledTimes(2);
+    });
+
+    test("does not retry or expose dispatcher configuration failures", async () => {
+      vi.useFakeTimers();
+      const request = vi.fn();
+      const factory = vi.fn(() => {
+        throw Object.assign(new Error("vault-token-secret"), {
+          code: "ECONNRESET",
+        });
+      });
+      const driver = new VaultCredentialDriver(
+        config(),
+        request as never,
+        factory,
+      );
+      await expect(driver.get(descriptor)).rejects.toMatchObject({
+        message:
+          "Vault credential read failed (CONFIGURATION, 0 attempts, 0 ms)",
+      });
+      expect(factory).toHaveBeenCalledOnce();
+      expect(request).not.toHaveBeenCalled();
+    });
+
+    test("caps both attempts together and lets an independent read recover", async () => {
+      const { driver, request } = setup();
+      request
+        .mockImplementationOnce((_, { signal }) => stalled(signal))
+        .mockImplementationOnce(async (_, { signal }) => ({
+          statusCode: 200,
+          body: { text: () => stalled(signal) },
+        }))
+        .mockResolvedValueOnce(valid);
+      const failure = expect(driver.get(descriptor)).rejects.toThrow(
+        /^Vault credential read failed \(TIMEOUT, 2 attempts, 12000 ms\)$/,
+      );
+      await vi.advanceTimersByTimeAsync(12_000);
+      expect(request).toHaveBeenCalledTimes(2);
+      await failure;
+      await expect(driver.get(descriptor)).resolves.toEqual(
+        Buffer.from("synthetic"),
+      );
+      expect(request).toHaveBeenCalledTimes(3);
+    });
+
+    test("skips a retry if the event loop wakes past the deadline", async () => {
+      const { driver, request } = setup();
+      request.mockRejectedValue({ code: "ECONNRESET" });
+      const failure = expect(driver.get(descriptor)).rejects.toThrow(
+        /^Vault credential read failed \(ECONNRESET, 1 attempt, 12001 ms\)$/,
+      );
+      await vi.advanceTimersByTimeAsync(1);
+      vi.spyOn(performance, "now").mockReturnValue(12_001);
+      await vi.advanceTimersByTimeAsync(250);
+      await failure;
+      expect(request).toHaveBeenCalledOnce();
+    });
+
+    test("sanitizes a wrapped socket reset during body consumption", async () => {
+      const { driver, request } = setup();
+      request.mockResolvedValue({
+        statusCode: 200,
+        body: {
+          text: async () => {
+            throw new Error("vault-token-secret", {
+              cause: { code: "UND_ERR_SOCKET", message: "secret-body" },
+            });
+          },
+        },
+      });
+      const failure = expect(driver.get(descriptor)).rejects.toThrow(
+        /^Vault credential read failed \(UND_ERR_SOCKET, 2 attempts, 100 ms\)$/,
+      );
+      await vi.advanceTimersByTimeAsync(100);
+      await failure;
+      expect(request).toHaveBeenCalledTimes(2);
+    });
+
+    test.each([401, 403, 404, 429, 500])(
+      "does not retry HTTP %i even with a broken body",
+      async (status) => {
+        const { driver, request } = setup();
+        request.mockResolvedValue({
+          statusCode: status,
+          body: {
+            text: async () => {
+              throw { code: "ECONNRESET", message: "secret" };
+            },
+          },
+        });
+        const read = driver.get(descriptor);
+        if (status === 404) await expect(read).resolves.toBeNull();
+        else
+          await expect(read).rejects.toMatchObject({
+            message: `Vault credential read failed (HTTP ${status}, 1 attempt, 0 ms)`,
+          });
+        expect(request).toHaveBeenCalledOnce();
+      },
+    );
+
+    test.each([
+      [{ code: 23 }, "UNKNOWN"],
+      [{ code: "secret-value" }, "UNKNOWN"],
+      [{ cause: { code: "vault-token-secret" } }, "UNKNOWN"],
+      [
+        { code: "ERR_TLS_CERT_ALTNAME_INVALID" },
+        "ERR_TLS_CERT_ALTNAME_INVALID",
+      ],
+      [{ name: "AbortError", cause: { code: "ECONNRESET" } }, "ABORTED"],
+      [{ code: "UND_ERR_ABORTED" }, "ABORTED"],
+      [{ cause: { code: "UND_ERR_ABORT" } }, "ABORTED"],
+      [
+        { code: "UND_ERR_RES_EXCEEDED_MAX_SIZE" },
+        "UND_ERR_RES_EXCEEDED_MAX_SIZE",
+      ],
+      [{ code: "ABORT_ERR" }, "ABORTED"],
+    ] as const)(
+      "never replays or leaks a permanent error %o",
+      async (error, category) => {
+        const { driver, request } = setup();
+        request.mockRejectedValue({
+          ...error,
+          message: "vault-token-secret, blue, https://vault.test",
+        });
+        const failure = expect(driver.get(descriptor)).rejects.toMatchObject({
+          message: `Vault credential read failed (${category}, 1 attempt, 0 ms)`,
+        });
+        await vi.advanceTimersByTimeAsync(250);
+        await failure;
+        expect(request).toHaveBeenCalledOnce();
+      },
+    );
+
+    test.each([
+      "secret-body",
+      JSON.stringify({
+        data: {
+          data: {
+            version: 1,
+            kind: CREDENTIALS.gitlabAccessToken.kind,
+            value: "secret-value",
+          },
+        },
+      }),
+    ])("does not replay or disclose invalid credentials", async (body) => {
+      const { driver, request } = setup();
+      request.mockResolvedValue({
+        statusCode: 200,
+        body: { text: async () => body },
+      });
+      await expect(driver.get(descriptor)).rejects.toMatchObject({
+        message:
+          "Vault credential read failed (invalid credential payload, 1 attempt, 0 ms)",
+      });
+      expect(request).toHaveBeenCalledOnce();
+    });
+
+    test.each(["list", "write", "delete"])(
+      "never replays %s after dispatch",
+      async (operation) => {
+        const { driver, request } = setup();
+        request.mockResolvedValue({
+          statusCode: 200,
+          body: {
+            text: async () => {
+              throw { code: "UND_ERR_SOCKET", message: "secret" };
+            },
+          },
+        });
+        const result =
+          operation === "write"
+            ? driver.set(descriptor, Buffer.from("secret"))
+            : operation === "list"
+              ? driver.list()
+              : driver.delete(descriptor);
+        const failure = expect(result).rejects.toThrow("UND_ERR_SOCKET");
+        await vi.advanceTimersByTimeAsync(250);
+        await failure;
+        expect(request).toHaveBeenCalledOnce();
+      },
+    );
+  });
+
   test("uses KV v2 data paths and sends standard plus custom headers", async () => {
     const request = vi.fn().mockResolvedValue(
       response(200, {

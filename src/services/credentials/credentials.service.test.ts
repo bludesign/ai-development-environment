@@ -24,6 +24,7 @@ import {
   resetCredentialAdoptionForTests,
 } from "./credentials.service";
 import { jiraConnectionSettings } from "./connection-settings";
+import { withCredentialMutationLocks } from "./mutation-locks";
 import {
   apnsCertificateCredential,
   CREDENTIALS,
@@ -621,7 +622,7 @@ describe("CredentialService database backend", () => {
 
 type VaultSecret = { kind: string; ownerId: string | null; value: string };
 
-// Serves KV v2 reads and metadata listings from a plain map so the service exercises the
+// Serves KV v2 requests from a plain map so the service exercises the
 // real Vault driver, including the folder walk adoption depends on.
 function vaultBackend(
   secrets: Map<string, VaultSecret>,
@@ -634,7 +635,8 @@ function vaultBackend(
     statusCode,
     body: { text: async () => JSON.stringify(body) },
   });
-  const request = vi.fn(async (url: string, options: { method: string }) => {
+  type RequestOptions = { method: string; body?: string };
+  const request = vi.fn(async (url: string, options: RequestOptions) => {
     const path = new URL(url);
     if (path.searchParams.get("list") === "true") {
       if (backendOptions.denyList) return json(403);
@@ -650,8 +652,22 @@ function vaultBackend(
         ? json(200, { data: { keys: [...children] } })
         : json(404);
     }
+    if (options.method === "DELETE") {
+      secrets.delete(
+        decodeURIComponent(path.pathname.slice(LIST_PREFIX.length + 1)),
+      );
+      return json(204);
+    }
     const id = decodeURIComponent(path.pathname.slice(PREFIX.length));
-    if (options.method !== "GET") return json(204);
+    if (options.method === "POST") {
+      const { kind, ownerId, value } = JSON.parse(options.body!).data;
+      secrets.set(id, {
+        kind,
+        ownerId,
+        value: Buffer.from(value, "base64").toString(),
+      });
+      return json(204);
+    }
     const secret = secrets.get(id);
     return secret
       ? json(200, {
@@ -690,6 +706,222 @@ describe("CredentialService vault backend", () => {
     VAULT_TOKEN: "vault-token-secret",
     ...overrides,
   });
+
+  const token = CREDENTIALS.gitlabAccessToken;
+  const other = { ...token, id: "gitlab/default/another-token" };
+
+  function tokenReads(request: ReturnType<typeof vaultBackend>) {
+    return request.mock.calls.filter(
+      ([url, options]) => url.endsWith(token.id) && options.method === "GET",
+    );
+  }
+
+  async function vaultPair() {
+    const secrets = new Map([
+      [token.id, { ...token, value: "old" }],
+      [other.id, { ...other, value: "other" }],
+    ]);
+    const request = vaultBackend(secrets);
+    const build = () =>
+      new CredentialService({
+        env: env(),
+        prisma,
+        vaultRequest: request as never,
+        vaultDispatcherFactory: () => ({}) as never,
+      });
+    const reader = build();
+    const writer = build();
+    await Promise.all([reader.ensureInitialized(), writer.ensureInitialized()]);
+    request.mockClear();
+    return { reader, writer, request, secrets };
+  }
+
+  async function pendingRead() {
+    const { reader, writer, request, secrets } = await vaultPair();
+    // Capture the response now, even if the secret changes before it arrives.
+    const serve = request.getMockImplementation()!;
+    async function pause() {
+      const started = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      request.mockImplementationOnce(async (...args) => {
+        const response = await serve(...args);
+        started.resolve();
+        await release.promise;
+        return response;
+      });
+      const first = reader.get(token);
+      await started.promise;
+      return { first, release };
+    }
+    const pending = await pause();
+    secrets.set(token.id, { ...token, value: "current" });
+    return { reader, writer, request, pause, ...pending };
+  }
+
+  test("shares only pending reads after validating metadata and returns independent buffers", async () => {
+    const { reader, request, first, release } = await pendingRead();
+    const second = reader.getWithMetadata({ ...token });
+    await expect(
+      reader.get({ ...token, kind: CREDENTIALS.jiraApiToken.kind }),
+    ).rejects.toMatchObject({ code: "CREDENTIAL_DATA_INVALID" });
+    release.resolve();
+    const [a, b] = await Promise.all([first, second]);
+    expect(request).toHaveBeenCalledOnce();
+    expect(a?.toString()).toBe("old");
+    a!.fill(0);
+    expect(b?.value.toString()).toBe("old");
+    await expect(reader.getText(token)).resolves.toBe("current");
+    expect(request).toHaveBeenCalledTimes(2);
+  });
+
+  test("clears a failed shared read so the next caller can recover", async () => {
+    const { reader, request, first, release } = await pendingRead();
+    const results = Promise.allSettled([first, reader.get(token)]);
+    // An independent read lets the second caller finish its metadata lookup.
+    await reader.getText(other);
+    release.reject(new Error("synthetic failure"));
+    expect((await results).map((result) => result.status)).toEqual([
+      "rejected",
+      "rejected",
+    ]);
+    expect(tokenReads(request)).toHaveLength(1);
+    await expect(reader.getText(token)).resolves.toBe("current");
+    expect(tokenReads(request)).toHaveLength(2);
+  });
+
+  test.each(["value", "metadata"])(
+    "a Vault %s retry cannot read a provisional token during rollback",
+    async (lookup) => {
+      const { reader, writer, request } = await vaultPair();
+      if (lookup === "metadata") {
+        // A missing row makes isConfigured probe Vault with describe().
+        await prisma.credential.delete({ where: { id: token.id } });
+      }
+      const started = Promise.withResolvers<void>();
+      request.mockImplementationOnce(async () => {
+        started.resolve();
+        return { statusCode: 503, body: { text: async () => "" } };
+      });
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        const read =
+          lookup === "metadata"
+            ? expect(reader.isConfigured(token)).resolves.toBe(false)
+            : expect(reader.getText(token)).rejects.toThrow(
+                "credential changed",
+              );
+        await started.promise;
+        await vi.advanceTimersByTimeAsync(0);
+
+        await expect(
+          writer.setText(token, "provisional", async () => {
+            // Let the retry wake up after the Vault POST but before rollback.
+            await vi.advanceTimersByTimeAsync(250);
+            throw new Error("metadata failure");
+          }),
+        ).rejects.toThrow("metadata failure");
+
+        await read;
+        if (lookup === "metadata") {
+          await expect(
+            prisma.credential.findUnique({ where: { id: token.id } }),
+          ).resolves.toBeNull();
+        }
+        // Only the failed GET and the writer's rollback snapshot reached Vault.
+        expect(tokenReads(request)).toHaveLength(2);
+        await expect(reader.getText(token)).resolves.toBe("old");
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  test("isolates pending reads by credential ID, owner and service instance", async () => {
+    const { reader, writer, request, first, release } = await pendingRead();
+    const reads = await Promise.all([
+      reader.getText(other),
+      reader.getText({ ...token, ownerId: "another" }),
+      writer.getText(token),
+    ]);
+    release.resolve();
+    await first;
+    expect(reads).toEqual(["other", "current", "current"]);
+    expect(request).toHaveBeenCalledTimes(4);
+  });
+
+  test("settling an old read does not evict a pending read after rotation", async () => {
+    const { reader, request, pause, first, release } = await pendingRead();
+    await reader.setText(token, "rotated");
+    const next = await pause();
+    release.resolve();
+    await first;
+
+    const joined = reader.getText(token);
+    await reader.getText(other);
+    next.release.resolve();
+    await next.first;
+    await expect(joined).resolves.toBe("rotated");
+    // Only the original read, the mutation snapshot and the new read hit Vault.
+    expect(tokenReads(request)).toHaveLength(3);
+  });
+
+  test("a paused metadata probe cannot recreate a row after deletion", async () => {
+    const { writer, pause, first, release } = await pendingRead();
+    release.resolve();
+    await first;
+    // Simulate a credential held only by Vault so the next read calls describe.
+    const where = { id: token.id };
+    await prisma.credential.delete({ where });
+    const probe = await pause();
+    await writer.setAndDeleteMany([], [token]);
+    probe.release.resolve();
+    await expect(probe.first).resolves.toBeNull();
+    await expect(prisma.credential.findUnique({ where })).resolves.toBeNull();
+  });
+
+  test.each([
+    ["rotation", "rotated"],
+    ["deletion", null],
+    ["rollback", "current"],
+  ])(
+    "waits for a queued %s on another instance without joining an older read",
+    async (operation, expected) => {
+      const { reader, writer, request, first, release } = await pendingRead();
+      const unblock = Promise.withResolvers<void>();
+      const lock = withCredentialMutationLocks(
+        [token.id],
+        () => unblock.promise,
+      );
+      const entries = [{ descriptor: token, value: Buffer.from("rotated") }];
+      const change =
+        operation === "rotation"
+          ? writer.setMany(entries)
+          : operation === "deletion"
+            ? writer.deleteMany([token])
+            : writer.setAndDeleteMany(entries, [other], async () => {
+                throw new Error("metadata failure");
+              });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      const incoming = reader.getText(token);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      const whileQueued = request.mock.calls.length;
+      unblock.resolve();
+      await lock;
+      if (operation === "rollback")
+        await expect(change).rejects.toThrow("metadata failure");
+      else await change;
+
+      release.resolve();
+      await expect(first).resolves.toEqual(Buffer.from("old"));
+      expect(whileQueued).toBe(1);
+      await expect(incoming).resolves.toBe(expected);
+      // The original read, a fresh rollback snapshot and the subsequent read
+      // (a missing-secret probe after deletion) must be distinct GETs.
+      expect(tokenReads(request)).toHaveLength(3);
+      if (operation === "rollback")
+        await expect(reader.getText(other)).resolves.toBe("other");
+    },
+  );
 
   test("adopts credentials Vault already holds on a cold database", async () => {
     const request = vaultBackend(

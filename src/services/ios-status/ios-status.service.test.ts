@@ -1,5 +1,10 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import type { CredentialService } from "@/services/credentials";
+import {
+  CREDENTIALS,
+  readCredentialStoreConfig,
+  VaultCredentialDriver,
+  type CredentialService,
+} from "@/services/credentials";
 import type { IosStatusSubscription } from "@/generated/prisma/client";
 import type { SystemStatusService } from "@/services/system-status";
 import type { ActionCenterService } from "@/services/action-center";
@@ -252,6 +257,39 @@ function harness(records: Registration[] = [registration()]) {
   };
 }
 
+function mockVaultPrivateKey(credentials: CredentialService, timeouts: number) {
+  const { config } = readCredentialStoreConfig({
+    CREDENTIAL_STORAGE_TYPE: "vault",
+    VAULT_ADDR: "https://vault.test",
+    VAULT_TOKEN: "synthetic-token",
+  });
+  if (config?.storageType !== "vault") throw new Error("Invalid Vault fixture");
+  const data = {
+    kind: CREDENTIALS.apnsTokenPrivateKey.kind,
+    version: 1,
+    value: Buffer.from("recovered-key").toString("base64"),
+  };
+  const request = vi.fn().mockResolvedValue({
+    statusCode: 200,
+    body: { text: async () => JSON.stringify({ data: { data } }) },
+  });
+  for (let i = 0; i < timeouts; i++) {
+    request.mockRejectedValueOnce(
+      new DOMException("synthetic-token", "TimeoutError"),
+    );
+  }
+  const driver = new VaultCredentialDriver(
+    config,
+    request as never,
+    () => ({}) as never,
+  );
+  vi.mocked(credentials.getText).mockImplementation(
+    async (descriptor) =>
+      (await driver.get(descriptor))?.toString("utf8") ?? null,
+  );
+  return request;
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
   vi.useFakeTimers();
@@ -259,6 +297,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   for (const service of services.splice(0)) service.stopRuntime();
+  vi.restoreAllMocks();
   vi.useRealTimers();
 });
 
@@ -801,6 +840,64 @@ describe("native status subscriptions", () => {
         user: { OR: [{ banned: false }, { banned: null }] },
       },
     });
+  });
+
+  test("an exhausted private-key read leaves delivery untouched until the next reconciliation sends the latest state", async () => {
+    const activity = registration({ kind: "LIVE_ACTIVITY" });
+    const { service, credentials, database, counts, send } = harness([
+      activity,
+    ]);
+    const request = mockVaultPrivateKey(credentials, 2);
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    service.startRuntime();
+    await vi.advanceTimersByTimeAsync(3_000);
+
+    expect(credentials.getText).toHaveBeenCalledOnce();
+    expect(credentials.getText).toHaveBeenCalledWith(
+      CREDENTIALS.apnsTokenPrivateKey,
+    );
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(error).toHaveBeenCalledOnce();
+    expect(error.mock.calls[0][1].message).toContain(
+      "Vault credential read failed",
+    );
+    expect(error.mock.calls[0][1].message).not.toContain("synthetic-token");
+    expect(send).not.toHaveBeenCalled();
+    expect(database.updateMany).not.toHaveBeenCalled();
+
+    counts.sessions = 3;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(request).toHaveBeenCalledTimes(3);
+    expect(send).toHaveBeenCalledOnce();
+    expect(send.mock.calls[0][0]).toMatchObject({
+      authentication: { privateKey: "recovered-key" },
+      payload: {
+        aps: {
+          event: "update",
+          "content-state": { activeCount: 3, summary: "3 sessions" },
+        },
+      },
+    });
+    expect(activity.lastDeliveredAt).toBeInstanceOf(Date);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(send).toHaveBeenCalledOnce();
+    expect(error).toHaveBeenCalledOnce();
+  });
+
+  test("a private-key read recovered inline sends exactly once in the same cycle", async () => {
+    const { service, credentials, send } = harness();
+    const request = mockVaultPrivateKey(credentials, 1);
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    service.startRuntime();
+    await vi.advanceTimersByTimeAsync(3_000);
+
+    expect(credentials.getText).toHaveBeenCalledOnce();
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(send).toHaveBeenCalledOnce();
+    expect(send.mock.calls[0][0].authentication.privateKey).toBe(
+      "recovered-key",
+    );
+    expect(error).not.toHaveBeenCalled();
   });
 
   test("requires no status reads or APNs connection without credentials", async () => {
