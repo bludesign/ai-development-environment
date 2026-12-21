@@ -320,6 +320,7 @@ describe("GitHub resolvers", () => {
         branch: "feature/APP-42",
         workflowId: "workflow-1",
         latestOnly: true,
+        scope: "RELEVANT",
         first: 10,
         after: "cursor-1",
       },
@@ -452,6 +453,7 @@ describe("GitHub resolvers", () => {
       true,
       false,
       false,
+      "RELEVANT",
     );
     await resolvers.Query.githubActionsWorkflowRuns(
       {},
@@ -468,6 +470,7 @@ describe("GitHub resolvers", () => {
       false,
       false,
       false,
+      "ALL",
     );
     expect(service.actionsWorkflowJobs).toHaveBeenCalledWith(
       "codebase-repository-1",
@@ -548,7 +551,7 @@ describe("GitHub resolvers", () => {
       info,
     );
 
-    expect(actionsWorkflowRuns.mock.calls[0]?.at(-1)).toBe(true);
+    expect(actionsWorkflowRuns.mock.calls[0]?.at(-2)).toBe(true);
   });
 
   test("hydrates pipeline jobs when the list query selects them", async () => {

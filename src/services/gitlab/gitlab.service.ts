@@ -38,6 +38,8 @@ import {
 import type { BulkMergeReview } from "@/services/worktrees/bulk-merge-review";
 import { requestStatusBlocker } from "@/services/action-center/request-pipeline-status";
 import { mapIntegrationRequests } from "@/services/integration-request";
+import { checkedOutBranchCandidates } from "@/services/pipeline-scope";
+import type { PipelineScope } from "@/lib/pipeline-scope";
 import {
   CREDENTIALS,
   CredentialService,
@@ -96,6 +98,7 @@ const MIN_GITLAB_VERSION = { major: 19, minor: 2 };
 const MIN_TTL_SECONDS = 0;
 const MAX_TTL_SECONDS = 24 * 60 * 60;
 const MAX_PAGE_SIZE = 100;
+const MAX_PIPELINES_PER_PAGE = 200;
 const MAX_BRANCH_LOOKUP_PAGES = 10;
 const WEBHOOK_REPLAY_WINDOW_SECONDS = 5 * 60;
 export const GITLAB_PIPELINE_STATUS_CHANGED_TOPIC =
@@ -171,6 +174,14 @@ type RawGitLabProject = {
   automatic_rebase_enabled?: boolean;
   squash_option?: string;
   remove_source_branch_after_merge?: boolean;
+};
+
+type PipelineFilters = {
+  scope?: PipelineScope | null;
+  ref?: string | null;
+  status?: GitLabPipelineStatus | null;
+  statuses?: GitLabPipelineStatus[] | null;
+  source?: string | null;
 };
 
 type RawGitLabPipeline = {
@@ -3538,77 +3549,269 @@ export class GitLabService {
     });
   }
 
-  private async pipelineScopeContext(
-    projectId: string,
-    scope: "RELEVANT" | "MINE",
-  ) {
-    const requests = await this.allPages<RawGitLabMergeRequest>({
-      path: `/projects/${encodeURIComponent(projectId)}/merge_requests`,
-      operation: "GitLabPipelineScopeRequests",
+  private async eligibleCheckout(projectId: string, branch: string) {
+    // The integration cache is invalidated on account changes. Keep checks short
+    // lived, since a maintainer can protect a branch while it is checked out.
+    const { data } = await this.get<{ default: boolean; protected: boolean }>({
+      path: `/projects/${encodeURIComponent(projectId)}/repository/branches/${encodeURIComponent(branch)}`,
+      operation: "GitLabPipelineBranchProtection",
       source: "PIPELINES_PAGE",
+      maxAgeSeconds: 60,
       allowStaleOnError: false,
-      query: { scope: "created_by_me", state: "all" },
+    }).catch((error: unknown) => {
+      if (error instanceof GitLabRequestError && error.statusCode === 404)
+        return { data: null };
+      throw error;
     });
-    const branches = new Set<string>();
-    if (scope === "RELEVANT") {
-      const prisma = await getPrismaClient();
-      const project = await prisma.gitLabProject.findUnique({
-        where: { id: projectId },
-        select: { webUrl: true },
+    if (!data) return false;
+    if (
+      typeof data.default !== "boolean" ||
+      typeof data.protected !== "boolean"
+    )
+      throw new Error("GitLab did not report pipeline branch protection");
+    return !data.default && !data.protected;
+  }
+
+  // For a sparse history it is cheaper to identify candidate SHAs from the
+  // viewer's requests than to look up every unrelated commit in the project.
+  // This is only a prefilter. Each hit still needs a project-specific GitLab
+  // association, and incomplete histories fall back to checking every SHA.
+  private async pipelineCommitCandidates(requests: RawGitLabMergeRequest[]) {
+    const shas = new Set<string>();
+    const histories = new Map<RawGitLabMergeRequest, Set<number>>();
+    const complete = await mapIntegrationRequests(requests, async (mr) => {
+      if (
+        !mr.sha ||
+        (mr.state === "merged" &&
+          (mr.merge_commit_sha === undefined ||
+            mr.squash_commit_sha === undefined))
+      )
+        return false;
+      const prefix = `/projects/${mr.project_id}/merge_requests/${mr.iid}`;
+      const commits = await this.allPages<{ id: string }>({
+        path: `${prefix}/commits`,
+        operation: "GitLabMergeRequestCommits",
+        source: "PIPELINES_PAGE",
+        inferPagination: true,
+        allowStaleOnError: false,
       });
-      if (project) {
-        const canonicalOrigin = normalizeGitOrigin(
-          project.webUrl,
-        ).canonicalOrigin;
-        const codebases = await prisma.codebase.findMany({
-          where: { repository: { canonicalOrigin } },
-          select: {
-            branch: true,
-            worktrees: { where: { missingAt: null }, select: { branch: true } },
-          },
+      if (!commits.some((commit) => commit.id === mr.sha)) return false;
+      for (const commit of commits) {
+        if (!commit.id) return false;
+        shas.add(commit.id);
+      }
+      if (mr.merge_commit_sha) shas.add(mr.merge_commit_sha);
+      if (mr.squash_commit_sha) shas.add(mr.squash_commit_sha);
+      if (mr.head_pipeline?.sha) shas.add(mr.head_pipeline.sha);
+      // Pipelines created before a force push can refer to commits that
+      // disappeared from the current MR diff.
+      const history = await this.allPages<RawGitLabPipeline>({
+        path: `${prefix}/pipelines`,
+        operation: "GitLabScopedPipelines",
+        source: "PIPELINES_PAGE",
+        inferPagination: true,
+        allowStaleOnError: false,
+      });
+      for (const row of history) {
+        if (!row.sha || row.id == null) return false;
+        shas.add(row.sha);
+      }
+      histories.set(mr, new Set(history.map((row) => row.id)));
+      return true;
+    });
+    return complete.every(Boolean) ? { shas, histories } : null;
+  }
+
+  private async pipelineScopeContext(
+    projectIds: string[],
+    scope: PipelineScope,
+  ) {
+    const includedProjects = new Set(projectIds);
+    const checkouts = new Map<string, Set<string>>();
+    // ALL includes every run in configured projects and keeps the authored
+    // request runs that live in an otherwise unmanaged source fork.
+    const managed = new Set(projectIds);
+    const requests = (
+      await mapIntegrationRequests(projectIds, async (projectId) => {
+        const authored = await this.allPages<RawGitLabMergeRequest>({
+          path: `/projects/${encodeURIComponent(projectId)}/merge_requests`,
+          operation: "GitLabPipelineScopeRequests",
+          source: "PIPELINES_PAGE",
+          allowStaleOnError: false,
+          inferPagination: true,
+          query: { scope: "created_by_me", state: "all" },
         });
-        for (const codebase of codebases) {
-          if (codebase.branch) branches.add(codebase.branch);
-          for (const worktree of codebase.worktrees)
-            if (worktree.branch) branches.add(worktree.branch);
+        if (scope === "RELEVANT") {
+          const project = await (
+            await getPrismaClient()
+          ).gitLabProject.findUnique({
+            where: { id: projectId },
+            select: { webUrl: true, defaultBranch: true },
+          });
+          if (project) {
+            const { canonicalOrigin } = normalizeGitOrigin(project.webUrl);
+            const branches = await checkedOutBranchCandidates(
+              canonicalOrigin,
+              project.defaultBranch,
+            );
+            if (branches.size) checkouts.set(projectId, branches);
+          }
+        }
+        return authored;
+      })
+    ).flat();
+    const own = new Map(
+      requests.map((mr) => [`${mr.project_id}:${mr.iid}`, mr]),
+    );
+    for (const mr of requests) {
+      if (mr.source_project_id != null)
+        includedProjects.add(String(mr.source_project_id));
+    }
+    const branchChecks = new Map<string, Promise<boolean>>();
+    const byCommit = new Map<
+      string,
+      Promise<GitLabPipelineMergeRequestView[]>
+    >();
+    // Avoid eagerly walking hundreds of MRs for a dense first page. Switch
+    // strategies only after the individual lookups outweigh the MR reads.
+    const indexAfter = Math.max(20, requests.length * 4);
+    let candidates:
+      ReturnType<typeof this.pipelineCommitCandidates> | undefined;
+    // A non-null result both qualifies the row and resolves synthetic MR refs
+    // for the branch filter. A deployment keeps its actual branch name.
+    const match = async (
+      pipeline: RawGitLabPipeline,
+    ): Promise<string | null> => {
+      const projectId = String(pipeline.project_id);
+      if (scope === "ALL" && managed.has(projectId)) return pipeline.ref;
+      const mrRef = /^refs\/merge-requests\/(\d+)\//.exec(pipeline.ref);
+      const direct = mrRef && own.get(`${projectId}:${mrRef[1]}`);
+      if (direct) return direct.source_branch;
+      const branch = pipeline.ref.replace(/^refs\/heads\//, "");
+      let checkoutError: unknown;
+      if (checkouts.get(projectId)?.has(branch)) {
+        const key = `${projectId}:${branch}`;
+        let check = branchChecks.get(key);
+        if (!check) {
+          check = this.eligibleCheckout(projectId, branch);
+          branchChecks.set(key, check);
+        }
+        try {
+          if (await check) return branch;
+        } catch (error) {
+          // Authorship can still establish membership independently.
+          checkoutError = error;
         }
       }
+      // Check active rows directly on both surfaces, even if GitLab hasn't
+      // yet reflected a new commit in its MR history.
+      const historical = !isActiveGitLabPipeline(
+        mapGitLabPipelineStatus(pipeline.status),
+      );
+      if (historical && byCommit.size >= indexAfter)
+        candidates ??= this.pipelineCommitCandidates(requests).catch(
+          () => null,
+        );
+      const index = historical ? await candidates : undefined;
+      const commitKey = `${projectId}:${pipeline.sha}`;
+      let associations = byCommit.get(commitKey);
+      if (
+        !associations &&
+        requests.length &&
+        (!index || index.shas.has(pipeline.sha))
+      ) {
+        associations = this.pipelineMergeRequests(
+          projectId,
+          pipeline.sha,
+          true,
+        );
+        byCommit.set(commitKey, associations);
+      }
+      if (associations) {
+        for (const mr of await associations) {
+          const linked = own.get(`${mr.projectId}:${mr.iid}`);
+          if (linked) return mrRef ? linked.source_branch : branch;
+        }
+      }
+      // A force push can remove old commit associations. Only follow history
+      // for a matching source branch or a synthetic ref on a known MR fork.
+      for (const mr of requests) {
+        if (
+          mr.source_project_id !== pipeline.project_id ||
+          !(
+            mr.source_branch === branch ||
+            (mrRef && mr.iid === Number(mrRef[1]))
+          )
+        )
+          continue;
+        if (
+          index
+            ? index.histories.get(mr)?.has(pipeline.id)
+            : await this.mergeRequestHasPipeline(mr, pipeline.id)
+        )
+          return mr.source_branch;
+      }
+      if (checkoutError) throw checkoutError;
+      return null;
+    };
+    return {
+      projectIds:
+        scope === "ALL" || requests.length || checkouts.size
+          ? [...includedProjects]
+          : [],
+      optionalProject: (id: string) =>
+        !managed.has(id) || (scope !== "ALL" && !checkouts.has(id)),
+      match,
+    };
+  }
+
+  private async mergeRequestHasPipeline(
+    mr: RawGitLabMergeRequest,
+    pipelineId: number,
+  ) {
+    let nextPage: number | null = 1;
+    const seenPages = new Set<number>();
+    while (nextPage !== null) {
+      const page: number = nextPage;
+      if (seenPages.has(page))
+        throw new Error("GitLab returned a repeated pagination cursor");
+      seenPages.add(page);
+      const response = await this.get<RawGitLabPipeline[]>({
+        path: `/projects/${encodeURIComponent(String(mr.project_id))}/merge_requests/${mr.iid}/pipelines`,
+        operation: "GitLabScopedPipelines",
+        source: "PIPELINES_PAGE",
+        allowStaleOnError: false,
+        query: { page, per_page: MAX_PAGE_SIZE },
+      });
+      if (response.data.some((row) => row.id === pipelineId)) return true;
+      const nextHeader = response.headers.get("x-next-page");
+      nextPage =
+        pageValue(nextHeader) ??
+        (nextHeader === null && response.data.length === MAX_PAGE_SIZE
+          ? page + 1
+          : null);
     }
-    return { requests, branches };
+    return false;
   }
 
   private async scopedPipelineRows(
     projectId: string,
-    scope: "RELEVANT" | "MINE",
     limit: number,
-    filters: {
-      ref?: string | null;
-      status?: GitLabPipelineStatus | null;
-      source?: string | null;
-    },
+    filters: PipelineFilters,
+    statuses: GitLabPipelineStatus[],
   ) {
-    const { requests, branches } = await this.pipelineScopeContext(
-      projectId,
-      scope,
+    const scope = filters.scope ?? "ALL";
+    const context = await this.pipelineScopeContext([projectId], scope);
+    const streams = context.projectIds.flatMap((id) =>
+      (statuses.length ? statuses : [null]).map((status) => ({
+        projectId: id,
+        status,
+        nextPage: 1 as number | null,
+        rows: [] as RawGitLabPipeline[],
+        offset: 0,
+        seenPages: new Set<number>(),
+      })),
     );
-    if (!requests.length && !branches.size)
-      return { rows: [], totalIsExact: true };
-    const ownRequests = new Map(
-      requests.map((mr) => [`${mr.project_id}:${mr.iid}`, mr]),
-    );
-    const projectIds = new Set([
-      projectId,
-      ...requests.flatMap((mr) =>
-        mr.source_project_id == null ? [] : [String(mr.source_project_id)],
-      ),
-    ]);
-    const streams = [...projectIds].map((id) => ({
-      projectId: id,
-      nextPage: 1 as number | null,
-      rows: [] as RawGitLabPipeline[],
-      offset: 0,
-      seenPages: new Set<number>(),
-    }));
     const readHead = async (stream: (typeof streams)[number]) => {
       while (stream.offset === stream.rows.length && stream.nextPage !== null) {
         const page = stream.nextPage;
@@ -3625,14 +3828,18 @@ export class GitLabService {
             per_page: MAX_PAGE_SIZE,
             order_by: "id",
             sort: "desc",
-            status: filters.status?.toLowerCase(),
+            status: stream.status?.toLowerCase(),
+            ref:
+              scope === "ALL" && stream.projectId === projectId
+                ? filters.ref || undefined
+                : undefined,
             source: filters.source || undefined,
           },
         }).catch((error: unknown) => {
           // MR pipelines can remain readable in either project after CI access
           // to the other changes. Only checked-out target branches require its CI.
           if (
-            (stream.projectId !== projectId || branches.size === 0) &&
+            context.optionalProject(stream.projectId) &&
             error instanceof GitLabRequestError &&
             [403, 404].includes(error.statusCode ?? 0)
           )
@@ -3654,112 +3861,56 @@ export class GitLabService {
     };
     const rows: RawGitLabPipeline[] = [];
     const seen = new Set<string>();
-    // Merge recent provider pages, stopping after one matching row beyond the
-    // requested page. Historical requests never cause a pipeline-history fan-out.
-    while (rows.length < limit) {
-      await mapIntegrationRequests(streams, readHead);
-      const stream = streams
-        .filter((entry) => entry.offset < entry.rows.length)
-        .sort((a, b) => {
-          const left = a.rows[a.offset];
-          const right = b.rows[b.offset];
-          return (
-            right.id - left.id ||
-            String(left.project_id).localeCompare(String(right.project_id))
-          );
-        })[0];
-      if (!stream) break;
-      const pipeline = stream.rows[stream.offset++];
-      const id = `${pipeline.project_id}:${pipeline.id}`;
-      if (seen.has(id)) continue;
-      seen.add(id);
-      // Keep filtering locally too, for instances that omit a provider filter.
-      if (
-        (filters.status && pipeline.status.toUpperCase() !== filters.status) ||
-        (filters.source && pipeline.source !== filters.source)
-      )
-        continue;
-      const mrRef = /^refs\/merge-requests\/(\d+)\//.exec(pipeline.ref);
-      const directRequest = mrRef
-        ? ownRequests.get(`${pipeline.project_id}:${mrRef[1]}`)
-        : undefined;
-      let scopeBranches = directRequest ? [directRequest.source_branch] : [];
-      const checkedOut =
-        String(pipeline.project_id) === projectId && branches.has(pipeline.ref);
-      if (!directRequest && !checkedOut && requests.length) {
-        const associations = await this.pipelineMergeRequests(
-          String(pipeline.project_id),
-          pipeline.sha,
-          true,
+    // Merge the newest results across projects and statuses before slicing a
+    // page. Only inspect enough candidates to establish whether Next exists.
+    let exhausted = false;
+    while (!exhausted && rows.length < limit) {
+      const batch: RawGitLabPipeline[] = [];
+      const batchSize = Math.min(4, limit - rows.length);
+      while (batch.length < batchSize) {
+        const depleted = streams.filter(
+          (stream) =>
+            stream.offset === stream.rows.length && stream.nextPage !== null,
         );
-        scopeBranches = associations
-          .filter((mr) => {
-            const own = ownRequests.get(`${mr.projectId}:${mr.iid}`);
+        if (depleted.length) await mapIntegrationRequests(depleted, readHead);
+        const stream = streams
+          .filter((entry) => entry.offset < entry.rows.length)
+          .sort((a, b) => {
+            const left = a.rows[a.offset];
+            const right = b.rows[b.offset];
             return (
-              own?.source_project_id === pipeline.project_id &&
-              own.source_branch === pipeline.ref
+              right.id - left.id ||
+              String(left.project_id).localeCompare(String(right.project_id))
             );
-          })
-          .map((mr) => mr.sourceBranch);
-        // Commit associations can omit old force-pushed heads. Check only MRs
-        // matching this candidate, rather than enumerating every MR's history.
-        if (!scopeBranches.length) {
-          const candidates = requests.filter(
-            (mr) =>
-              ((mr.source_branch === pipeline.ref ||
-                (pipeline.source === "merge_request_event" &&
-                  associations.some(
-                    (associated) =>
-                      associated.projectId === String(mr.project_id) &&
-                      associated.iid === mr.iid,
-                  ))) &&
-                mr.source_project_id === pipeline.project_id) ||
-              (mrRef &&
-                mr.iid === Number(mrRef[1]) &&
-                (mr.project_id === pipeline.project_id ||
-                  mr.source_project_id === pipeline.project_id)),
-          );
-          for (const mr of candidates) {
-            let nextPage: number | null = 1;
-            const seenPages = new Set<number>();
-            while (nextPage !== null) {
-              const page: number = nextPage;
-              if (seenPages.has(page))
-                throw new Error("GitLab returned a repeated pagination cursor");
-              seenPages.add(page);
-              const response = await this.get<RawGitLabPipeline[]>({
-                path: `/projects/${encodeURIComponent(String(mr.project_id))}/merge_requests/${mr.iid}/pipelines`,
-                operation: "GitLabScopedPipelines",
-                source: "PIPELINES_PAGE",
-                allowStaleOnError: false,
-                query: { page, per_page: MAX_PAGE_SIZE },
-              });
-              if (response.data.some((row) => row.id === pipeline.id)) {
-                scopeBranches.push(mr.source_branch);
-                break;
-              }
-              const nextHeader = response.headers.get("x-next-page");
-              nextPage =
-                pageValue(nextHeader) ??
-                (nextHeader === null && response.data.length === MAX_PAGE_SIZE
-                  ? page + 1
-                  : null);
-            }
-            if (scopeBranches.length) break;
-          }
+          })[0];
+        if (!stream) {
+          exhausted = true;
+          break;
         }
+        const pipeline = stream.rows[stream.offset++];
+        if (
+          (statuses.length &&
+            !statuses.includes(mapGitLabPipelineStatus(pipeline.status))) ||
+          (filters.source && pipeline.source !== filters.source)
+        )
+          continue;
+        const id = `${pipeline.project_id}:${pipeline.id}`;
+        if (seen.has(id)) continue;
+        seen.add(id);
+        batch.push(pipeline);
       }
-      if (!checkedOut && !scopeBranches.length) continue;
-      if (
-        filters.ref &&
-        pipeline.ref !== filters.ref &&
-        pipeline.ref !== `refs/heads/${filters.ref}` &&
-        !scopeBranches.includes(filters.ref)
-      )
-        continue;
-      rows.push({
-        ...pipeline,
-        scope_branch: filters.ref ?? scopeBranches[0] ?? pipeline.ref,
+      const branches = await mapIntegrationRequests(batch, context.match);
+      batch.forEach((pipeline, index) => {
+        const branch = branches[index];
+        if (branch === null) return;
+        if (
+          filters.ref &&
+          pipeline.ref !== filters.ref &&
+          pipeline.ref !== `refs/heads/${filters.ref}` &&
+          branch !== filters.ref
+        )
+          return;
+        rows.push({ ...pipeline, scope_branch: branch });
       });
     }
     return {
@@ -3771,76 +3922,60 @@ export class GitLabService {
     };
   }
 
-  /** Read active provider pages first; historical MR and branch pipelines never enter sidebar polling. */
-  async activePipelinesCount(): Promise<number> {
-    const settings = await this.getSettings();
-    if (!settings.configured) return 0;
+  /** Poll only active provider pages, using the list's membership rules. */
+  async activePipelinesCount(
+    scope: PipelineScope = "RELEVANT",
+  ): Promise<number> {
+    if (!(await this.getSettings()).configured) return 0;
     const projects = (await this.projects()).filter(
       (project) => project.enabled !== false,
     );
-    const contexts = await mapIntegrationRequests(
-      projects,
-      async (project) => ({
-        projectId: project.id,
-        ...(await this.pipelineScopeContext(project.id, "RELEVANT")),
-      }),
+    const context = await this.pipelineScopeContext(
+      projects.map(({ id }) => id),
+      scope,
     );
-    const ownRequests = new Set(
-      contexts.flatMap((context) =>
-        context.requests.map((mr) => `${mr.project_id}:${mr.iid}`),
-      ),
-    );
-    const projectIds = new Set([
-      ...projects.map((project) => project.id),
-      ...contexts.flatMap((context) =>
-        context.requests.flatMap((mr) =>
-          mr.source_project_id == null ? [] : [String(mr.source_project_id)],
-        ),
-      ),
-    ]);
-    const reads = [...projectIds].flatMap((projectId) =>
+    const reads = context.projectIds.flatMap((projectId) =>
       ACTIVE_GITLAB_PIPELINE_STATUSES.map((status) => ({ projectId, status })),
     );
     const pages = await mapIntegrationRequests(
       reads,
-      async ({ projectId, status }) =>
-        this.allPages<RawGitLabPipeline>({
-          path: `/projects/${encodeURIComponent(projectId)}/pipelines`,
-          operation: "GitLabPipelines",
-          source: "PIPELINES_PAGE",
-          allowStaleOnError: false,
-          inferPagination: true,
-          query: { status: status.toLowerCase() },
-        }),
+      async ({ projectId, status }) => {
+        try {
+          const rows = await this.allPages<RawGitLabPipeline>({
+            path: `/projects/${encodeURIComponent(projectId)}/pipelines`,
+            operation: "GitLabPipelines",
+            source: "PIPELINES_PAGE",
+            allowStaleOnError: false,
+            inferPagination: true,
+            query: { status: status.toLowerCase() },
+          });
+          return rows.map((row) => ({
+            ...row,
+            project_id: row.project_id ?? Number(projectId),
+          }));
+        } catch (error) {
+          // A historical fork may be deleted. A failed managed project lookup
+          // must not replace a known good count with a partial one.
+          if (
+            !projects.some((project) => project.id === projectId) &&
+            error instanceof GitLabRequestError &&
+            [403, 404].includes(error.statusCode ?? 0)
+          )
+            return [];
+          throw error;
+        }
+      },
     );
-    const active = new Set<string>(ACTIVE_GITLAB_PIPELINE_STATUSES);
-    const unique = [
-      ...new Map(
-        pages
-          .flat()
-          .filter((pipeline) => active.has(pipeline.status.toUpperCase()))
-          .map(
-            (pipeline) =>
-              [`${pipeline.project_id}:${pipeline.id}`, pipeline] as const,
-          ),
-      ).values(),
-    ];
-    const relevant = await mapIntegrationRequests(unique, async (pipeline) => {
-      const projectId = String(pipeline.project_id);
-      const context = contexts.find((item) => item.projectId === projectId);
-      if (context?.branches.has(pipeline.ref)) return true;
-      const mrRef = /^refs\/merge-requests\/(\d+)\//.exec(pipeline.ref);
-      if (mrRef && ownRequests.has(`${projectId}:${mrRef[1]}`)) return true;
-      const associations = await this.pipelineMergeRequests(
-        projectId,
-        pipeline.sha,
-        true,
-      );
-      return associations.some((mr) =>
-        ownRequests.has(`${mr.projectId}:${mr.iid}`),
-      );
-    });
-    return relevant.filter(Boolean).length;
+    const active = new Map<string, RawGitLabPipeline>();
+    for (const pipeline of pages.flat()) {
+      if (isActiveGitLabPipeline(mapGitLabPipelineStatus(pipeline.status)))
+        active.set(`${pipeline.project_id}:${pipeline.id}`, pipeline);
+    }
+    const matches = await mapIntegrationRequests(
+      [...active.values()],
+      context.match,
+    );
+    return matches.filter((branch) => branch !== null).length;
   }
 
   /** Count all project pipelines for consumers explicitly opting into all users. */
@@ -3912,21 +4047,19 @@ export class GitLabService {
     projectId: string,
     page = 1,
     perPage = 25,
-    filters: {
-      scope?: "RELEVANT" | "MINE" | "ALL";
-      ref?: string | null;
-      status?: GitLabPipelineStatus | null;
-      source?: string | null;
-    } = {},
+    filters: PipelineFilters = {},
   ): Promise<Paginated<GitLabPipelineView>> {
-    const size = Math.max(1, Math.min(MAX_PAGE_SIZE, perPage));
-    if (filters.scope && filters.scope !== "ALL") {
+    const size = Math.max(1, Math.min(MAX_PIPELINES_PER_PAGE, perPage));
+    const statuses = [
+      ...new Set(filters.statuses ?? (filters.status ? [filters.status] : [])),
+    ];
+    if (filters.scope || statuses.length > 1 || size > MAX_PAGE_SIZE) {
       const offset = (Math.max(1, page) - 1) * size;
       const { rows, totalIsExact } = await this.scopedPipelineRows(
         projectId,
-        filters.scope,
         offset + size + 1,
         filters,
+        statuses,
       );
       const grouped = new Map<string, GitLabPipelineView[]>();
       for (const row of rows.slice(offset, offset + size)) {
@@ -3971,7 +4104,7 @@ export class GitLabService {
         order_by: "id",
         sort: "desc",
         ref: filters.ref || undefined,
-        status: filters.status?.toLowerCase(),
+        status: statuses[0]?.toLowerCase(),
         source: filters.source || undefined,
       },
     });
@@ -4192,7 +4325,9 @@ export class GitLabService {
           : !job.retried && ["FAILED", "CANCELED"].includes(job.status),
       ),
       canCancel: jobs.some((job) =>
-        job.kind === "EXTERNAL" ? job.canCancel : activeStates.has(job.status),
+        job.kind === "EXTERNAL"
+          ? job.canCancel
+          : !job.retried && activeStates.has(job.status),
       ),
     };
   }
@@ -4243,6 +4378,7 @@ export class GitLabService {
       nativeAllowed: boolean;
       reviewedExternalRevision?: string | null;
     },
+    skipIneligible = false,
   ) {
     const pipeline = await this.pipeline(projectId, pipelineId, true);
     const jobs = await this.pipelineJobs(projectId, pipelineId, true, pipeline);
@@ -4254,6 +4390,8 @@ export class GitLabService {
     const eligible = jobs.filter(
       (job) =>
         eligibleExternalJob(job, action, origin === "AUTOMATIC") &&
+        (!skipIneligible ||
+          (action === "RETRY" ? job.canRetry : job.canCancel)) &&
         (!jobId || job.id === jobId) &&
         (!scope || scope.externalJobs.some((target) => target.id === job.id)),
     );
@@ -4284,10 +4422,13 @@ export class GitLabService {
             : activeStates.has(job.status)),
       );
     if (!eligible.length) {
+      if (!native && skipIneligible)
+        return { pipeline, execution: null, skipped: true };
       if (jobId || scope) {
         if (!native) throw new Error("No eligible pipeline work remains");
       }
       return {
+        skipped: !native && jobs.length > 0,
         pipeline:
           native || !jobs.length
             ? await this.nativePipelineAction(projectId, pipelineId, action)
@@ -4313,7 +4454,7 @@ export class GitLabService {
     const refreshed = await this.pipeline(projectId, pipelineId);
     await this.pipelineJobs(projectId, pipelineId);
     this.publishPipeline(refreshed);
-    return { pipeline: refreshed, execution };
+    return { pipeline: refreshed, execution, skipped: false };
   }
 
   async retryPipeline(

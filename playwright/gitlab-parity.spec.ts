@@ -290,6 +290,38 @@ test("gitlab project manager saves preferences and supports browse, manual, and 
   await expect(manager.getByText("whsec_screenshot-token")).toBeVisible();
 });
 
+test("gitlab pipelines filter and select only the displayed rows", async ({
+  page,
+}, info) => {
+  await page.goto("/en/gitlab/pipelines");
+  const main = page.getByRole("main");
+  await expect(
+    main.getByRole("button", { name: /Show jobs for #118/ }),
+  ).toBeVisible();
+  await main.getByRole("button", { name: "Status", exact: true }).click();
+  await page
+    .getByRole("menuitemcheckbox", { name: "Running", exact: true })
+    .click();
+  await page
+    .getByRole("menuitemcheckbox", { name: "Failed", exact: true })
+    .click();
+  await page.keyboard.press("Escape");
+  await main.getByRole("button", { name: "Edit", exact: true }).click();
+  await main
+    .getByRole("checkbox", { name: "Select all pipelines on this page" })
+    .click();
+  await expect(main.getByText("2 selected", { exact: true })).toBeVisible();
+  await expect(main.getByRole("button", { name: "Retry (1)" })).toBeEnabled();
+  await expect(main.getByRole("button", { name: "Cancel (1)" })).toBeEnabled();
+  await normalizeScreenshotValues(page);
+  await mkdir(`screenshots/${info.project.name}`, { recursive: true });
+  await page.screenshot({
+    animations: "disabled",
+    path: `screenshots/${info.project.name}/gitlab-pipelines-edit.png`,
+    fullPage: true,
+  });
+});
+
 test("gitlab pipeline expands stages and retry history", async ({
   page,
 }, info) => {

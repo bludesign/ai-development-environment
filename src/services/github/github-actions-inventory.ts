@@ -2,6 +2,7 @@ import "server-only";
 
 import { createHash, randomUUID } from "node:crypto";
 import { getPrismaClient } from "@/data/prisma-client";
+import { storedRunScope, type GitHubRunScope } from "./github-run-scope";
 import type { Prisma } from "@/generated/prisma/client";
 import {
   agentEventBus,
@@ -58,7 +59,16 @@ function activeWorkflow(run: { status: string; conclusion?: string | null }) {
   return ACTIVE_WORKFLOW_STATUSES.some((active) => active === status);
 }
 
+export type ActiveRunRow = {
+  id: string;
+  codebaseRepositoryId: string;
+  workflowRunId: string;
+  runAttempt: number;
+  activeScopeJson: string | null;
+};
+
 export type ActiveWorkflowObservation = {
+  scope?: GitHubRunScope;
   id: string;
   workflowId: string;
   runAttempt: number;
@@ -126,7 +136,22 @@ export class GitHubActionsInventory {
       },
       data: { countedActive: false },
     });
+    // Job-only events have no PR information. Preserve known associations for
+    // the same commit across these events and sparse workflow observations.
+    const previous = storedRunScope(latest?.activeScopeJson ?? null);
+    const scope =
+      run.scope && previous?.headSha === run.scope.headSha
+        ? {
+            ...run.scope,
+            headRepository: run.scope.headRepository ?? previous.headRepository,
+            headBranch: run.scope.headBranch ?? previous.headBranch,
+            requests: run.scope.requests.length
+              ? run.scope.requests
+              : previous.requests,
+          }
+        : run.scope;
     const membership = {
+      activeScopeJson: scope ? JSON.stringify(scope) : undefined,
       countedActive: active,
       activeStatus: status,
       activeUpdatedAt: run.updatedAt,
@@ -253,6 +278,7 @@ export class GitHubActionsInventory {
   async count(
     repositoryIds: string[],
     credentialKey: string,
+    countScoped?: (rows: ActiveRunRow[]) => Promise<number | null>,
   ): Promise<number | null> {
     if (!repositoryIds.length) return 0;
     const prisma = await getPrismaClient();
@@ -395,13 +421,25 @@ export class GitHubActionsInventory {
       });
       if (changed) this.publish();
     }
-    return prisma.gitHubWorkflowRunObservation.count({
-      where: {
-        codebaseRepositoryId: { in: repositoryIds },
-        countedActive: true,
-        activeStatus: { in: [...ACTIVE_WORKFLOW_STATUSES] },
-        ...(exclusions.length ? { NOT: exclusions } : {}),
-      },
-    });
+    const where = {
+      codebaseRepositoryId: { in: repositoryIds },
+      countedActive: true,
+      activeStatus: { in: [...ACTIVE_WORKFLOW_STATUSES] },
+      ...(exclusions.length ? { NOT: exclusions } : {}),
+    };
+    if (!countScoped)
+      return prisma.gitHubWorkflowRunObservation.count({ where });
+    return countScoped(
+      await prisma.gitHubWorkflowRunObservation.findMany({
+        where,
+        select: {
+          id: true,
+          codebaseRepositoryId: true,
+          workflowRunId: true,
+          runAttempt: true,
+          activeScopeJson: true,
+        },
+      }),
+    );
   }
 }

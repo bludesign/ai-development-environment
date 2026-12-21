@@ -16,6 +16,7 @@ import {
 } from "@/lib/control-plane-client";
 import type { GitLabJobView, GitLabPipelineView } from "@/services/gitlab";
 
+import { EditableGitLabPipelines } from "./editable-pipelines";
 import { GitLabPipelineJobs, GitLabPipelinesTable } from "./pipelines-table";
 
 vi.mock("@/lib/control-plane-client", () => ({
@@ -385,5 +386,152 @@ describe("GitLab pipeline details", () => {
         .getAttribute("data-disabled"),
     ).toBeNull();
     expect(request).not.toHaveBeenCalled();
+  });
+});
+
+describe("GitLab pipeline selection", () => {
+  const rows = Array.from({ length: 5 }, (_, index) => ({
+    ...pipeline,
+    id: String(index + 1),
+    iid: String(index + 1),
+    projectId: index === 1 ? "fork" : "main",
+  }));
+  function table(
+    pipelines: GitLabPipelineView[],
+    onChanged = vi.fn(async () => {}),
+  ) {
+    return (
+      <EditableGitLabPipelines
+        pipelines={pipelines}
+        onChanged={onChanged}
+        disabled={false}
+        pollIntervalSeconds={60}
+        perform={async (request) => {
+          await request();
+          await onChanged();
+        }}
+      />
+    );
+  }
+  function editAll() {
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    fireEvent.click(
+      screen.getByRole("checkbox", {
+        name: "Select all pipelines on this page",
+      }),
+    );
+  }
+
+  test("checks only selected rows and dispatches eligible actions once with each source project", async () => {
+    const onChanged = vi.fn(async () => {});
+    const writes: unknown[] = [];
+    request.mockImplementation(async (query, variables) => {
+      const { pipelineId } = variables as { pipelineId: string };
+      if (query.includes("GitLabPipelineEligibility"))
+        return {
+          gitlabPipeline: {
+            canRetry: Number(pipelineId) <= 3,
+            canCancel: Number(pipelineId) > 3,
+          },
+        } as never;
+      if (query.includes("GitLabBulkPipelineAction")) {
+        expect(query).toContain("skipIneligible: true");
+        writes.push(variables);
+        return {
+          runGitLabPipelineAction: {
+            skipped: pipelineId === "1",
+            execution:
+              pipelineId === "1"
+                ? null
+                : {
+                    status: pipelineId === "2" ? "PARTIAL" : "UNCERTAIN",
+                    message: "Check CI",
+                  },
+          },
+        } as never;
+      }
+      throw new Error("unexpected operation");
+    });
+    render(table(rows, onChanged));
+    expect(request).not.toHaveBeenCalled();
+    editAll();
+    const retry = await screen.findByRole("button", { name: "Retry (3)" });
+    expect(screen.getByRole("button", { name: "Cancel (2)" })).toBeDefined();
+    expect(screen.getByText("5 selected")).toBeDefined();
+    fireEvent.click(retry);
+    fireEvent.click(retry);
+    expect(
+      await screen.findByText("3 skipped · 1 partial · 1 uncertain"),
+    ).toBeDefined();
+    expect(writes).toEqual([
+      { projectId: "main", pipelineId: "1", action: "RETRY" },
+      { projectId: "fork", pipelineId: "2", action: "RETRY" },
+      { projectId: "main", pipelineId: "3", action: "RETRY" },
+    ]);
+    expect(onChanged).toHaveBeenCalledOnce();
+    expect(
+      screen
+        .getByRole("checkbox", { name: "Select all pipelines on this page" })
+        .getAttribute("aria-checked"),
+    ).toBe("false");
+  });
+
+  test("keeps checks in flight on a refresh, leaves new arrivals unselected and retires removed rows", async () => {
+    const response = Promise.withResolvers<unknown>();
+    request.mockImplementation(async () => (await response.promise) as never);
+    const view = render(table(rows));
+    editAll();
+    expect(request).toHaveBeenCalledTimes(3);
+    const arrival = { ...rows[0], projectId: "other" };
+    view.rerender(table([arrival, ...rows.map((row) => ({ ...row }))]));
+    expect(request).toHaveBeenCalledTimes(3);
+    const header = screen.getByRole("checkbox", {
+      name: "Select all pipelines on this page",
+    });
+    expect(header.getAttribute("aria-checked")).toBe("mixed");
+    await act(async () =>
+      response.resolve({
+        gitlabPipeline: { canRetry: false, canCancel: true },
+      }),
+    );
+    expect(request).toHaveBeenCalledTimes(5);
+    expect(screen.getByRole("button", { name: "Cancel (5)" })).toBeDefined();
+    expect(
+      (screen.getByRole("button", { name: "Retry (0)" }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+    view.rerender(table([arrival, ...rows.slice(1)]));
+    view.rerender(table([arrival, ...rows]));
+    expect(screen.getByRole("button", { name: "Cancel (4)" })).toBeDefined();
+    fireEvent.click(screen.getByRole("button", { name: "Done" }));
+    expect(screen.queryByRole("checkbox")).toBeNull();
+  });
+
+  test("continues a cancellation after failures and never retries a lost response", async () => {
+    request.mockImplementation(async (query, variables) => {
+      if (query.includes("GitLabPipelineEligibility"))
+        return {
+          gitlabPipeline: { canRetry: false, canCancel: true },
+        } as never;
+      const { pipelineId, action } = variables as {
+        pipelineId: string;
+        action: string;
+      };
+      expect(action).toBe("CANCEL");
+      if (pipelineId === "1") throw new Error("Forbidden");
+      if (pipelineId === "2") throw new TypeError("Failed to fetch");
+      return {
+        runGitLabPipelineAction: { skipped: false, execution: null },
+      } as never;
+    });
+    render(table(rows));
+    editAll();
+    fireEvent.click(await screen.findByRole("button", { name: "Cancel (5)" }));
+    await screen.findByText("3 accepted · 1 failed · 1 uncertain");
+    expect(
+      request.mock.calls.filter(([query]) =>
+        query.includes("GitLabBulkPipelineAction"),
+      ),
+    ).toHaveLength(5);
   });
 });

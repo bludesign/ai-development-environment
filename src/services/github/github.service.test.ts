@@ -11,6 +11,8 @@ import {
 
 import { GITHUB_REST_OPERATIONS } from "./github-rest-operations";
 import {
+  type ActiveRunRow,
+  type ActiveWorkflowObservation,
   githubCredentialKey,
   githubWebhookCoverageKey,
 } from "./github-actions-inventory";
@@ -46,6 +48,7 @@ const inventory = vi.hoisted(() => ({
     }
   >(),
   counts: new Map<string, number>(),
+  rows: new Map<string, ActiveRunRow[]>(),
   observe: vi.fn(async () => undefined),
 }));
 vi.mock("./github-actions-inventory", async (original) => ({
@@ -55,18 +58,39 @@ vi.mock("./github-actions-inventory", async (original) => ({
     async state(id: string) {
       return inventory.states.get(id) ?? null;
     }
-    async reconcile(id: string, key: string, runs: unknown[], startedAt: Date) {
+    async reconcile(
+      id: string,
+      key: string,
+      runs: ActiveWorkflowObservation[],
+      startedAt: Date,
+    ) {
       inventory.states.set(id, {
         activeCredentialKey: key,
         activeReconciledAt: startedAt,
       });
       inventory.counts.set(id, runs.length);
+      inventory.rows.set(
+        id,
+        runs.map((run) => ({
+          id: run.id,
+          codebaseRepositoryId: id,
+          workflowRunId: run.id,
+          runAttempt: run.runAttempt,
+          activeScopeJson: run.scope ? JSON.stringify(run.scope) : null,
+        })),
+      );
     }
-    async count(ids: string[], key: string) {
+    async count(
+      ids: string[],
+      key: string,
+      scoped?: (rows: ActiveRunRow[]) => Promise<number | null>,
+    ) {
       return ids.every(
         (id) => inventory.states.get(id)?.activeCredentialKey === key,
       )
-        ? ids.reduce((sum, id) => sum + (inventory.counts.get(id) ?? 0), 0)
+        ? scoped
+          ? scoped(ids.flatMap((id) => inventory.rows.get(id) ?? []))
+          : ids.reduce((sum, id) => sum + (inventory.counts.get(id) ?? 0), 0)
         : null;
     }
   },
@@ -164,6 +188,7 @@ const state = vi.hoisted(() => ({
     };
   } | null,
   codebaseRepositoryOrigins: [] as string[],
+  checkedOut: new Map<string, string[]>(),
   codebaseRepositories: [
     {
       id: "codebase-repository-1",
@@ -506,6 +531,22 @@ vi.mock("@/data/prisma-client", () => ({
             (repository) => repository.githubId === where.githubId,
           ) ?? null,
       },
+      codebase: {
+        findMany: async ({
+          where,
+        }: {
+          where: { repository: { canonicalOrigin: string } };
+        }) => [
+          {
+            defaultBranch: "main",
+            branch: "main",
+            worktrees: (
+              state.checkedOut.get(where.repository.canonicalOrigin) ?? []
+            ).map((branch) => ({ branch })),
+            repository: { defaultBranchPatternsJson: '["release/*"]' },
+          },
+        ],
+      },
       codebaseRepository: {
         findMany: async () => state.codebaseRepositories,
         findUnique: async ({ where }: { where: { id: string } }) =>
@@ -841,6 +882,8 @@ beforeEach(() => {
   mergeLocks.reserve.mockClear();
   inventory.states.clear();
   inventory.counts.clear();
+  inventory.rows.clear();
+  state.checkedOut.clear();
   inventory.observe.mockClear();
   state.restRateLimit = null;
   clearGitHubRestRateLimitPause("PAT");
@@ -1004,6 +1047,299 @@ afterEach(() => {
 });
 
 describe("GitHub service", () => {
+  test("counts and lists authored requests, eligible checkouts and all active runs independently", async () => {
+    state.checkedOut.set("github.com/acme/widgets", [
+      "feature",
+      "protected",
+      "main",
+    ]);
+    const run = (
+      id: number,
+      branch: string,
+      pullRequests: number[] = [88],
+    ) => ({
+      ...rawActionsWorkflowRun(id, "acme/widgets", "2026-07-21T12:00:00Z", {
+        branch,
+        pullRequests,
+        status: "in_progress",
+        event: "push",
+      }),
+      conclusion: null,
+    });
+    const runs = [
+      run(4, "main", []),
+      run(3, "feature"),
+      run(2, "protected"),
+      { ...run(1, "feature"), head_repository: { full_name: "fork/widgets" } },
+    ];
+    state.worktrees = [
+      {
+        id: "local-widgets",
+        branch: "feature",
+        updatedAt: new Date("2026-07-14T00:00:00.000Z"),
+        codebase: { repositoryId: "codebase-repository-1" },
+      },
+    ];
+    let protectedFeature = false;
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.includes("/actions/runs")) {
+        const status = new URL(url).searchParams.get("status");
+        const rows = status && status !== "in_progress" ? [] : runs;
+        return response({ total_count: rows.length, workflow_runs: rows });
+      }
+      if (url.includes("/commits/sha-4/pulls"))
+        return response([
+          { number: 42, state: "closed", merged_at: "2026-07-21" },
+        ]);
+      if (url.endsWith("/acme/widgets"))
+        return response({ default_branch: "main" });
+      if (url.endsWith("/branches/protected"))
+        return response({ protected: true });
+      if (url.endsWith("/branches/feature"))
+        return response({ protected: protectedFeature });
+      const { variables } = JSON.parse(String(init?.body));
+      const data: Record<string, unknown> = {};
+      for (let i = 0; variables[`number${i}`]; i++) {
+        const mine =
+          variables[`number${i}`] === 42 && state.apiToken === "secret-token";
+        data[`request${i}`] = {
+          pullRequest: {
+            viewerDidAuthor: mine,
+            author: { login: mine ? "me" : "other" },
+          },
+        };
+      }
+      return response({ data });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const service = new GitHubService();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now());
+    for (const [scope, ids] of [
+      ["MINE", ["4"]],
+      ["RELEVANT", ["4", "3"]],
+      ["ALL", ["4", "3", "2", "1"]],
+    ] as const) {
+      expect(await service.activeActionsCount(scope)).toBe(ids.length);
+      const reads = fetchMock.mock.calls.length;
+      expect(await service.cachedActiveActionsCount(scope)).toBe(ids.length);
+      expect(fetchMock).toHaveBeenCalledTimes(reads);
+      const page = await service.actionsWorkflowRuns(
+        null,
+        25,
+        null,
+        null,
+        null,
+        "ACTIONS_PAGE",
+        false,
+        false,
+        false,
+        scope,
+      );
+      expect(page.items.map((item) => item.id)).toEqual(ids);
+      expect(page.repositoryErrors).toEqual([]);
+      if (scope === "ALL") {
+        expect(page.items.find((item) => item.id === "3")?.worktreeId).toBe(
+          "local-widgets",
+        );
+        expect(
+          page.items.find((item) => item.id === "1")?.worktreeId,
+        ).toBeNull();
+      }
+    }
+    expect(
+      fetchMock.mock.calls.filter(([url]) => url.endsWith("/branches/feature")),
+    ).toHaveLength(1);
+    protectedFeature = true;
+    clock.mockReturnValue(Date.now() + 301_000);
+    expect(await service.cachedActiveActionsCount("RELEVANT")).toBeNull();
+    expect(await service.activeActionsCount("RELEVANT")).toBe(1);
+    state.apiToken = "new-account";
+    expect(await service.cachedActiveActionsCount("MINE")).toBeNull();
+    expect(await service.activeActionsCount("MINE")).toBe(0);
+  });
+
+  test("filters before latest grouping, checks PR base repos and binds continuations to scope", async () => {
+    state.codebaseRepositories.push({
+      id: "codebase-repository-2",
+      name: "platform",
+      canonicalOrigin: "github.com/acme/platform",
+      jiraBranchRegex: null,
+    });
+    const rows = Array.from({ length: 102 }, (_, i) => ({
+      ...rawActionsWorkflowRun(200 - i, "acme/widgets", "2026-07-21T12:00:00Z"),
+      head_repository: { full_name: "contributor/widgets" },
+      pull_requests: [
+        {
+          number: 17,
+          base: {
+            repo: {
+              full_name: i === 101 ? "upstream/widgets" : "acme/widgets",
+            },
+          },
+        },
+      ],
+    }));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (url.includes("/acme/platform/actions/runs"))
+          return response({
+            total_count: 1,
+            workflow_runs: [
+              rawActionsWorkflowRun(
+                300,
+                "acme/platform",
+                "2026-07-21T12:00:00Z",
+                { pullRequests: [71] },
+              ),
+            ],
+          });
+        if (url.includes("/actions/runs")) {
+          const start =
+            (Number(new URL(url).searchParams.get("page")) - 1) * 100;
+          return response({
+            total_count: rows.length,
+            workflow_runs: rows.slice(start, start + 100),
+          });
+        }
+        const { variables } = JSON.parse(String(init?.body));
+        const data: Record<string, unknown> = {};
+        for (let i = 0; variables[`number${i}`]; i++) {
+          data[`request${i}`] = {
+            pullRequest: {
+              viewerDidAuthor: variables[`owner${i}`] === "upstream",
+            },
+          };
+        }
+        return response({ data });
+      }),
+    );
+    const service = new GitHubService();
+    const read = (after: string | null, scope: "MINE" | "RELEVANT") =>
+      service.actionsWorkflowRuns(
+        null,
+        25,
+        after,
+        null,
+        null,
+        "ACTIONS_PAGE",
+        true,
+        false,
+        false,
+        scope,
+      );
+    const first = await read(null, "MINE");
+    expect(first).toMatchObject({ items: [], hasNextPage: true });
+    await expect(read(first.endCursor, "RELEVANT")).rejects.toThrow("cursor");
+    // The first scan checked 100 runs across both repositories. The next
+    // reaches the provider page boundary before the first matching PR.
+    const second = await read(first.endCursor, "MINE");
+    expect(second).toMatchObject({ items: [], hasNextPage: true });
+    const third = await read(second.endCursor, "MINE");
+    expect(third.items.map((r) => r.id)).toEqual(["99"]);
+    expect(third.items[0]?.pullRequests).toEqual([
+      { number: 17, url: "https://github.com/upstream/widgets/pull/17" },
+    ]);
+    expect(third.hasNextPage).toBe(false);
+  });
+
+  test("unknown PR ownership does not become a false zero, a match or an unfiltered count", async () => {
+    const run = {
+      ...rawActionsWorkflowRun(1, "acme/widgets", "2026-07-21T12:00:00Z", {
+        pullRequests: [42],
+        status: "queued",
+      }),
+      conclusion: null,
+    };
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.includes("/graphql"))
+        return response({ data: { request0: null } });
+      const status = new URL(url).searchParams.get("status");
+      const rows = !status || status === "queued" ? [run] : [];
+      return response({ total_count: rows.length, workflow_runs: rows });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const service = new GitHubService();
+    await expect(service.activeActionsCount("MINE")).rejects.toThrow(
+      "inventory",
+    );
+    const reads = fetchMock.mock.calls.length;
+    expect(await service.cachedActiveActionsCount("MINE")).toBeNull();
+    expect(await service.cachedActiveActionsCount("ALL")).toBe(1);
+    expect(fetchMock).toHaveBeenCalledTimes(reads);
+    const page = await service.actionsWorkflowRuns(
+      null,
+      25,
+      null,
+      null,
+      null,
+      "ACTIONS_PAGE",
+      true,
+      false,
+      false,
+      "MINE",
+    );
+    expect(page.items).toEqual([]);
+    expect(page.repositoryErrors).toHaveLength(1);
+  });
+
+  test("hydrates legacy inventory rows on a provider refresh and uses the linked PR's fork for checkout", async () => {
+    const repository = "codebase-repository-1";
+    inventory.states.set(repository, {
+      activeCredentialKey: githubCredentialKey(state.apiToken!),
+      activeReconciledAt: new Date(),
+    });
+    inventory.rows.set(repository, [
+      {
+        id: "legacy",
+        codebaseRepositoryId: repository,
+        workflowRunId: "17",
+        runAttempt: 1,
+        activeScopeJson: null,
+      },
+    ]);
+    state.checkedOut.set("github.com/fork/widgets", ["feature/APP-42"]);
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.endsWith("/acme/widgets/actions/runs/17"))
+        return response({
+          ...rawActionsWorkflowRun(17, "acme/widgets", "2026-07-21T12:00:00Z"),
+          status: "queued",
+          conclusion: null,
+          pull_requests: [
+            {
+              number: 9,
+              head: {
+                repo: { url: "https://api.github.com/repos/Fork/widgets" },
+              },
+            },
+          ],
+        });
+      if (url.endsWith("/fork/widgets"))
+        return response({ default_branch: "main" });
+      if (url.endsWith("/fork/widgets/branches/feature%2FAPP-42"))
+        return response({ protected: false });
+      throw new Error(`Unexpected GitHub request ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const service = new GitHubService();
+    expect(await service.cachedActiveActionsCount("RELEVANT")).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(await service.activeActionsCount("RELEVANT")).toBe(1);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(inventory.observe).toHaveBeenCalledWith(
+      repository,
+      [
+        expect.objectContaining({
+          scope: expect.objectContaining({
+            headRepository: "Fork/widgets",
+            requests: [{ repository: "acme/widgets", number: 9 }],
+          }),
+        }),
+      ],
+      "REST",
+    );
+  });
+
   test("reuses reconciled sidebar counts for five minutes independently of page cache clearing", async () => {
     const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now());
     const fetchMock = vi.fn(async (url: string) =>
@@ -1380,7 +1716,7 @@ describe("GitHub service", () => {
         /^\/repos\/acme\/(widgets|api)\/actions\/runs$/,
       );
       expect(request.searchParams.get("per_page")).toBe("100");
-      expect(request.searchParams.get("exclude_pull_requests")).toBe("true");
+      expect(request.searchParams.has("exclude_pull_requests")).toBe(false);
       const status = request.searchParams.get("status")!;
       expect(totals).toHaveProperty(status);
       const page = Number(request.searchParams.get("page"));
@@ -1798,12 +2134,15 @@ describe("GitHub service", () => {
         return response({
           total_count: 2,
           workflow_runs: [
-            rawActionsWorkflowRun(
-              1,
-              "acme/widgets",
-              "2026-07-16T12:00:00.000Z",
-              { displayTitle: "Build branch", pullRequests: [17] },
-            ),
+            {
+              ...rawActionsWorkflowRun(
+                1,
+                "acme/widgets",
+                "2026-07-16T12:00:00.000Z",
+                { displayTitle: "Build branch", pullRequests: [17] },
+              ),
+              head_repository: { full_name: "acme/widgets" },
+            },
             rawActionsWorkflowRun(
               3,
               "acme/widgets",

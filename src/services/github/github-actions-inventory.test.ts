@@ -64,6 +64,12 @@ beforeEach(async () => {
     .split(";")
     .filter((statement) => statement.trim()))
     await prisma.$executeRawUnsafe(statement);
+  await prisma.$executeRawUnsafe(
+    await readFile(
+      "prisma/migrations/20261221180100_github_active_scope/migration.sql",
+      "utf8",
+    ),
+  );
   getPrismaClient.mockResolvedValue(prisma);
   inventory = new GitHubActionsInventory();
 });
@@ -387,4 +393,51 @@ test("terminal repair does not overwrite progress received while canonical recor
   );
   expect(await inventory.count(["repo"], "credential")).toBe(1);
   expect(await inventory.count(["repo"], "credential")).toBe(1);
+});
+
+test("preserves fork and authored request metadata across sparse and older observations", async () => {
+  const scope = {
+    headRepository: "fork/widgets",
+    headSha: "abcd",
+    headBranch: "feature",
+    requests: [{ repository: "org/widgets", number: 42 }],
+  };
+  await inventory.reconcile(
+    "repo",
+    "credential",
+    [{ ...run(), scope }],
+    new Date(),
+  );
+  await inventory.observe(
+    "repo",
+    [run("in_progress", 1, "2026-10-29T12:01:00Z")],
+    "WEBHOOK",
+  );
+  await inventory.observe(
+    "repo",
+    [
+      {
+        ...run("in_progress", 1, "2026-10-29T12:02:00Z"),
+        scope: { ...scope, headRepository: null, requests: [] },
+      },
+    ],
+    "POLL",
+  );
+  await inventory.observe(
+    "repo",
+    [{ ...run(), scope: { ...scope, headRepository: "wrong/widgets" } }],
+    "WEBHOOK",
+  );
+  const check = vi.fn(async () => 1);
+  expect(await inventory.count(["repo"], "credential", check)).toBe(1);
+  expect(check).toHaveBeenCalledWith([
+    expect.objectContaining({ activeScopeJson: JSON.stringify(scope) }),
+  ]);
+  await inventory.observe(
+    "repo",
+    [run("completed", 1, "2026-10-29T12:03:00Z")],
+    "WEBHOOK",
+  );
+  expect(await inventory.count(["repo"], "credential", check)).toBe(0);
+  expect(check).toHaveBeenCalledOnce();
 });

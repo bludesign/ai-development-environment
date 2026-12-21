@@ -2424,6 +2424,8 @@ model ActionCenterSettings {
   showReviewRequestsInSidebar               Boolean  @default(true)
   confirmClearAllNotifications              Boolean  @default(true)
   showIntegrationCountsInSidebar            Boolean  @default(true)
+  showAllPipelines                          Boolean  @default(false)
+  includeCheckedOutBranches                 Boolean  @default(false)
   showWorktreeCountsInSidebar               Boolean  @default(true)
   showDirtyWorktreesInActionCenter          Boolean  @default(false)
   showDirtyWorktreesInSidebar               Boolean  @default(true)
@@ -3526,6 +3528,7 @@ model GitHubWorkflowRunObservation {
   activeStatus           String?
   activeUpdatedAt        DateTime?
   activeObservedAt       DateTime?
+  activeScopeJson        String?
   codebaseRepository     CodebaseRepository @relation(fields: [codebaseRepositoryId], references: [id], onDelete: Cascade)
 
   @@unique([codebaseRepositoryId, workflowRunId, runAttempt])

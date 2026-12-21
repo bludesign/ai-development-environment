@@ -321,6 +321,7 @@ export const createGitLabResolvers = (
             perPage?: number;
             ref?: string | null;
             status?: GitLabPipelineStatus | null;
+            statuses?: GitLabPipelineStatus[] | null;
             source?: string | null;
           },
           context: GraphQLContext,
@@ -460,6 +461,7 @@ export const createGitLabResolvers = (
             pipelineId: string;
             action: ExternalAction;
             jobId?: string | null;
+            skipIneligible?: boolean | null;
           },
           context: GraphQLContext,
         ) =>
@@ -470,6 +472,8 @@ export const createGitLabResolvers = (
               args.action,
               "MANUAL",
               args.jobId ?? undefined,
+              undefined,
+              args.skipIneligible ?? false,
             ),
           ),
         submitGitLabMergeRequestMerge: (

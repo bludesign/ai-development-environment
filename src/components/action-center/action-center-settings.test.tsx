@@ -13,6 +13,8 @@ const settings = {
   showReviewRequestsInSidebar: true,
   confirmClearAllNotifications: true,
   showIntegrationCountsInSidebar: true,
+  showAllPipelines: false,
+  includeCheckedOutBranches: false,
   showWorktreeCountsInSidebar: true,
   showDirtyWorktreesInActionCenter: false,
   showDirtyWorktreesInSidebar: true,
@@ -105,3 +107,38 @@ test.each([
     );
   },
 );
+
+test("all pipelines overrides and preserves the checkout preference even when counters are hidden", async () => {
+  request.mockResolvedValue({ actionCenterSettings: settings } as never);
+  render(<ActionCenterSettingsCard />);
+  const all = screen.getByRole("checkbox", { name: "Show all pipelines" });
+  const checkouts = screen.getByRole("checkbox", {
+    name: "Include checked-out branches",
+  });
+  await waitFor(() => expect(all.hasAttribute("disabled")).toBe(false));
+  expect(all.getAttribute("aria-checked")).toBe("false");
+  expect(checkouts.getAttribute("aria-checked")).toBe("false");
+  fireEvent.click(screen.getByRole("checkbox", { name: /Show pull\/merge/ }));
+  fireEvent.click(checkouts);
+  fireEvent.click(all);
+  expect(checkouts.hasAttribute("disabled")).toBe(true);
+  expect(checkouts.getAttribute("aria-checked")).toBe("true");
+  fireEvent.click(screen.getByRole("button", { name: "Save settings" }));
+  await waitFor(() =>
+    expect(request).toHaveBeenCalledWith(
+      expect.stringContaining("showAllPipelines includeCheckedOutBranches"),
+      {
+        input: {
+          ...settings,
+          showIntegrationCountsInSidebar: false,
+          showAllPipelines: true,
+          includeCheckedOutBranches: true,
+        },
+      },
+    ),
+  );
+  await waitFor(() => expect(all.hasAttribute("disabled")).toBe(false));
+  fireEvent.click(all);
+  expect(checkouts.hasAttribute("disabled")).toBe(false);
+  expect(checkouts.getAttribute("aria-checked")).toBe("true");
+});

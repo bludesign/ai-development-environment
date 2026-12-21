@@ -1,10 +1,11 @@
 "use client";
 
+import { subscribeIntegrationConfiguration } from "@/lib/integration-configuration";
 import {
-  GITHUB_CONFIGURATION_QUERY,
-  readIntegrationConfiguration,
-  subscribeIntegrationConfiguration,
-} from "@/lib/integration-configuration";
+  pipelineScope,
+  type PipelineScope,
+  type PipelineScopeSettings,
+} from "@/lib/pipeline-scope";
 
 import {
   ChevronDown,
@@ -61,6 +62,13 @@ import {
   SearchableSelect,
   type SearchableSelectOption,
 } from "@/components/common/searchable-select";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
 import {
   Table,
@@ -120,12 +128,50 @@ function replaceIssueParam(issueKey: string | null) {
   );
 }
 
-function replaceFilterParams(
-  repositoryId: string,
-  branch: string,
-  pipeline: string,
-  latestOnly: boolean,
-) {
+type ActionsFilters = {
+  repositoryId: string;
+  branch: string;
+  pipeline: string;
+  latestOnly: boolean;
+  scope: PipelineScope;
+};
+
+function readFilters(
+  params: Pick<URLSearchParams, "get">,
+  saved: PipelineScope,
+): ActionsFilters {
+  const repositoryId = params.get("repository")?.trim() || ALL_REPOSITORIES;
+  const branch =
+    repositoryId === ALL_REPOSITORIES ? "" : params.get("branch")?.trim() || "";
+  const pipeline =
+    repositoryId === ALL_REPOSITORIES
+      ? ALL_PIPELINES
+      : params.get("pipeline")?.trim() || ALL_PIPELINES;
+  const scope = params.get("scope");
+  // Older notification, worktree and search links name a specific workflow or
+  // branch without a scope. Keep that target reachable even for other authors.
+  const targeted = branch !== "" || pipeline !== ALL_PIPELINES;
+  return {
+    repositoryId,
+    branch,
+    pipeline,
+    scope:
+      scope === "MINE" || scope === "RELEVANT" || scope === "ALL"
+        ? scope
+        : targeted
+          ? "ALL"
+          : saved,
+    latestOnly: params.get("latest") !== "false",
+  };
+}
+
+function replaceFilterParams({
+  repositoryId,
+  branch,
+  pipeline,
+  latestOnly,
+  scope,
+}: ActionsFilters) {
   const params = new URLSearchParams(window.location.search);
   if (repositoryId === ALL_REPOSITORIES) {
     params.delete("repository");
@@ -141,6 +187,7 @@ function replaceFilterParams(
       params.delete("pipeline");
     }
   }
+  params.set("scope", scope);
   if (latestOnly) params.delete("latest");
   else params.set("latest", "false");
   const query = params.toString();
@@ -174,13 +221,21 @@ export function ActionsPage() {
   const t = useTranslations("actionsPage");
   const searchParams = useSearchParams();
   const issueKey = searchParams.get("issue");
-  const initialFiltersRef = useRef({
-    repositoryId: searchParams.get("repository")?.trim() || ALL_REPOSITORIES,
-    branch: searchParams.get("branch")?.trim() || "",
-    pipeline: searchParams.get("pipeline")?.trim() || ALL_PIPELINES,
-    latestOnly: searchParams.get("latest") !== "false",
-  });
-  const [settings, setSettings] = useState<GitHubSettingsView | null>(null);
+  const [settings, setSettings] = useState<Pick<
+    GitHubSettingsView,
+    "tokenConfigured"
+  > | null>(null);
+  const savedScope = useRef<PipelineScope>("MINE");
+  const [filters, setFilters] = useState(() =>
+    readFilters(searchParams, "MINE"),
+  );
+  const {
+    repositoryId: selectedRepositoryId,
+    branch: selectedBranch,
+    pipeline: selectedPipeline,
+    latestOnly,
+    scope,
+  } = filters;
   const [configurationLoading, setConfigurationLoading] = useState(true);
   const [runs, setRuns] = useState<GitHubActionsWorkflowRunView[]>([]);
   const [repositories, setRepositories] = useState<
@@ -189,33 +244,13 @@ export function ActionsPage() {
   const [repositoryErrors, setRepositoryErrors] = useState<
     GitHubActionsRepositoryErrorView[]
   >([]);
-  const [selectedRepositoryId, setSelectedRepositoryId] = useState(
-    initialFiltersRef.current.repositoryId,
-  );
-  const [selectedBranch, setSelectedBranch] = useState(
-    initialFiltersRef.current.repositoryId === ALL_REPOSITORIES
-      ? ""
-      : initialFiltersRef.current.branch,
-  );
-  const [branchInput, setBranchInput] = useState(
-    initialFiltersRef.current.repositoryId === ALL_REPOSITORIES
-      ? ""
-      : initialFiltersRef.current.branch,
-  );
-  const [selectedPipeline, setSelectedPipeline] = useState(
-    initialFiltersRef.current.repositoryId === ALL_REPOSITORIES
-      ? ALL_PIPELINES
-      : initialFiltersRef.current.pipeline,
-  );
-  const [latestOnly, setLatestOnly] = useState(
-    initialFiltersRef.current.latestOnly,
-  );
+  const [branchInput, setBranchInput] = useState(selectedBranch);
   const [knownPipelines, setKnownPipelines] = useState<Record<string, string>>(
     {},
   );
   const [endCursor, setEndCursor] = useState<string | null>(null);
   const [hasNextPage, setHasNextPage] = useState(false);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const [paginationError, setPaginationError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -223,13 +258,14 @@ export function ActionsPage() {
   const [jobStates, setJobStates] = useState<Record<string, JobState>>({});
   const requestGenerationRef = useRef(0);
   const appendInFlightGenerationRef = useRef<number | null>(null);
+  const advanceGeneration = useCallback(
+    () => ++requestGenerationRef.current,
+    [],
+  );
 
   const loadRuns = useCallback(
     async (
-      repositoryId: string,
-      branch: string,
-      pipeline: string,
-      latestOnlyFilter: boolean,
+      { repositoryId, branch, pipeline, latestOnly, scope }: ActionsFilters,
       options: {
         append: boolean;
         cursor?: string | null;
@@ -240,7 +276,7 @@ export function ActionsPage() {
     ) => {
       const generation = options.append
         ? requestGenerationRef.current
-        : ++requestGenerationRef.current;
+        : advanceGeneration();
       if (options.append) {
         if (
           !options.cursor ||
@@ -272,6 +308,7 @@ export function ActionsPage() {
             $branch: String
             $workflowId: ID
             $latestOnly: Boolean!
+            $scope: GitHubActionsScope!
             $forceRefresh: Boolean!
             $first: Int!
             $after: String
@@ -282,6 +319,7 @@ export function ActionsPage() {
               branch: $branch
               workflowId: $workflowId
               latestOnly: $latestOnly
+              scope: $scope
               forceRefresh: $forceRefresh
               first: $first
               after: $after
@@ -302,7 +340,8 @@ export function ActionsPage() {
               repositoryId === ALL_REPOSITORIES || pipeline === ALL_PIPELINES
                 ? null
                 : pipeline,
-            latestOnly: latestOnlyFilter,
+            latestOnly,
+            scope,
             forceRefresh: options.forceRefresh ?? false,
             first: 25,
             after: options.cursor ?? null,
@@ -334,7 +373,16 @@ export function ActionsPage() {
             : page.items,
         );
         setRepositories(page.repositories);
-        setRepositoryErrors(page.repositoryErrors);
+        setRepositoryErrors((current) => {
+          if (!options.append) return page.repositoryErrors;
+          // A later page cannot fill the gaps left by a failed repository.
+          const errors = new Map(
+            current.map((error) => [error.codebaseRepositoryId, error]),
+          );
+          for (const error of page.repositoryErrors)
+            errors.set(error.codebaseRepositoryId, error);
+          return [...errors.values()];
+        });
         setEndCursor(page.endCursor);
         setHasNextPage(page.hasNextPage);
         setError(null);
@@ -355,23 +403,52 @@ export function ActionsPage() {
         }
       }
     },
-    [],
+    [advanceGeneration],
   );
 
-  const currentFiltersRef = useRef({
-    repositoryId: selectedRepositoryId,
-    branch: selectedBranch,
-    pipeline: selectedPipeline,
-    latestOnly,
-  });
+  const search = searchParams.toString();
   useEffect(() => {
-    currentFiltersRef.current = {
-      repositoryId: selectedRepositoryId,
-      branch: selectedBranch,
-      pipeline: selectedPipeline,
-      latestOnly,
+    const restore = () => {
+      const next = readFilters(
+        new URLSearchParams(window.location.search),
+        savedScope.current,
+      );
+      if (
+        next.repositoryId === selectedRepositoryId &&
+        next.branch === selectedBranch &&
+        next.pipeline === selectedPipeline &&
+        next.latestOnly === latestOnly &&
+        next.scope === scope
+      )
+        return;
+      setBranchInput(next.branch);
+      setKnownPipelines({});
+      setFilters(next);
     };
-  }, [latestOnly, selectedRepositoryId, selectedBranch, selectedPipeline]);
+    const timeout = window.setTimeout(restore, 0);
+    window.addEventListener("popstate", restore);
+    return () => {
+      window.clearTimeout(timeout);
+      window.removeEventListener("popstate", restore);
+    };
+  }, [
+    search,
+    latestOnly,
+    selectedRepositoryId,
+    selectedBranch,
+    selectedPipeline,
+    scope,
+  ]);
+
+  useEffect(() => {
+    if (!settings?.tokenConfigured) return;
+    const timeout = window.setTimeout(() => void loadRuns(filters), 0);
+    return () => {
+      window.clearTimeout(timeout);
+      advanceGeneration();
+    };
+  }, [advanceGeneration, filters, loadRuns, settings?.tokenConfigured]);
+
   useEffect(() => {
     let controller: AbortController | null = null;
     let initialLoaded = false;
@@ -381,26 +458,31 @@ export function ActionsPage() {
       const owner = new AbortController();
       controller = owner;
       try {
-        const data = await readIntegrationConfiguration<{
-          githubSettings: GitHubSettingsView;
-        }>("github", GITHUB_CONFIGURATION_QUERY, { signal: owner.signal });
+        const data = await controlPlaneRequest<{
+          githubSettings: Pick<GitHubSettingsView, "tokenConfigured">;
+          actionCenterSettings: PipelineScopeSettings;
+        }>(
+          `query GitHubPageConfiguration {
+          githubSettings { tokenConfigured }
+          actionCenterSettings { showAllPipelines includeCheckedOutBranches }
+        }`,
+          undefined,
+          { signal: owner.signal },
+        );
         if (owner.signal.aborted) return;
-        setSettings(data.githubSettings);
-        setError(null);
-        const shouldLoad =
-          data.githubSettings.tokenConfigured &&
-          (!initialLoaded || !wasConfigured);
-        initialLoaded = true;
-        wasConfigured = data.githubSettings.tokenConfigured;
-        if (shouldLoad) {
-          const filters = currentFiltersRef.current;
-          await loadRuns(
-            filters.repositoryId,
-            filters.branch,
-            filters.pipeline,
-            filters.latestOnly,
+        if (!initialLoaded || !wasConfigured) {
+          savedScope.current = pipelineScope(data.actionCenterSettings);
+          setFilters(
+            readFilters(
+              new URLSearchParams(window.location.search),
+              savedScope.current,
+            ),
           );
         }
+        initialLoaded = true;
+        wasConfigured = data.githubSettings.tokenConfigured;
+        setSettings(data.githubSettings);
+        setError(null);
       } catch (value) {
         if (!owner.signal.aborted)
           setError(value instanceof Error ? value.message : String(value));
@@ -418,65 +500,30 @@ export function ActionsPage() {
       dispose();
       controller?.abort();
     };
-  }, [loadRuns]);
+  }, []);
+
+  const changeFilters = (patch: Partial<ActionsFilters>) => {
+    const next = { ...filters, ...patch };
+    replaceFilterParams(next);
+    setFilters(next);
+  };
 
   const selectRepository = (repositoryId: string) => {
-    setSelectedRepositoryId(repositoryId);
-    setSelectedBranch("");
     setBranchInput("");
-    setSelectedPipeline(ALL_PIPELINES);
     setKnownPipelines({});
-    replaceFilterParams(repositoryId, "", ALL_PIPELINES, latestOnly);
-    void loadRuns(repositoryId, "", ALL_PIPELINES, latestOnly);
+    changeFilters({ repositoryId, branch: "", pipeline: ALL_PIPELINES });
   };
 
   const applyBranchFilter = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const branch = branchInput.trim();
     setBranchInput(branch);
-    setSelectedBranch(branch);
-    replaceFilterParams(
-      selectedRepositoryId,
-      branch,
-      selectedPipeline,
-      latestOnly,
-    );
-    void loadRuns(selectedRepositoryId, branch, selectedPipeline, latestOnly);
+    changeFilters({ branch });
   };
 
   const clearBranchFilter = () => {
     setBranchInput("");
-    if (!selectedBranch) return;
-    setSelectedBranch("");
-    replaceFilterParams(selectedRepositoryId, "", selectedPipeline, latestOnly);
-    void loadRuns(selectedRepositoryId, "", selectedPipeline, latestOnly);
-  };
-
-  const selectPipeline = (pipeline: string) => {
-    setSelectedPipeline(pipeline);
-    replaceFilterParams(
-      selectedRepositoryId,
-      selectedBranch,
-      pipeline,
-      latestOnly,
-    );
-    void loadRuns(selectedRepositoryId, selectedBranch, pipeline, latestOnly);
-  };
-
-  const selectLatestOnly = (checked: boolean) => {
-    setLatestOnly(checked);
-    replaceFilterParams(
-      selectedRepositoryId,
-      selectedBranch,
-      selectedPipeline,
-      checked,
-    );
-    void loadRuns(
-      selectedRepositoryId,
-      selectedBranch,
-      selectedPipeline,
-      checked,
-    );
+    if (selectedBranch) changeFilters({ branch: "" });
   };
 
   const loadJobs = useCallback(async (run: GitHubActionsWorkflowRunView) => {
@@ -609,13 +656,7 @@ export function ActionsPage() {
         <Button
           disabled={!settings?.tokenConfigured || loading}
           onClick={() =>
-            void loadRuns(
-              selectedRepositoryId,
-              selectedBranch,
-              selectedPipeline,
-              latestOnly,
-              { append: false, forceRefresh: true },
-            )
+            void loadRuns(filters, { append: false, forceRefresh: true })
           }
           variant="outline"
         >
@@ -665,6 +706,24 @@ export function ActionsPage() {
                   value={selectedRepositoryId}
                 />
               </div>
+              <Select
+                value={scope}
+                onValueChange={(value) =>
+                  changeFilters({ scope: value as PipelineScope })
+                }
+              >
+                <SelectTrigger
+                  aria-label={t("runScope")}
+                  className="w-full sm:w-72"
+                >
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="MINE">{t("myPullRequests")}</SelectItem>
+                  <SelectItem value="RELEVANT">{t("relevantRuns")}</SelectItem>
+                  <SelectItem value="ALL">{t("allRuns")}</SelectItem>
+                </SelectContent>
+              </Select>
               {selectedRepositoryId !== ALL_REPOSITORIES && (
                 <>
                   <form
@@ -699,7 +758,7 @@ export function ActionsPage() {
                   <SearchableSelect
                     ariaLabel={t("pipelineFilter")}
                     emptyMessage={t("noPipelineMatches")}
-                    onValueChange={selectPipeline}
+                    onValueChange={(pipeline) => changeFilters({ pipeline })}
                     options={pipelineOptions}
                     placeholder={t("pipelineFilter")}
                     searchPlaceholder={t("searchPipelines")}
@@ -713,7 +772,7 @@ export function ActionsPage() {
                   checked={latestOnly}
                   id="latest-actions-only"
                   onCheckedChange={(checked) =>
-                    selectLatestOnly(Boolean(checked))
+                    changeFilters({ latestOnly: Boolean(checked) })
                   }
                 />
                 <Label htmlFor="latest-actions-only">{t("latestOnly")}</Label>
@@ -737,7 +796,10 @@ export function ActionsPage() {
               <Spinner />
               {t("loadingRuns")}
             </div>
-          ) : repositories.length === 0 ? (
+          ) : runs.length === 0 &&
+            (hasNextPage ||
+              repositoryErrors.length > 0 ||
+              error) ? null : repositories.length === 0 ? (
             <Empty className="border py-12">
               <EmptyHeader>
                 <EmptyTitle>{t("noCodebases")}</EmptyTitle>
@@ -746,7 +808,7 @@ export function ActionsPage() {
                 </EmptyDescription>
               </EmptyHeader>
             </Empty>
-          ) : runs.length === 0 && !hasNextPage ? (
+          ) : runs.length === 0 ? (
             <Empty className="border py-12">
               <EmptyHeader>
                 <EmptyTitle>{t("empty")}</EmptyTitle>
@@ -774,16 +836,10 @@ export function ActionsPage() {
                 <Button
                   disabled={loadingMore || !endCursor}
                   onClick={() =>
-                    void loadRuns(
-                      selectedRepositoryId,
-                      selectedBranch,
-                      selectedPipeline,
-                      latestOnly,
-                      {
-                        append: true,
-                        cursor: endCursor,
-                      },
-                    )
+                    void loadRuns(filters, {
+                      append: true,
+                      cursor: endCursor,
+                    })
                   }
                   size="sm"
                   variant="outline"
@@ -803,13 +859,7 @@ export function ActionsPage() {
                 variant="outline"
                 disabled={loadingMore || !endCursor}
                 onClick={() =>
-                  void loadRuns(
-                    selectedRepositoryId,
-                    selectedBranch,
-                    selectedPipeline,
-                    latestOnly,
-                    { append: true, cursor: endCursor },
-                  )
+                  void loadRuns(filters, { append: true, cursor: endCursor })
                 }
               >
                 {loadingMore ? <Spinner /> : <ChevronDown />}
@@ -1074,12 +1124,14 @@ function ActionsTable({
                           <div className="flex flex-wrap gap-1">
                             {run.pullRequests.map((pullRequest) => (
                               <PullRequestMenu
-                                key={pullRequest.number}
+                                key={pullRequest.url}
                                 label={`#${pullRequest.number}`}
                                 pullRequest={{
                                   ...pullRequest,
                                   repositoryNameWithOwner:
-                                    run.repositoryNameWithOwner,
+                                    /^https:\/\/github\.com\/([^/]+\/[^/]+)\/pull\//i.exec(
+                                      pullRequest.url,
+                                    )?.[1] ?? run.repositoryNameWithOwner,
                                 }}
                                 requestSource="ACTIONS_PAGE"
                               />

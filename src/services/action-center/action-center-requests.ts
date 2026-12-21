@@ -246,6 +246,8 @@ export const ACTION_CENTER_DEFAULTS = {
   showReviewRequestsInSidebar: true,
   confirmClearAllNotifications: true,
   showIntegrationCountsInSidebar: true,
+  showAllPipelines: false,
+  includeCheckedOutBranches: false,
   showWorktreeCountsInSidebar: true,
   showDirtyWorktreesInActionCenter: false,
   showDirtyWorktreesInSidebar: true,

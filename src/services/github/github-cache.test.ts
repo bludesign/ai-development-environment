@@ -351,6 +351,26 @@ describe("GitHubCache", () => {
     expect(JSON.parse(state.calls[0]!.variablesJson)).toEqual({ a: 1, b: 2 });
   });
 
+  test("isolates viewer-specific authorship entries for different credentials", async () => {
+    const cache = new GitHubCache();
+    const query = input("PAT", async () => ({
+      data: { value: 1 },
+      statusCode: 200,
+      pointCost: 7,
+      rateLimit: null,
+    }));
+    expect((await cache.query({ ...query, accountKey: "first" })).source).toBe(
+      "LIVE",
+    );
+    expect((await cache.query({ ...query, accountKey: "second" })).source).toBe(
+      "LIVE",
+    );
+    expect((await cache.query({ ...query, accountKey: "first" })).source).toBe(
+      "CACHE",
+    );
+    expect(state.entries).toHaveLength(2);
+  });
+
   test("coalesces concurrent misses and records the avoided exact cost", async () => {
     const cache = new GitHubCache();
     let release: (() => void) | undefined;

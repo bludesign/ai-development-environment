@@ -64,7 +64,7 @@ const run = {
   pullRequests: [
     {
       number: 17,
-      url: "https://github.com/acme/widgets/pull/17",
+      url: "https://github.com/upstream/widgets/pull/17",
       otherAuthorUsername: "mona",
     },
     {
@@ -421,6 +421,35 @@ describe("ActionsPage", () => {
     ).toHaveLength(1);
   });
 
+  test("keeps an earlier repository failure visible instead of declaring an incomplete history empty", async () => {
+    const base = requestMock.getMockImplementation()!;
+    const failure = {
+      codebaseRepositoryId: "repo",
+      nameWithOwner: "acme/widgets",
+      message: "Could not verify run ownership",
+    };
+    requestMock.mockImplementation(async (query, variables, options) =>
+      query.includes("query GitHubActionsWorkflowRuns")
+        ? ({
+            githubActionsWorkflowRuns: {
+              items: [],
+              repositories: [{ id: "repo", nameWithOwner: "acme/widgets" }],
+              repositoryErrors: variables?.after ? [] : [failure],
+              hasNextPage: !variables?.after,
+              endCursor: variables?.after ? null : "continuation",
+            },
+          } as never)
+        : base(query, variables, options),
+    );
+    render(<ActionsPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Load more" }));
+    await waitFor(() =>
+      expect(screen.queryByText(/Load(ing)? more/i)).toBeNull(),
+    );
+    expect(screen.getByText(failure.message)).toBeDefined();
+    expect(screen.queryByText("No workflow runs")).toBeNull();
+  });
+
   test("enables latest-only by default and reloads when it is disabled", async () => {
     render(<ActionsPage />);
 
@@ -444,7 +473,68 @@ describe("ActionsPage", () => {
         expect.objectContaining({ latestOnly: false }),
       ),
     );
-    expect(window.location.search).toBe("?latest=false");
+    expect(window.location.search).toBe("?scope=MINE&latest=false");
+  });
+
+  test("loads the saved checkout scope, allows page overrides and restores explicit browser navigation", async () => {
+    requestMock.mockResolvedValueOnce({
+      githubSettings: { tokenConfigured: true },
+      actionCenterSettings: {
+        includeCheckedOutBranches: true,
+        showAllPipelines: false,
+      },
+    } as never);
+    window.history.replaceState(null, "", "/github/actions?latest=false");
+    render(<ActionsPage />);
+    const scope = await screen.findByRole("combobox", { name: "Run scope" });
+    expect(scope.textContent).toContain(
+      "My pull requests and checked-out branches",
+    );
+    expect(requestMock).toHaveBeenCalledWith(
+      expect.stringContaining("scope: $scope"),
+      expect.objectContaining({
+        scope: "RELEVANT",
+        latestOnly: false,
+        after: null,
+      }),
+    );
+    fireEvent.keyDown(scope, { key: "Enter" });
+    fireEvent.click(
+      await screen.findByRole("option", { name: "All workflow runs" }),
+    );
+    await waitFor(() =>
+      expect(requestMock).toHaveBeenCalledWith(
+        expect.stringContaining("scope: $scope"),
+        expect.objectContaining({
+          scope: "ALL",
+          latestOnly: false,
+          after: null,
+        }),
+      ),
+    );
+    expect(window.location.search).toContain("scope=ALL");
+    window.history.pushState(
+      null,
+      "",
+      "/github/actions?scope=MINE&repository=codebase-repository-1&branch=feature",
+    );
+    fireEvent(window, new PopStateEvent("popstate"));
+    await waitFor(() =>
+      expect(requestMock).toHaveBeenCalledWith(
+        expect.stringContaining("scope: $scope"),
+        expect.objectContaining({
+          scope: "MINE",
+          latestOnly: true,
+          branch: "feature",
+          after: null,
+        }),
+      ),
+    );
+    expect(
+      requestMock.mock.calls.some(([query]) =>
+        query.includes("saveActionCenterSettings"),
+      ),
+    ).toBe(false);
   });
 
   test("loads an explicitly disabled latest-only filter from the URL", async () => {
@@ -482,12 +572,12 @@ describe("ActionsPage", () => {
       screen
         .getByRole("menuitem", { name: "Open in GitHub" })
         .getAttribute("href"),
-    ).toBe("https://github.com/acme/widgets/pull/17");
+    ).toBe("https://github.com/upstream/widgets/pull/17");
     expect(
       screen
         .getByRole("menuitem", { name: "Open details" })
         .getAttribute("href"),
-    ).toBe("/github/pull-requests/acme/widgets/17");
+    ).toBe("/github/pull-requests/upstream/widgets/17");
     fireEvent.click(screen.getByRole("menuitem", { name: "Merge" }));
     const mergeDialog = await screen.findByRole("dialog", {
       name: "Merge pull request",
@@ -574,7 +664,7 @@ describe("ActionsPage", () => {
       ),
     );
     expect(window.location.search).toBe(
-      "?repository=codebase-repository-1&branch=feature%2FAPP-42",
+      "?repository=codebase-repository-1&scope=MINE&branch=feature%2FAPP-42",
     );
 
     fireEvent.click(screen.getByRole("combobox", { name: "Pipeline" }));
@@ -591,7 +681,7 @@ describe("ActionsPage", () => {
       ),
     );
     expect(window.location.search).toBe(
-      "?repository=codebase-repository-1&branch=feature%2FAPP-42&pipeline=workflow-1",
+      "?repository=codebase-repository-1&scope=MINE&branch=feature%2FAPP-42&pipeline=workflow-1",
     );
 
     const filteredRow = await screen.findByRole("row", {
@@ -601,7 +691,7 @@ describe("ActionsPage", () => {
       within(filteredRow).getByRole("button", { name: "APP-42" }),
     );
     expect(window.location.search).toBe(
-      "?repository=codebase-repository-1&branch=feature%2FAPP-42&pipeline=workflow-1&issue=APP-42",
+      "?repository=codebase-repository-1&scope=MINE&branch=feature%2FAPP-42&pipeline=workflow-1&issue=APP-42",
     );
 
     fireEvent.click(screen.getByRole("checkbox", { name: "Latest only" }));
@@ -612,7 +702,7 @@ describe("ActionsPage", () => {
       ),
     );
     expect(window.location.search).toBe(
-      "?repository=codebase-repository-1&branch=feature%2FAPP-42&pipeline=workflow-1&issue=APP-42&latest=false",
+      "?repository=codebase-repository-1&scope=MINE&branch=feature%2FAPP-42&pipeline=workflow-1&issue=APP-42&latest=false",
     );
   });
 
@@ -633,6 +723,7 @@ describe("ActionsPage", () => {
           codebaseRepositoryId: "codebase-repository-1",
           branch: "feature/APP-42",
           workflowId: "workflow-1",
+          scope: "ALL",
         }),
       ),
     );

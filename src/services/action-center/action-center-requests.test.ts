@@ -157,6 +157,7 @@ describe("Action Center request discovery", () => {
       "prisma/migrations/20261030120000_action_center_sidebar_preferences/migration.sql",
       "prisma/migrations/20261212120000_action_center_dirty_worktrees/migration.sql",
       "prisma/migrations/20261217190000_action_center_worktrees_without_request/migration.sql",
+      "prisma/migrations/20261221180000_pipeline_scope_settings/migration.sql",
     ]) {
       const migration = await readFile(path, "utf8");
       for (const sql of migration.split(";").filter((sql) => sql.trim()))

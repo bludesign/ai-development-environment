@@ -22,6 +22,8 @@ export const GITHUB_REST_OPERATIONS = {
     updateWebhookConfigForApp: "apps.updateWebhookConfigForApp",
   },
   repos: {
+    get: "repos.get",
+    getBranch: "repos.getBranch",
     compareCommits: "repos.compareCommits",
     listPullRequestsAssociatedWithCommit:
       "repos.listPullRequestsAssociatedWithCommit",

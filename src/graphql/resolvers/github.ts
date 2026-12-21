@@ -1,6 +1,7 @@
 import { withIntegrationConfigurationEvents } from "@/services/integration-configuration-events";
 import type { GraphQLResolveInfo, SelectionSetNode } from "graphql";
 
+import type { PipelineScope } from "@/lib/pipeline-scope";
 import type { GraphQLContext } from "@/services/graphql-server/graphql-server.service";
 import type {
   GitHubAuditContext,
@@ -247,6 +248,7 @@ export const createGitHubResolvers = (
             branch,
             workflowId,
             latestOnly,
+            scope,
             forceRefresh,
             first,
             after,
@@ -256,6 +258,7 @@ export const createGitHubResolvers = (
             branch?: string | null;
             workflowId?: string | null;
             latestOnly?: boolean | null;
+            scope?: PipelineScope | null;
             forceRefresh?: boolean | null;
             first?: number | null;
             after?: string | null;
@@ -274,6 +277,7 @@ export const createGitHubResolvers = (
             latestOnly ?? false,
             forceRefresh ?? false,
             requestsField("otherAuthorUsername", info),
+            scope ?? "ALL",
           );
         },
         githubActionsWorkflowJobs: (

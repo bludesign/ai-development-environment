@@ -2,12 +2,19 @@ import "server-only";
 
 import { getPrismaClient } from "@/data/prisma-client";
 import {
+  pipelineScope,
+  type PipelineScope,
+  type PipelineScopeSettings,
+} from "@/lib/pipeline-scope";
+import {
   ACTION_CENTER_CHANGED_TOPIC,
   ACTION_CENTER_SETTINGS_CHANGED_TOPIC,
+  CODEBASE_CHANGED_TOPIC,
   GITHUB_ACTIONS_COUNT_CHANGED_TOPIC,
   GITHUB_PIPELINE_STATUS_CHANGED_TOPIC,
   INTEGRATION_CONFIGURATION_CHANGED_TOPIC,
   SIDEBAR_STATUS_CHANGED_TOPIC,
+  WORKTREE_CHANGED_TOPIC,
   agentEventBus,
 } from "@/services/agent-control";
 import {
@@ -28,8 +35,20 @@ type Snapshot = {
   key: string | null;
   configured: boolean;
   count: number | null;
+  // Keep the last total visible on failure, but never end a Live Activity on a stale zero.
+  confirmed: boolean;
   generation: number;
 };
+
+function emptySnapshot(): Snapshot {
+  return {
+    key: null,
+    configured: false,
+    count: null,
+    confirmed: false,
+    generation: 0,
+  };
+}
 
 export type SidebarIntegrationCounts = {
   pullRequests: number | null;
@@ -54,8 +73,8 @@ export const EMPTY_INTEGRATION_COUNTS: SidebarIntegrationCounts = {
 /** Provider scans run once per server, independently of the number of connected clients. */
 export class SidebarIntegrationsService {
   private readonly snapshots: Record<Provider, Snapshot> = {
-    github: { key: null, configured: false, count: null, generation: 0 },
-    gitlab: { key: null, configured: false, count: null, generation: 0 },
+    github: emptySnapshot(),
+    gitlab: emptySnapshot(),
   };
   private timer: ReturnType<typeof setTimeout> | undefined;
   private readonly streams: AsyncIterableIterator<unknown>[] = [];
@@ -63,6 +82,9 @@ export class SidebarIntegrationsService {
   private active = false;
   private enabled = true;
   private settingsRevision = 0;
+  private scope: PipelineScope = "MINE";
+  private immediateRefreshPending = false;
+  private cachedRead = 0;
   private readonly pending = new Set<Provider>();
   private readonly refreshDeadlines = new Map<Provider, number>();
   private lastStarted = -Infinity;
@@ -119,23 +141,32 @@ export class SidebarIntegrationsService {
     this.observe(GITLAB_PIPELINE_STATUS_CHANGED_TOPIC, () =>
       this.requestRefresh(false, ["gitlab"]),
     );
+    const refreshCheckouts = () => {
+      if (this.scope === "RELEVANT") this.requestRefresh();
+    };
+    this.observe(CODEBASE_CHANGED_TOPIC, refreshCheckouts);
+    this.observe(WORKTREE_CHANGED_TOPIC, refreshCheckouts);
     const refreshCachedActions = () => {
       if (!this.enabled && !this.demandRefreshes.has("github")) return;
       const generation = this.snapshots.github.generation;
+      const read = ++this.cachedRead;
       void this.github
-        .cachedActiveActionsCount()
+        .cachedActiveActionsCount(this.scope)
+        .catch(() => null)
         .then((count) => {
           if (
             !this.active ||
+            read !== this.cachedRead ||
             (!this.enabled && !this.demandRefreshes.has("github")) ||
             generation !== this.snapshots.github.generation
           )
             return;
-          if (count !== null && this.snapshots.github.configured)
-            this.snapshots.github.count = count;
+          if (this.snapshots.github.configured) {
+            this.snapshots.github.confirmed = count !== null;
+            if (count !== null) this.snapshots.github.count = count;
+          }
           this.publish();
-        })
-        .catch(() => undefined);
+        });
     };
     this.observe(GITHUB_ACTIONS_COUNT_CHANGED_TOPIC, refreshCachedActions);
     this.observe(GITHUB_PIPELINE_STATUS_CHANGED_TOPIC, refreshCachedActions);
@@ -143,14 +174,15 @@ export class SidebarIntegrationsService {
     this.observe(ACTION_CENTER_CHANGED_TOPIC, () => this.publish());
     this.observe(ACTION_CENTER_SETTINGS_CHANGED_TOPIC, (event) => {
       const { actionCenterSettingsChanged: settings } = event as {
-        actionCenterSettingsChanged: {
+        actionCenterSettingsChanged: PipelineScopeSettings & {
           showIntegrationCountsInSidebar: boolean;
         };
       };
       ++this.settingsRevision;
       const wasEnabled = this.enabled;
+      const changed = this.setScope(pipelineScope(settings));
       this.setEnabled(settings.showIntegrationCountsInSidebar);
-      if (!wasEnabled && this.enabled) this.requestRefresh(true);
+      if (changed || !wasEnabled) this.requestRefresh(true);
     });
     void this.refresh();
   }
@@ -161,6 +193,7 @@ export class SidebarIntegrationsService {
     this.timer = undefined;
     this.refreshDeadlines.clear();
     this.pending.clear();
+    this.immediateRefreshPending = false;
     for (const stream of this.streams.splice(0)) void stream.return?.();
     for (const snapshot of Object.values(this.snapshots)) ++snapshot.generation;
   }
@@ -184,11 +217,24 @@ export class SidebarIntegrationsService {
       this.timer = undefined;
       this.refreshDeadlines.clear();
       this.pending.clear();
+      this.immediateRefreshPending = false;
       for (const snapshot of Object.values(this.snapshots)) {
         ++snapshot.generation;
         snapshot.count = null;
       }
     }
+  }
+
+  private setScope(scope: PipelineScope): boolean {
+    if (this.scope === scope) return false;
+    this.scope = scope;
+    this.demandRefreshes.clear();
+    // A cached update, an on-demand request or an earlier scan may still be in flight.
+    for (const snapshot of Object.values(this.snapshots)) {
+      ++snapshot.generation;
+      snapshot.count = null;
+    }
+    return true;
   }
 
   private schedule(
@@ -225,6 +271,7 @@ export class SidebarIntegrationsService {
     if (!this.active || !this.enabled) return;
     if (this.running) {
       for (const provider of providers) this.pending.add(provider);
+      this.immediateRefreshPending ||= immediate;
       return;
     }
     this.schedule(
@@ -274,35 +321,44 @@ export class SidebarIntegrationsService {
       .run(POLL_ID, async () => {
         const revision = this.settingsRevision;
         const settings = await actionCenterSettings();
-        if (revision === this.settingsRevision)
+        if (revision === this.settingsRevision) {
+          this.setScope(pipelineScope(settings));
           this.setEnabled(settings.showIntegrationCountsInSidebar);
+        }
         if (!this.active || !this.enabled) return;
+        const scope = this.scope;
         const failures: string[] = [];
         // Each provider bounds its scan to four requests; sequential scans preserve that global limit.
         for (const provider of providers) {
-          if (!this.active || !this.enabled) return;
+          if (!this.active || !this.enabled || scope !== this.scope) return;
           const previous = this.snapshots[provider].count;
+          const wasConfirmed = this.snapshots[provider].confirmed;
           const beforeConfiguration = this.snapshots[provider].generation;
           try {
             const snapshot = await this.configuration(provider);
-            if (!this.active || !this.enabled) return;
+            if (!this.active || !this.enabled || scope !== this.scope) return;
             const generation = snapshot.generation;
             if (snapshot.configured) {
               const count =
                 provider === "github"
-                  ? await this.github.activeActionsCount()
-                  : await this.gitlab.activePipelinesCount();
+                  ? await this.github.activeActionsCount(scope)
+                  : await this.gitlab.activePipelinesCount(scope);
               if (!this.active || !this.enabled) return;
               if (generation !== snapshot.generation) continue;
+              if (provider === "github") ++this.cachedRead;
               snapshot.count = count;
+              snapshot.confirmed = true;
             }
           } catch (error) {
+            if (scope === this.scope)
+              this.snapshots[provider].confirmed = false;
             failures.push(
               `${provider}: ${error instanceof Error ? error.message : String(error)}`,
             );
           }
           if (
             previous !== this.snapshots[provider].count ||
+            wasConfirmed !== this.snapshots[provider].confirmed ||
             beforeConfiguration !== this.snapshots[provider].generation
           )
             this.publish();
@@ -322,9 +378,12 @@ export class SidebarIntegrationsService {
           const nextProviders = [...this.pending];
           this.pending.clear();
           this.schedule(
-            Math.max(0, this.lastStarted + EVENT_MS - Date.now()),
+            this.immediateRefreshPending
+              ? 0
+              : Math.max(0, this.lastStarted + EVENT_MS - Date.now()),
             nextProviders,
           );
+          this.immediateRefreshPending = false;
         }
       });
     return this.running;
@@ -337,7 +396,13 @@ export class SidebarIntegrationsService {
     includeHiddenActivity?: boolean;
     selectedActivityProviders?: { github: boolean; gitlab: boolean };
   } = {}): Promise<SidebarIntegrationCounts> {
+    const revision = this.settingsRevision;
     const settings = await actionCenterSettings();
+    if (
+      revision === this.settingsRevision &&
+      this.setScope(pipelineScope(settings))
+    )
+      this.requestRefresh(true);
     if (!settings.showIntegrationCountsInSidebar && !includeHiddenActivity)
       return EMPTY_INTEGRATION_COUNTS;
     const [githubConfiguration, gitlabConfiguration, prisma] =
@@ -376,10 +441,11 @@ export class SidebarIntegrationsService {
     const actions = github.configured ? github.count : null;
     const pipelines = gitlab.configured ? gitlab.count : null;
     const githubActiveRunsKnown =
-      githubConfiguration !== null && (!github.configured || actions !== null);
+      githubConfiguration !== null &&
+      (!github.configured || (github.confirmed && actions !== null));
     const gitlabActiveRunsKnown =
       gitlabConfiguration !== null &&
-      (!gitlab.configured || pipelines !== null);
+      (!gitlab.configured || (gitlab.confirmed && pipelines !== null));
     return {
       pullRequests: github.configured ? total("GITHUB") : null,
       actions,
@@ -411,11 +477,16 @@ export class SidebarIntegrationsService {
       try {
         const count =
           provider === "github"
-            ? await this.github.activeActionsCount()
-            : await this.gitlab.activePipelinesCount();
-        if (snapshot.generation === generation) snapshot.count = count;
+            ? await this.github.activeActionsCount(this.scope)
+            : await this.gitlab.activePipelinesCount(this.scope);
+        if (snapshot.generation === generation) {
+          if (provider === "github") ++this.cachedRead;
+          snapshot.count = count;
+          snapshot.confirmed = true;
+        }
       } catch {
         // Preserve this connection's last successful count; an unseen provider remains unknown.
+        if (snapshot.generation === generation) snapshot.confirmed = false;
       } finally {
         refresh.pending = undefined;
       }

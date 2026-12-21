@@ -296,6 +296,8 @@ export class ActionCenterService {
     showReviewRequestsInSidebar: boolean;
     confirmClearAllNotifications?: boolean | null;
     showIntegrationCountsInSidebar?: boolean | null;
+    showAllPipelines?: boolean | null;
+    includeCheckedOutBranches?: boolean | null;
     showWorktreeCountsInSidebar?: boolean | null;
     showDirtyWorktreesInActionCenter?: boolean | null;
     showDirtyWorktreesInSidebar?: boolean | null;
@@ -318,6 +320,8 @@ export class ActionCenterService {
         input.confirmClearAllNotifications ?? undefined,
       showIntegrationCountsInSidebar:
         input.showIntegrationCountsInSidebar ?? undefined,
+      showAllPipelines: input.showAllPipelines ?? undefined,
+      includeCheckedOutBranches: input.includeCheckedOutBranches ?? undefined,
       showWorktreeCountsInSidebar:
         input.showWorktreeCountsInSidebar ?? undefined,
       showDirtyWorktreesInActionCenter:

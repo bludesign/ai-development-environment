@@ -60,7 +60,7 @@ enum GitLabProjectScope {
 
 "The requests and checked-out branches whose pipelines are included."
 enum GitLabPipelineScope {
-  "The current user's merge requests and checked-out branches."
+  "Authored merge requests plus checked-out branches other than default or protected branches."
   RELEVANT
   "Only the current user's merge requests."
   MINE
@@ -1050,6 +1050,8 @@ extend type Query {
     ref: String
     "Filter by pipeline status."
     status: GitLabPipelineStatus
+    "Match any selected status. An empty list includes every status."
+    statuses: [GitLabPipelineStatus!]
     "Filter by trigger source."
     source: String
   ): GitLabPipelinePage!
@@ -1579,6 +1581,8 @@ type ExternalPipelineExecution {
 
 "Git lab pipeline action result."
 type GitLabPipelineActionResult {
+  "True when the selected pipeline no longer had eligible work."
+  skipped: Boolean!
   "Pipeline."
   pipeline: GitLabPipeline!
   "Execution."
@@ -1648,6 +1652,8 @@ extend type Mutation {
   ): ExternalPipelineActions!
   "Retry or cancel eligible native and external work. jobId selects one external status."
   runGitLabPipelineAction(
+    "Skip pipelines without eligible work when processing a selection."
+    skipIneligible: Boolean = false
     "Project id."
     projectId: ID!
     "Pipeline id."

@@ -900,7 +900,9 @@ export async function seedGitLab(prisma: PrismaClient): Promise<void> {
     data: {
       id: "gitlab-auto-retry-project",
       projectId: PROJECT_ID,
-      enabled: true,
+      // Keep the example retry history stable. The mock external jobs have
+      // illustrative URLs and must not dispatch requests during capture.
+      enabled: false,
       maxAttempts: 2,
       attempts: 1,
       lastAttemptAt: minutesAgo(7),

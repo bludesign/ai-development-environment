@@ -23,6 +23,7 @@ beforeEach(async () => {
     "prisma/migrations/20261030120000_action_center_sidebar_preferences/migration.sql",
     "prisma/migrations/20261212120000_action_center_dirty_worktrees/migration.sql",
     "prisma/migrations/20261217190000_action_center_worktrees_without_request/migration.sql",
+    "prisma/migrations/20261221180000_pipeline_scope_settings/migration.sql",
   ]) {
     const migration = readFileSync(path, "utf8");
     for (const statement of migration.split(";").filter((sql) => sql.trim()))
@@ -47,6 +48,8 @@ test("migration leaves worktree cards off and preserves existing request setting
     showReviewRequestsInSidebar: true,
     confirmClearAllNotifications: true,
     showIntegrationCountsInSidebar: true,
+    showAllPipelines: false,
+    includeCheckedOutBranches: false,
     showWorktreeCountsInSidebar: true,
     showDirtyWorktreesInActionCenter: false,
     showDirtyWorktreesInSidebar: true,
@@ -68,6 +71,8 @@ test("persists preferences, streams changes, and preserves them for clients send
       ...input,
       confirmClearAllNotifications: false,
       showIntegrationCountsInSidebar: false,
+      showAllPipelines: true,
+      includeCheckedOutBranches: true,
       showWorktreeCountsInSidebar: false,
       showDirtyWorktreesInActionCenter: true,
       showDirtyWorktreesInSidebar: false,
@@ -80,12 +85,15 @@ test("persists preferences, streams changes, and preserves them for clients send
     await service.saveSettings({
       ...input,
       confirmClearAllNotifications: null,
+      includeCheckedOutBranches: null,
       showDirtyWorktreesInSidebar: null,
       showWorktreesWithoutRequestInActionCenter: null,
     });
     expect(await service.settings()).toMatchObject({
       confirmClearAllNotifications: false,
       showIntegrationCountsInSidebar: false,
+      showAllPipelines: true,
+      includeCheckedOutBranches: true,
       showWorktreeCountsInSidebar: false,
       showDirtyWorktreesInActionCenter: true,
       showDirtyWorktreesInSidebar: false,
@@ -97,11 +105,31 @@ test("persists preferences, streams changes, and preserves them for clients send
   }
 });
 
+test("saves each pipeline scope combination independently of counter visibility", async () => {
+  const service = new ActionCenterService();
+  for (const showAllPipelines of [true, false]) {
+    for (const includeCheckedOutBranches of [true, false]) {
+      const input = {
+        maximumRequestAgeDays: 15,
+        showMyRequestsInSidebar: false,
+        showReviewRequestsInSidebar: true,
+        showIntegrationCountsInSidebar: !includeCheckedOutBranches,
+        showAllPipelines,
+        includeCheckedOutBranches,
+      };
+      await service.saveSettings(input);
+      expect(await new ActionCenterService().settings()).toMatchObject(input);
+    }
+  }
+});
+
 test("new installations default to counters on and worktree cards off", async () => {
   await prisma.actionCenterSettings.deleteMany();
   expect(await new ActionCenterService().settings()).toMatchObject({
     confirmClearAllNotifications: true,
     showIntegrationCountsInSidebar: true,
+    showAllPipelines: false,
+    includeCheckedOutBranches: false,
     showWorktreeCountsInSidebar: true,
     showDirtyWorktreesInActionCenter: false,
     showDirtyWorktreesInSidebar: true,

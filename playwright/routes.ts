@@ -636,7 +636,7 @@ export const routes: RouteEntry[] = [
   },
   {
     name: "actions",
-    path: "/github/actions",
+    path: "/github/actions?scope=ALL",
     readyRequestBadge: `#${ids.pullRequests.oauthDeviceFlow.number} · @${ids.pullRequests.oauthDeviceFlow.authorLogin}`,
   },
   { name: "actions-cache", path: "/github/actions-cache" },
@@ -675,7 +675,7 @@ export const routes: RouteEntry[] = [
   },
   {
     name: "gitlab-pipelines",
-    path: "/gitlab/pipelines",
+    path: "/gitlab/pipelines?scope=ALL",
     readyGraphqlOperation: "GitLabPipelines",
     readyTexts: ["#118 · feature/retry-diagnostics", "No pipelines"],
     readyRequestBadge: `MR !${ids.gitlab.mergeRequestIid} · @alex-reviewer`,
