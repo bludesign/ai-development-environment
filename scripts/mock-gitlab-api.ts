@@ -9,6 +9,18 @@ export function mockGitLabApi(path: string, search: URLSearchParams) {
     return { payload: result.items, headers: result.headers, status: 200 };
   };
   const single = (payload: unknown) => ({ payload, headers: {}, status: 200 });
+  const branchPath = `${project}/repository/branches/`;
+  if (path.startsWith(branchPath)) {
+    const name = decodeURIComponent(path.slice(branchPath.length));
+    const pipeline = data.pipelines.find((item) => item.ref === name);
+    if (pipeline)
+      return single({
+        name,
+        default: name === "main",
+        protected: name === "main",
+        commit: { id: pipeline.sha },
+      });
+  }
   if (path === `${project}/pipelines`) {
     const filtered = data.pipelines
       .filter(

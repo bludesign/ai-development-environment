@@ -86,6 +86,7 @@ function setup() {
   });
   database.gitLabProject.findUnique.mockResolvedValue({
     webUrl: "https://gitlab.example/team/app",
+    defaultBranch: "main",
   });
   database.codebase.findMany.mockResolvedValue([
     { branch: "main", worktrees: [{ branch: "feature" }] },
@@ -248,7 +249,12 @@ describe("GitLab user and managed project scopes", () => {
       if (path === "/projects/1/merge_requests") {
         expect(query).toMatchObject({ scope: "created_by_me", state: "all" });
         data = [mr(1, 7)];
-      } else if (query?.status)
+      } else if (path.includes("/repository/branches/"))
+        return {
+          data: { default: false, protected: false } as never,
+          headers: new Headers(),
+        };
+      else if (query?.status)
         data =
           query.status === "running"
             ? [pipeline(9, "main"), pipeline(8, "refs/merge-requests/7/head")]
@@ -257,6 +263,7 @@ describe("GitLab user and managed project scopes", () => {
         data = [
           pipeline(9, "main"),
           pipeline(8, "refs/merge-requests/7/head"),
+          pipeline(7, "main"),
           pipeline(6, "feature", "success"),
         ];
       else if (path.includes("/repository/commits/sha-9/")) data = [mr(1, 7)];
@@ -276,9 +283,108 @@ describe("GitLab user and managed project scopes", () => {
     const withoutBranch = await service.pipelines("1", 1, 25, {
       scope: "MINE",
     });
-    // A merged MR's commit association does not make its target-branch CI an MR pipeline.
-    expect(withoutBranch.items.map((item) => item.id)).toEqual(["8"]);
+    // A target-branch deployment qualifies only if GitLab links the commit to our MR.
+    expect(withoutBranch.items.map((item) => item.id)).toEqual(["9", "8"]);
     expect(read.mock.calls.every(([input]) => input.force !== true)).toBe(true);
+  });
+
+  test("a shared SHA cannot make another MR's synthetic ref mine", async () => {
+    const { service, read } = setup();
+    vi.mocked(service.projects).mockResolvedValue([
+      { id: "1", enabled: true },
+    ] as never);
+    const mine = { ...mr(1, 7), sha: "shared" };
+    const other = {
+      ...mr(1, 8),
+      sha: "shared",
+      source_branch: "other",
+      author: { ...user, id: 8, username: "bob" },
+    };
+    const rows = [
+      { ...pipeline(12, "refs/merge-requests/8/head"), sha: "shared" },
+      { ...pipeline(11, "refs/merge-requests/7/merge"), sha: "shared" },
+      { ...pipeline(10, "main"), sha: "shared" },
+    ];
+    read.mockImplementation(async ({ path, query }) => {
+      let data: unknown[] = [];
+      if (path === "/projects/1/merge_requests") data = [mine];
+      if (path.endsWith("/commits/shared/merge_requests")) data = [mine, other];
+      if (
+        path === "/projects/1/pipelines" &&
+        (!query?.status || query.status === "running")
+      )
+        data = rows;
+      return { data, headers: new Headers({ "x-next-page": "" }) };
+    });
+    const page = await service.pipelines("1", 1, 25, {
+      scope: "MINE",
+      ref: "feature",
+    });
+    expect(page.items.map((item) => item.id)).toEqual(["11"]);
+    expect(await service.activePipelinesCount("MINE")).toBe(2);
+  });
+
+  test.each([403, 404])(
+    "ALL still shows managed pipelines when MR discovery returns %i",
+    async (status) => {
+      const { service, read } = setup();
+      vi.mocked(service.projects).mockResolvedValue([
+        { id: "1", enabled: true },
+      ] as never);
+      read.mockImplementation(async ({ path, query }) => {
+        if (path === "/projects/1/merge_requests")
+          throw new GitLabRequestError("MRs unavailable", status);
+        return {
+          data:
+            !query?.status || query.status === "running"
+              ? [pipeline(10, "main")]
+              : [],
+          headers: new Headers({ "x-next-page": "" }),
+        };
+      });
+      const page = await service.pipelines("1", 1, 25, { scope: "ALL" });
+      expect(page.items.map((item) => item.id)).toEqual(["10"]);
+      expect(await service.activePipelinesCount("ALL")).toBe(1);
+      await expect(
+        service.pipelines("1", 1, 25, { scope: "MINE" }),
+      ).rejects.toThrow("MRs unavailable");
+    },
+  );
+
+  test("temporary fork discovery failures leave ALL rows visible and totals unconfirmed", async () => {
+    const { service, read } = setup();
+    read.mockImplementation(async ({ path }) => {
+      if (path.endsWith("/merge_requests")) throw new Error("GitLab timed out");
+      return {
+        data: [pipeline(10, "main")],
+        headers: new Headers({ "x-next-page": "" }),
+      };
+    });
+    expect(await service.pipelines("1", 1, 25, { scope: "ALL" })).toMatchObject(
+      {
+        items: [{ id: "10" }],
+        totalIsExact: false,
+      },
+    );
+    await expect(service.activePipelinesCount("ALL")).rejects.toThrow(
+      "GitLab timed out",
+    );
+  });
+
+  test("ALL reads live pipeline pages even within the cache TTL", async () => {
+    const { service, read } = setup();
+    let status = "running";
+    let cached: ReturnType<typeof pipeline> | undefined;
+    read.mockImplementation(async ({ path, force }) => {
+      const headers = new Headers({ "x-next-page": "" });
+      if (path === "/projects/1/merge_requests") return { data: [], headers };
+      if (!cached || force) cached = pipeline(10, "main", status);
+      return { data: [cached], headers };
+    });
+    const list = () => service.pipelines("1", 1, 25, { scope: "ALL" });
+    expect((await list()).items[0].status).toBe("RUNNING");
+    status = "success";
+    expect((await list()).items[0].status).toBe("SUCCESS");
   });
 
   test.each(["MINE", "RELEVANT"] as const)(
@@ -471,6 +577,126 @@ describe("GitLab user and managed project scopes", () => {
     );
   });
 
+  test("checks sparse pages against authored commit and pipeline history, then verifies SHA hits per project", async () => {
+    const { service, read } = setup();
+    const own = {
+      ...mr(1, 7),
+      state: "merged",
+      source_project_id: 2,
+      sha: "sha-9",
+      squash_commit_sha: "sha-8",
+      merge_commit_sha: "sha-7",
+      head_pipeline: pipeline(6, "feature"),
+    };
+    const forkRun = { ...pipeline(3, "feature", "failed"), project_id: 2 };
+    const rows = [
+      ...Array.from({ length: 10000 }, (_, i) =>
+        pipeline(10010 - i, "main", "success"),
+      ),
+      pipeline(10, "main", "running"),
+      ...[9, 8, 7, 6, 5, 4].map((id) => pipeline(id, "main", "success")),
+      pipeline(1, "refs/merge-requests/7/merge"),
+    ];
+    read.mockImplementation(async ({ path, query }) => {
+      const page = Number(query?.page ?? 1);
+      let data: unknown[] = [];
+      let next = "";
+      if (path === "/projects/1/merge_requests") data = [own];
+      else if (path === "/projects/1/pipelines") {
+        data = rows.slice((page - 1) * 100, page * 100);
+        if (rows.length > page * 100) next = String(page + 1);
+      } else if (path === "/projects/2/pipelines")
+        data = [
+          forkRun,
+          { ...pipeline(2, "other", "failed"), project_id: 2, sha: "sha-7" },
+        ];
+      else if (path === "/projects/1/merge_requests/7/commits") {
+        data = [{ id: page === 1 ? own.sha : "sha-5" }];
+        if (page === 1) next = "2";
+      } else if (path === "/projects/1/merge_requests/7/pipelines") {
+        data = page === 1 ? [pipeline(4, "feature")] : [forkRun];
+        if (page === 1) next = "2";
+      } else if (
+        /^\/projects\/1\/repository\/commits\/sha-(?:[4-9]|10)\//.test(path)
+      )
+        data = [own];
+      return { data, headers: new Headers({ "x-next-page": next }) };
+    });
+    const page = await service.pipelines("1", 1, 25, { scope: "MINE" });
+    expect(page.items.map((row) => `${row.projectId}:${row.id}`)).toEqual([
+      "1:10",
+      "1:9",
+      "1:8",
+      "1:7",
+      "1:6",
+      "1:5",
+      "1:4",
+      "2:3",
+      "1:1",
+    ]);
+    expect(page).toMatchObject({ totalIsExact: true, nextPage: null });
+    expect(
+      read.mock.calls.filter(
+        ([{ operation }]) => operation === "GitLabPipelineMergeRequests",
+      ).length,
+    ).toBeLessThan(32);
+    expect(read.mock.calls.length).toBeLessThan(140);
+  });
+
+  test.each(["missing", "stale", "unavailable", "partial history"])(
+    "falls back to commit associations when the sparse history is %s",
+    async (failure) => {
+      const { service, read } = setup();
+      const own = mr(1, 7);
+      read.mockImplementation(async ({ path }) => {
+        let data: unknown[] = [];
+        if (
+          path === "/projects/1/merge_requests" ||
+          path.endsWith("/sha-1/merge_requests")
+        )
+          data = [own];
+        else if (path === "/projects/1/pipelines")
+          data = Array.from({ length: 35 }, (_, i) =>
+            pipeline(35 - i, "main", "success"),
+          );
+        else if (path.endsWith("/commits")) {
+          if (failure === "unavailable")
+            throw new GitLabRequestError("Blocked", 403);
+          if (failure !== "missing")
+            data = [{ id: failure === "stale" ? "old" : own.sha }];
+        } else if (path.endsWith("/pipelines")) data = [{ id: 20 }];
+        return { data, headers: new Headers({ "x-next-page": "" }) };
+      });
+      const page = await service.pipelines("1", 1, 25, { scope: "MINE" });
+      expect(page.items.map((row) => row.id)).toEqual(["1"]);
+      expect(
+        read.mock.calls.some(([{ path }]) => path.endsWith("/commits")),
+      ).toBe(true);
+    },
+  );
+
+  test("checks every active SHA directly even in a sparse project", async () => {
+    const { service, read } = setup();
+    vi.mocked(service.projects).mockResolvedValue([
+      { id: "1", enabled: true },
+    ] as never);
+    read.mockImplementation(async ({ path, query }) => {
+      let data: unknown[] = [];
+      if (
+        path === "/projects/1/merge_requests" ||
+        path.endsWith("/sha-1/merge_requests")
+      )
+        data = [mr(1, 7)];
+      else if (query?.status === "running")
+        data = Array.from({ length: 35 }, (_, i) => pipeline(35 - i, "main"));
+      return { data, headers: new Headers({ "x-next-page": "" }) };
+    });
+    expect(await service.activePipelinesCount("MINE")).toBe(1);
+    expect(
+      read.mock.calls.some(([{ path }]) => path.endsWith("/commits")),
+    ).toBe(false);
+  });
+
   test("merges sparse target and fork pipeline pages while preserving filters and historical MR membership", async () => {
     const { service, read } = setup();
     const own = [
@@ -543,18 +769,218 @@ describe("GitLab user and managed project scopes", () => {
       ),
     ).toBe(true);
   });
-  test("counts relevant active pipelines beyond100 when provider pagination headers are absent", async () => {
+  test("matches authored requests in every state and adds only eligible checkouts", async () => {
+    const { service, read } = setup();
+    vi.mocked(service.projects).mockResolvedValue([
+      { id: "1", enabled: true },
+      { id: "2", enabled: false },
+    ] as never);
+    database.codebase.findMany.mockResolvedValue([
+      {
+        branch: "main",
+        worktrees: [{ branch: "test/ci" }, { branch: "release" }],
+      },
+    ]);
+    const rows = [
+      pipeline(5, "main"),
+      pipeline(4, "test/ci"),
+      pipeline(3, "release"),
+      pipeline(2, "other"),
+      pipeline(1, "main", "success"),
+    ];
+    read.mockImplementation(async ({ path, query }) => {
+      const headers = new Headers({ "x-next-page": "" });
+      if (path.endsWith("/repository/branches/main"))
+        throw new Error("Default branch must not need a protection lookup");
+      if (path.includes("/repository/branches/"))
+        return {
+          data: {
+            default: false,
+            protected: path.endsWith("/release"),
+          } as never,
+          headers,
+        };
+      if (path === "/projects/1/pipelines")
+        return {
+          data: rows.filter(
+            (row) => !query?.status || row.status === query.status,
+          ),
+          headers,
+        };
+      if (
+        path === "/projects/1/merge_requests" ||
+        path.endsWith("/sha-5/merge_requests")
+      )
+        return { data: [{ ...mr(1, 7), state: "merged" }], headers };
+      return { data: [], headers };
+    });
+    for (const [scope, expected] of [
+      ["MINE", ["5"]],
+      ["RELEVANT", ["5", "4"]],
+      ["ALL", ["5", "4", "3", "2"]],
+    ] as const) {
+      expect(await service.activePipelinesCount(scope)).toBe(expected.length);
+      const page = await service.pipelines("1", 1, 25, {
+        scope,
+        statuses: ["RUNNING"],
+      });
+      expect(page.items.map((item) => item.id)).toEqual(expected);
+    }
+    expect(
+      read.mock.calls.some(([{ path }]) =>
+        path.endsWith("/branches/test%2Fci"),
+      ),
+    ).toBe(true);
+    expect(
+      read.mock.calls.some(([{ path }]) => path.startsWith("/projects/2/")),
+    ).toBe(false);
+  });
+
+  test("keeps incomplete checkout checks distinct from protected branches", async () => {
+    const { service, read } = setup();
+    vi.mocked(service.projects).mockResolvedValue([
+      { id: "1", enabled: true },
+    ] as never);
+    read.mockImplementation(async ({ path, query }) => {
+      if (path.includes("/repository/branches/"))
+        throw new Error("Branch protection unavailable");
+      return {
+        data: query?.status === "running" ? [pipeline(9, "feature")] : [],
+        headers: new Headers(),
+      };
+    });
+    await expect(service.activePipelinesCount("RELEVANT")).rejects.toThrow(
+      "Branch protection unavailable",
+    );
+    expect(await service.activePipelinesCount("MINE")).toBe(0);
+    expect(await service.activePipelinesCount("ALL")).toBe(1);
+  });
+
+  test.each([25, 50, 100, 150, 200])(
+    "merges and deduplicates statuses before paging %i items",
+    async (size) => {
+      const { service, read } = setup();
+      const rows = Array.from({ length: 403 }, (_, index) =>
+        pipeline(
+          403 - index,
+          "refs/merge-requests/7/head",
+          index % 2 ? "running" : "failed",
+        ),
+      );
+      read.mockImplementation(async ({ path, query }) => {
+        if (path.endsWith("/merge_requests"))
+          return { data: [mr(1, 7)], headers: new Headers() };
+        expect(query?.per_page).toBeLessThanOrEqual(100);
+        expect(path).toBe("/projects/1/pipelines");
+        expect(query?.source).toBe("push");
+        const records = rows.filter((row) => row.status === query?.status);
+        if (query?.status === "running") records.unshift(rows[0]);
+        const start = (Number(query?.page) - 1) * 100;
+        return {
+          data: records.slice(start, start + 100),
+          headers: new Headers(),
+        };
+      });
+      for (const scope of ["MINE", "ALL"] as const) {
+        const result = await service.pipelines("1", 2, size, {
+          scope,
+          statuses: ["FAILED", "RUNNING", "FAILED"],
+          source: "push",
+        });
+        expect(result.items.map((item) => item.id)).toEqual(
+          rows.slice(size, 2 * size).map((item) => String(item.id)),
+        );
+        expect(result).toMatchObject({
+          nextPage: 3,
+          perPage: size,
+          page: 2,
+          totalIsExact: false,
+        });
+      }
+    },
+  );
+
+  test("retains linked fork runs in ALL without adding other work in the fork", async () => {
+    const { service, read } = setup();
+    vi.mocked(service.projects).mockResolvedValue([
+      { id: "1", enabled: true },
+    ] as never);
+    const authored = { ...mr(1, 23), state: "closed", source_project_id: 2 };
+    read.mockImplementation(async ({ path, query }) => {
+      const headers = new Headers({ "x-next-page": "" });
+      if (
+        path === "/projects/1/merge_requests" ||
+        path.endsWith("/sha-5/merge_requests")
+      )
+        return { data: [authored], headers };
+      if (query?.status && query.status !== "running")
+        return { data: [], headers };
+      if (path === "/projects/2/pipelines")
+        return {
+          data: [
+            { ...pipeline(5, "feature"), project_id: 2 },
+            { ...pipeline(4, "stranger"), project_id: 2 },
+          ],
+          headers,
+        };
+      if (path === "/projects/1/pipelines")
+        return { data: [pipeline(3, "feature")], headers };
+      return { data: [], headers };
+    });
+    for (const [scope, expected] of [
+      ["MINE", ["2:5"]],
+      ["ALL", ["2:5", "1:3"]],
+    ] as const) {
+      const page = await service.pipelines("1", 1, 25, { scope });
+      expect(page.items.map((row) => `${row.projectId}:${row.id}`)).toEqual(
+        expected,
+      );
+      expect(await service.activePipelinesCount(scope)).toEqual(
+        expected.length,
+      );
+    }
+  });
+
+  test("includes an authored run despite a branch protection outage", async () => {
+    const { service, read } = setup();
+    vi.mocked(service.projects).mockResolvedValue([
+      { id: "1", enabled: true },
+    ] as never);
+    read.mockImplementation(async ({ path, query }) => {
+      if (path.includes("/repository/branches/"))
+        throw new Error("Branch protection unavailable");
+      return {
+        data: path.endsWith("/merge_requests")
+          ? [mr(1, 17)]
+          : !query?.status || query.status === "running"
+            ? [pipeline(9, "feature")]
+            : [],
+        headers: new Headers(),
+      };
+    });
+    expect(await service.activePipelinesCount("RELEVANT")).toBe(1);
+    expect(
+      (await service.pipelines("1", 1, 25, { scope: "RELEVANT" })).items,
+    ).toHaveLength(1);
+  });
+
+  test("counts relevant active pipelines beyond 100 when provider pagination headers are absent", async () => {
     const { service, read } = setup();
     vi.mocked(service.projects).mockResolvedValue([
       { id: "1", enabled: true },
     ] as never);
     read.mockImplementation(async ({ path, query }) => {
       let data: unknown[] = [];
+      if (path.includes("/repository/branches/"))
+        return {
+          data: { default: false, protected: false } as never,
+          headers: new Headers(),
+        };
       if (path.endsWith("/pipelines") && query?.status === "running") {
         data =
           query.page === 1
-            ? Array.from({ length: 100 }, (_, id) => pipeline(id, "main"))
-            : [pipeline(100, "main"), pipeline(101, "main")];
+            ? Array.from({ length: 100 }, (_, id) => pipeline(id, "feature"))
+            : [pipeline(100, "feature"), pipeline(101, "feature")];
       }
       return { data, headers: new Headers() };
     });

@@ -26,6 +26,7 @@ import {
   CredentialService,
   encodeJsonCredential,
   jiraConnectionSettings,
+  readConnectionCredentials,
   readConnectionSettings,
   type JiraConnectionSettings,
 } from "@/services/credentials";
@@ -2692,25 +2693,28 @@ export class JiraService {
 
   private async requireCredentials() {
     const prisma = await getPrismaClient();
-    const [settings, connection] = await Promise.all([
+    const [settings, credentials] = await Promise.all([
       prisma.jiraSettings.findUnique({ where: { id: SETTINGS_ID } }),
-      this.storedConnection(),
+      readConnectionCredentials(
+        CREDENTIALS.jiraConnectionSettings,
+        CREDENTIALS.jiraApiToken,
+        async () => {
+          const connection = await this.storedConnection();
+          if (!connection) return null;
+          const apiToken = await this.credentials.getText(
+            CREDENTIALS.jiraApiToken,
+          );
+          return apiToken ? { ...connection.value, apiToken } : null;
+        },
+      ),
     ]);
-    if (!connection) {
-      throw new Error(
-        "Configure the Jira site, email, and API token in Settings first",
-      );
-    }
-    const apiToken = await this.credentials.getText(CREDENTIALS.jiraApiToken);
-    if (!apiToken) {
+    if (!credentials) {
       throw new Error(
         "Configure the Jira site, email, and API token in Settings first",
       );
     }
     return {
-      siteUrl: connection.value.siteUrl,
-      email: connection.value.email,
-      apiToken,
+      ...credentials,
       cacheTtlSeconds: settings?.cacheTtlSeconds ?? DEFAULT_TTL_SECONDS,
     };
   }

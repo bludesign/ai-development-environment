@@ -20,6 +20,16 @@ import type { MergeSyncReadiness } from "@/services/worktrees/merge-branch-sync"
 import { MergeSyncNotSubmittedError } from "@/services/worktrees/merge-branch-sync";
 import type { BulkMergeReview } from "@/services/worktrees/bulk-merge-review";
 import { requestStatusBlocker } from "@/services/action-center/request-pipeline-status";
+import type { PipelineScope } from "@/lib/pipeline-scope";
+import { checkedOutBranchCandidates } from "@/services/pipeline-scope";
+import {
+  type GitHubRequestRef,
+  type GitHubRunScope,
+  requestRefKey,
+  requestRefs,
+  storedRunScope,
+  workflowRunScope,
+} from "./github-run-scope";
 import { mapIntegrationRequests } from "@/services/integration-request";
 import { compileRe2 } from "@/lib/re2.server";
 import type { Prisma } from "@/generated/prisma/client";
@@ -109,6 +119,7 @@ import { GitHubCache } from "./github-cache";
 import { GitHubWorkflowRunCache } from "./github-workflow-run-cache";
 import {
   GitHubActionsInventory,
+  type ActiveRunRow,
   ACTIVE_WORKFLOW_STATUSES,
   githubCredentialKey,
   githubWebhookCoverageKey,
@@ -307,6 +318,7 @@ type RawActionsWorkflowRun = {
   conclusion: string | null;
   html_url: string;
   head_branch: string | null;
+  head_repository?: { full_name: string } | null;
   head_sha: string;
   check_suite_node_id: string | null;
   repository: {
@@ -342,8 +354,15 @@ type ActionsRepositoryTarget = GitHubActionsRepositoryView & {
   jiraBranchRegex: string | null;
 };
 
+type RequestAuthor = { mine: boolean; login: string | null };
+type ActionMatch = {
+  included: boolean | null;
+  requests: { ref: GitHubRequestRef; author?: RequestAuthor }[];
+};
+
 type ActionsCursor = {
   version: 2;
+  scope?: PipelineScope;
   codebaseRepositoryId: string | null;
   branch: string | null;
   workflowId: string | null;
@@ -798,6 +817,7 @@ function decodeActionsCursor(
   branch: string | null,
   workflowId: string | null,
   latestOnly: boolean,
+  scope: PipelineScope,
 ): ActionsCursor {
   if (!value) {
     return {
@@ -815,6 +835,7 @@ function decodeActionsCursor(
       Buffer.from(value, "base64url").toString("utf8"),
     ) as {
       version?: number;
+      scope?: PipelineScope;
       codebaseRepositoryId?: string | null;
       branch?: string | null;
       workflowId?: string | null;
@@ -830,6 +851,7 @@ function decodeActionsCursor(
       );
     if (
       parsed.version === 1 &&
+      scope === "ALL" &&
       !latestOnly &&
       parsed.codebaseRepositoryId === codebaseRepositoryId &&
       parsed.branch === branch &&
@@ -848,6 +870,7 @@ function decodeActionsCursor(
     }
     if (
       parsed.version !== 2 ||
+      (parsed.scope ?? "ALL") !== scope ||
       parsed.codebaseRepositoryId !== codebaseRepositoryId ||
       parsed.branch !== branch ||
       parsed.workflowId !== workflowId ||
@@ -1286,6 +1309,10 @@ function normalizeReviewThreadState(thread: {
 }
 
 export class GitHubService {
+  private readonly actionsAuthors = new Map<
+    string,
+    RequestAuthor & { expiresAt: number }
+  >();
   private readonly actionCenterComparisons = new Map<string, number>();
   private activeCountFlight: { key: string; request: Promise<number> } | null =
     null;
@@ -1293,7 +1320,7 @@ export class GitHubService {
   private readonly cache = new GitHubCache();
   private readonly graphqlFetchedAt = new WeakMap<object, Date>();
   private readonly restRequests = new Map<string, Promise<unknown>>();
-  // Only sidebar counts and repository reviewer settings opt into this cache.
+  // Scope lookups and repository reviewer settings opt into this cache.
   // Merge checks and worktree reviewer validation always retain live reads.
   private readonly restReadCache = new Map<
     string,
@@ -1385,6 +1412,7 @@ export class GitHubService {
       serializeRefreshes?: boolean;
       allowStaleOnError?: boolean;
       allowPartialData?: boolean;
+      accountKey?: string;
       fetchTimeoutMs?: number;
     },
   ): Promise<T> {
@@ -1513,7 +1541,12 @@ export class GitHubService {
     operation: GitHubRestOperation,
     token: string,
     requestSource: GitHubRequestSource,
-    options: { cache?: boolean; force?: boolean; cacheNotFound?: boolean } = {},
+    options: {
+      cache?: boolean;
+      force?: boolean;
+      cacheNotFound?: boolean;
+      cacheOnly?: boolean;
+    } = {},
   ): Promise<T> {
     if (
       (requestSource === "ACTIONS_PAGE" ||
@@ -1563,6 +1596,7 @@ export class GitHubService {
     const cached =
       options.cache && !options.force ? this.restReadCache.get(key) : undefined;
     if (cached && cached.expiresAt > Date.now()) {
+      if (options.cacheOnly && !cached.error) return cached.data as T;
       await this.cache
         .recordRestCall({
           authentication: "PAT",
@@ -1579,6 +1613,7 @@ export class GitHubService {
       if (cached.error) throw cached.error;
       return cached.data as T;
     }
+    if (options.cacheOnly) throw new Error("GitHub scope lookup is not cached");
     this.restReadCache.delete(key);
     const existing = !options.force && this.restRequests.get(key);
     if (existing) return existing as Promise<T>;
@@ -1633,6 +1668,7 @@ export class GitHubService {
     else this.workflowRunCache.clear();
     this.restRequests.clear();
     this.restReadCache.clear();
+    this.actionsAuthors.clear();
   }
 
   private async liveRestRequest<T>(
@@ -1937,42 +1973,34 @@ export class GitHubService {
     return jobs;
   }
 
-  private async actionsPullRequestNumbers(
-    run: RawActionsWorkflowRun,
+  private async actionsPullRequests(
+    run: GitHubRunScope,
     target: ActionsRepositoryTarget,
     token: string,
     requestSource: GitHubRequestSource,
-  ): Promise<number[]> {
-    const reported = [
-      ...new Set(
-        (run.pull_requests ?? [])
-          .map((pullRequest) => pullRequest.number)
-          .filter((number) => Number.isInteger(number) && number > 0),
-      ),
-    ];
-    if (reported.length > 0 || !run.head_sha) return reported;
-    try {
-      const associated = await this.restRequest<Array<{ number: number }>>(
-        `${GITHUB_API_BASE_URL}/repos/${encodeURIComponent(
-          target.owner,
-        )}/${encodeURIComponent(target.name)}/commits/${encodeURIComponent(
-          run.head_sha,
-        )}/pulls?per_page=100`,
+    cacheOnly: boolean,
+  ): Promise<GitHubRequestRef[]> {
+    if (run.requests.length) return run.requests;
+    const associated = new Map<string, GitHubRequestRef>();
+    for (let page = 1; ; page++) {
+      const rows = await this.restRequest<Array<{ number: number }>>(
+        `${GITHUB_API_BASE_URL}/repos/${encodeURIComponent(target.owner)}/${encodeURIComponent(target.name)}/commits/${encodeURIComponent(run.headSha)}/pulls?per_page=100${page === 1 ? "" : `&page=${page}`}`,
         GITHUB_REST_OPERATIONS.repos.listPullRequestsAssociatedWithCommit,
         token,
         requestSource,
-        { cache: true },
+        { cache: true, cacheOnly },
       );
-      return [
-        ...new Set(
-          associated
-            .map((pullRequest) => pullRequest.number)
-            .filter((number) => Number.isInteger(number) && number > 0),
-        ),
-      ];
-    } catch {
-      // Pull request association is supplementary; keep the workflow run visible.
-      return [];
+      if (
+        !Array.isArray(rows) ||
+        rows.some((row) => !Number.isSafeInteger(row?.number) || row.number < 1)
+      )
+        throw new Error("Invalid GitHub pull request associations");
+      const previous = associated.size;
+      for (const ref of requestRefs(rows, target.nameWithOwner))
+        associated.set(requestRefKey(ref), ref);
+      if (rows.length < 100) return [...associated.values()];
+      if (previous === associated.size)
+        throw new Error("GitHub repeated a pull request page");
     }
   }
 
@@ -3121,13 +3149,13 @@ export class GitHubService {
   }
 
   /** Reconcile complete inventories on a schedule; ordinary page observations never start scans. */
-  async activeActionsCount(): Promise<number> {
+  async activeActionsCount(scope: PipelineScope = "ALL"): Promise<number> {
     if (!(await this.getSettings()).tokenConfigured) return 0;
     const token = await this.requireToken();
-    const key = githubCredentialKey(token);
+    const key = `${githubCredentialKey(token)}:${scope}`;
     if (this.activeCountFlight?.key === key)
       return this.activeCountFlight.request;
-    const request = this.reconcileActiveActions(token);
+    const request = this.reconcileActiveActions(token, scope);
     const flight = { key, request };
     this.activeCountFlight = flight;
     try {
@@ -3137,7 +3165,10 @@ export class GitHubService {
     }
   }
 
-  private async reconcileActiveActions(token: string): Promise<number> {
+  private async reconcileActiveActions(
+    token: string,
+    scope: PipelineScope,
+  ): Promise<number> {
     const credentialKey = githubCredentialKey(token);
     const prisma = await getPrismaClient();
     const repositories = (
@@ -3188,7 +3219,7 @@ export class GitHubService {
             total_count: number;
             workflow_runs: RawActionsWorkflowRun[];
           }>(
-            `${GITHUB_API_BASE_URL}/repos/${encodeURIComponent(target.owner)}/${encodeURIComponent(target.name)}/actions/runs?status=${status}&per_page=100&page=${page}&exclude_pull_requests=true`,
+            `${GITHUB_API_BASE_URL}/repos/${encodeURIComponent(target.owner)}/${encodeURIComponent(target.name)}/actions/runs?status=${status}&per_page=100&page=${page}`,
             GITHUB_REST_OPERATIONS.actions.listWorkflowRunsForRepo,
             token,
             "SIDEBAR_COUNTS",
@@ -3219,6 +3250,7 @@ export class GitHubService {
         target.id,
         credentialKey,
         runs.map((run) => ({
+          scope: workflowRunScope(run, target.nameWithOwner),
           id: String(run.id),
           workflowId: String(run.workflow_id),
           runAttempt: run.run_attempt ?? 1,
@@ -3229,17 +3261,16 @@ export class GitHubService {
         startedAt,
       );
     });
-    const count = await this.actionsInventory.count(
-      repositories.map((target) => target.id),
-      credentialKey,
-    );
+    const count = await this.countActions(repositories, scope, token, false);
     if (count === null)
       throw new Error("GitHub active workflow inventory is not initialized");
     return count;
   }
 
   /** Local-only count for notifications from the shared inventory. */
-  async cachedActiveActionsCount(): Promise<number | null> {
+  async cachedActiveActionsCount(
+    scope: PipelineScope = "ALL",
+  ): Promise<number | null> {
     const token = await this.credentials.getText(
       CREDENTIALS.githubPersonalAccessToken,
     );
@@ -3249,30 +3280,208 @@ export class GitHubService {
     ).codebaseRepository.findMany({
       select: { id: true, canonicalOrigin: true, jiraBranchRegex: true },
     });
-    return this.actionsInventory.count(
+    return this.countActions(
       repositories
         .map(actionsRepositoryTarget)
-        .filter((target): target is ActionsRepositoryTarget => target !== null)
-        .map((target) => target.id),
-      githubCredentialKey(token),
+        .filter((target): target is ActionsRepositoryTarget => target !== null),
+      scope,
+      token,
+      true,
     );
   }
 
-  private async actionsPullRequestAuthors(
-    requests: { target: ActionsRepositoryTarget; number: number }[],
+  private countActions(
+    targets: ActionsRepositoryTarget[],
+    scope: PipelineScope,
+    token: string,
+    cacheOnly: boolean,
+  ) {
+    const byId = new Map(targets.map((target) => [target.id, target]));
+    return this.actionsInventory.count(
+      [...byId.keys()],
+      githubCredentialKey(token),
+      scope === "ALL"
+        ? undefined
+        : async (rows) => {
+            const candidates = await mapIntegrationRequests(
+              rows,
+              async (row) => {
+                const target = byId.get(row.codebaseRepositoryId)!;
+                const facts =
+                  storedRunScope(row.activeScopeJson) ??
+                  (cacheOnly
+                    ? null
+                    : await this.recoverActiveScope(row, target, token));
+                return { target, facts };
+              },
+            );
+            const results = await this.actionsScopeBatch(
+              candidates,
+              scope,
+              token,
+              "SIDEBAR_COUNTS",
+              cacheOnly,
+            );
+            if (results.some((result) => result.included === null)) return null;
+            return results.filter((result) => result.included).length;
+          },
+    );
+  }
+
+  /** Older inventories and a job webhook arriving first may lack the run's head. */
+  private async recoverActiveScope(
+    row: ActiveRunRow,
+    target: ActionsRepositoryTarget,
+    token: string,
+  ) {
+    const run = await this.restRequest<RawActionsWorkflowRun>(
+      `${GITHUB_API_BASE_URL}/repos/${encodeURIComponent(target.owner)}/${encodeURIComponent(target.name)}/actions/runs/${encodeURIComponent(row.workflowRunId)}`,
+      GITHUB_REST_OPERATIONS.actions.getWorkflowRun,
+      token,
+      "SIDEBAR_COUNTS",
+    );
+    if (
+      String(run.id) !== row.workflowRunId ||
+      (run.run_attempt ?? 1) !== row.runAttempt
+    )
+      return null;
+    const scope = workflowRunScope(run, target.nameWithOwner);
+    if (!scope) return null;
+    await this.actionsInventory.observe(
+      target.id,
+      [
+        {
+          scope,
+          id: row.workflowRunId,
+          runAttempt: row.runAttempt,
+          workflowId: String(run.workflow_id),
+          status: run.status,
+          conclusion: run.conclusion,
+          updatedAt: new Date(run.updated_at),
+        },
+      ],
+      "REST",
+    );
+    return run.conclusion || run.status === "completed" ? null : scope;
+  }
+
+  /** Resolve checkout and PR membership once for the badge and the paginated list. */
+  private async actionsScopeBatch(
+    candidates: {
+      target: ActionsRepositoryTarget;
+      facts: GitHubRunScope | null;
+    }[],
+    scope: PipelineScope,
     token: string,
     requestSource: GitHubRequestSource,
-  ): Promise<Map<string, string>> {
+    cacheOnly = false,
+    includeAuthors = false,
+  ): Promise<ActionMatch[]> {
+    const checkouts = new Map<string, Promise<Set<string>>>();
+    const checkoutEligible = async (run: GitHubRunScope): Promise<boolean> => {
+      if (scope !== "RELEVANT" || !run.headBranch) return false;
+      if (!run.headRepository)
+        throw new Error("Unknown GitHub head repository");
+      const repository = run.headRepository.toLowerCase();
+      let branches = checkouts.get(repository);
+      if (!branches) {
+        branches = checkedOutBranchCandidates(`github.com/${repository}`);
+        checkouts.set(repository, branches);
+      }
+      if (!(await branches).has(run.headBranch)) return false;
+      const url = `${GITHUB_API_BASE_URL}/repos/${repository.split("/").map(encodeURIComponent).join("/")}`;
+      const metadata = await this.restRequest<{ default_branch: string }>(
+        url,
+        GITHUB_REST_OPERATIONS.repos.get,
+        token,
+        requestSource,
+        { cache: true, cacheOnly },
+      );
+      if (!metadata.default_branch)
+        throw new Error("Missing GitHub default branch");
+      if (run.headBranch === metadata.default_branch) return false;
+      const branch = await this.restRequest<{ protected: boolean }>(
+        `${url}/branches/${encodeURIComponent(run.headBranch)}`,
+        GITHUB_REST_OPERATIONS.repos.getBranch,
+        token,
+        requestSource,
+        { cache: true, cacheOnly },
+      );
+      if (typeof branch.protected !== "boolean")
+        throw new Error("Missing GitHub branch protection");
+      return !branch.protected;
+    };
+    const associations = new Map<string, Promise<GitHubRequestRef[]>>();
+    const rows = await mapIntegrationRequests(
+      candidates,
+      async ({ target, facts }) => {
+        if (!facts) return { refs: null, checkedOut: null };
+        const checkedOut = await checkoutEligible(facts).catch(() => null);
+        if (checkedOut && requestSource === "SIDEBAR_COUNTS")
+          return { checkedOut, refs: [] };
+        if (facts.requests.length) return { checkedOut, refs: facts.requests };
+        const key = `${target.id}:${facts.headSha}`;
+        let lookup = associations.get(key);
+        if (!lookup) {
+          lookup = this.actionsPullRequests(
+            facts,
+            target,
+            token,
+            requestSource,
+            cacheOnly,
+          );
+          associations.set(key, lookup);
+        }
+        return { checkedOut, refs: await lookup.catch(() => null) };
+      },
+    );
+    const authors =
+      scope !== "ALL" || includeAuthors
+        ? await this.actionsPullRequestAuthors(
+            rows.flatMap(({ refs }) => refs ?? []),
+            token,
+            requestSource,
+            cacheOnly,
+          )
+        : new Map<string, RequestAuthor>();
+    return rows.map(({ checkedOut, refs }) => {
+      const requests = (refs ?? []).map((ref) => ({
+        ref,
+        author: authors.get(requestRefKey(ref)),
+      }));
+      const included =
+        scope === "ALL" ||
+        checkedOut ||
+        requests.some(({ author }) => author?.mine)
+          ? true
+          : checkedOut === null ||
+              !refs ||
+              requests.some(({ author }) => !author)
+            ? null
+            : false;
+      return { included, requests };
+    });
+  }
+
+  private async actionsPullRequestAuthors(
+    requests: GitHubRequestRef[],
+    token: string,
+    requestSource: GitHubRequestSource,
+    cacheOnly: boolean,
+  ): Promise<Map<string, RequestAuthor>> {
+    const authors = new Map<string, RequestAuthor>();
+    const accountKey = githubCredentialKey(token);
     const unique = [
-      ...new Map(
-        requests.map(({ target, number }) => [
-          `${target.nameWithOwner.toLowerCase()}#${number}`,
-          { target, number },
-        ]),
-      ),
-    ].sort(([left], [right]) => left.localeCompare(right));
-    const authors = new Map<string, string>();
-    if (!unique.length) return authors;
+      ...new Map(requests.map((ref) => [requestRefKey(ref), ref])).entries(),
+    ]
+      .filter(([key]) => {
+        const author = this.actionsAuthors.get(`${accountKey}:${key}`);
+        if (!author || author.expiresAt <= Date.now()) return true;
+        authors.set(key, author);
+        return false;
+      })
+      .sort(([left], [right]) => left.localeCompare(right));
+    if (!unique.length || cacheOnly) return authors;
     // The page's budget covers every batch, including time spent waiting for
     // cache I/O or a shared request. Each upstream fetch has its own timeout.
     const deadline = Promise.withResolvers<"timeout">();
@@ -3290,7 +3499,8 @@ export class GitHubService {
         const definitions: string[] = [];
         const selections: string[] = [];
         const variables: Record<string, string | number> = {};
-        for (const [index, [, { target, number }]] of chunk.entries()) {
+        for (const [index, [, { repository, number }]] of chunk.entries()) {
+          const [owner, name] = repository.split("/");
           definitions.push(
             `$owner${index}: String!, $name${index}: String!, $number${index}: Int!`,
           );
@@ -3299,8 +3509,8 @@ export class GitHubService {
               pullRequest(number: $number${index}) { author { login } viewerDidAuthor }
             }
           `);
-          variables[`owner${index}`] = target.owner;
-          variables[`name${index}`] = target.name;
+          variables[`owner${index}`] = owner;
+          variables[`name${index}`] = name;
           variables[`number${index}`] = number;
         }
         const request = this.request<
@@ -3322,6 +3532,8 @@ export class GitHubService {
           {
             requestSource,
             allowPartialData: true,
+            accountKey,
+            allowStaleOnError: false,
             fetchTimeoutMs: ACTIONS_PR_AUTHOR_TIMEOUT_MS,
           },
         ).catch(() => null);
@@ -3330,8 +3542,20 @@ export class GitHubService {
         for (const [index, [key]] of chunk.entries()) {
           const pullRequest = data?.[`request${index}`]?.pullRequest;
           const login = pullRequest?.author?.login?.trim();
-          if (pullRequest?.viewerDidAuthor === false && login)
-            authors.set(key, login);
+          if (typeof pullRequest?.viewerDidAuthor !== "boolean") continue;
+          const author = {
+            mine: pullRequest.viewerDidAuthor,
+            login: login || null,
+          };
+          authors.set(key, author);
+          if (this.actionsAuthors.size >= 5000)
+            this.actionsAuthors.delete(
+              this.actionsAuthors.keys().next().value!,
+            );
+          this.actionsAuthors.set(`${accountKey}:${key}`, {
+            ...author,
+            expiresAt: Date.now() + REST_DISCOVERY_CACHE_TTL_MS,
+          });
         }
       }
     } finally {
@@ -3350,6 +3574,7 @@ export class GitHubService {
     latestOnly = false,
     forceRefresh = false,
     includePullRequestAuthors = false,
+    scope: PipelineScope = "ALL",
   ): Promise<GitHubActionsWorkflowRunPage> {
     if (!Number.isInteger(first) || first < 1 || first > ACTIONS_PAGE_SIZE) {
       throw new Error(
@@ -3370,6 +3595,7 @@ export class GitHubService {
       selectedBranch,
       selectedWorkflowId,
       latestOnly,
+      scope,
     );
     const token = await this.requireToken();
     const prisma = await getPrismaClient();
@@ -3465,6 +3691,7 @@ export class GitHubService {
             await this.actionsInventory.observe(
               stream.target.id,
               result.workflow_runs.map((run) => ({
+                scope: workflowRunScope(run, stream.target.nameWithOwner),
                 id: String(run.id),
                 workflowId: String(run.workflow_id),
                 runAttempt: run.run_attempt ?? 1,
@@ -3481,6 +3708,7 @@ export class GitHubService {
           }
           const current = stream.runs[offset] ?? null;
           if (!current) {
+            stream.totalCount = stream.consumed;
             stream.current = null;
             return;
           }
@@ -3506,34 +3734,82 @@ export class GitHubService {
     };
 
     await mapIntegrationRequests(streams, ensureCurrent);
-    const selectedRuns: Array<{
+    type Candidate = {
       run: RawActionsWorkflowRun;
       target: ActionsRepositoryTarget;
-    }> = [];
+      stream: WorkflowRunStream;
+      facts: GitHubRunScope | null;
+    };
+    const selectedRuns: (Candidate & Pick<ActionMatch, "requests">)[] = [];
+    // Each unlinked candidate can need its own commit lookup. Bound the
+    // scoped scan across repositories, even if all the pages are sparse.
+    let remaining = scope === "ALL" ? Infinity : ACTIONS_UPSTREAM_PAGE_SIZE;
     while (selectedRuns.length < first) {
-      // An unknown frontier may contain a newer row than any other stream.
-      if (streams.some((stream) => stream.paused)) break;
-      const next = streams
-        .filter(
-          (
-            stream,
-          ): stream is WorkflowRunStream & {
-            current: RawActionsWorkflowRun;
-          } => stream.current !== null,
-        )
-        .map((stream) => ({
-          stream,
-          run: stream.current,
-          target: stream.target,
-        }))
-        .sort(compareWorkflowRuns)[0];
-      if (!next) break;
-      selectedRuns.push({ run: next.run, target: next.target });
-      if (latestOnly) {
-        next.stream.seenGroups.add(actionsLatestGroupKey(next.run));
+      // Keep merge order across repositories and never read unbounded history
+      // to find matches. Resume at the next provider page via Load more.
+      const batch: Candidate[] = [];
+      while (
+        remaining > 0 &&
+        batch.length < first - selectedRuns.length &&
+        !streams.some((stream) => stream.paused)
+      ) {
+        const next = streams
+          .flatMap((stream) =>
+            stream.current
+              ? [{ stream, run: stream.current, target: stream.target }]
+              : [],
+          )
+          .sort(compareWorkflowRuns)[0];
+        if (!next) break;
+        batch.push({
+          ...next,
+          facts: workflowRunScope(next.run, next.target.nameWithOwner) ?? null,
+        });
+        remaining -= 1;
+        next.stream.consumed += 1;
+        // Every ALL candidate qualifies, so hide duplicates before spending
+        // a commit or author lookup on them. Leave the next page untouched.
+        if (scope === "ALL") {
+          if (latestOnly)
+            next.stream.seenGroups.add(actionsLatestGroupKey(next.run));
+          if (batch.length === first) break;
+        }
+        await ensureCurrent(next.stream);
       }
-      next.stream.consumed += 1;
-      if (selectedRuns.length < first) await ensureCurrent(next.stream);
+      if (!batch.length) break;
+      const matches = await this.actionsScopeBatch(
+        batch,
+        scope,
+        token,
+        requestSource,
+        false,
+        includePullRequestAuthors,
+      );
+      for (const [index, candidate] of batch.entries()) {
+        const { stream, run, target } = candidate;
+        const { included, requests } = matches[index];
+        if (
+          included === null &&
+          !repositoryErrors.some(
+            (error) => error.codebaseRepositoryId === target.id,
+          )
+        ) {
+          repositoryErrors.push({
+            codebaseRepositoryId: target.id,
+            nameWithOwner: target.nameWithOwner,
+            message:
+              "GitHub could not verify the scope of some workflow runs. Refresh to retry.",
+          });
+        }
+        if (!included) continue;
+        // Other scopes must establish membership before hiding older runs.
+        if (latestOnly && scope !== "ALL") {
+          const group = actionsLatestGroupKey(run);
+          if (stream.seenGroups.has(group)) continue;
+          stream.seenGroups.add(group);
+        }
+        selectedRuns.push({ ...candidate, requests });
+      }
     }
 
     const [settings, codebaseSettings, appSettings, managedRepositories] =
@@ -3545,7 +3821,16 @@ export class GitHubService {
         }),
         prisma.gitHubRepository.findMany(),
       ]);
-    const targetIds = [...new Set(selectedRuns.map(({ target }) => target.id))];
+    const sourceRepositories = new Map(
+      repositories.map((repo) => [repo.nameWithOwner.toLowerCase(), repo.id]),
+    );
+    const sourceId = (facts: GitHubRunScope | null) =>
+      facts?.headRepository
+        ? sourceRepositories.get(facts.headRepository.toLowerCase())
+        : undefined;
+    const targetIds = [
+      ...new Set(selectedRuns.flatMap(({ facts }) => sourceId(facts) ?? [])),
+    ];
     const worktrees = targetIds.length
       ? await prisma.worktree.findMany({
           where: {
@@ -3583,52 +3868,8 @@ export class GitHubService {
     const defaultBranchRegex =
       codebaseSettings?.defaultJiraBranchRegex ?? DEFAULT_JIRA_KEY_REGEX;
     const appConfigured = appSettings !== null;
-    const associations = new Map<string, Promise<number[]>>();
-    const pullRequestNumbersByRun = await mapIntegrationRequests(
-      selectedRuns,
-      ({ run, target }) => {
-        // Keep reported run associations authoritative. Only the fallback lookup
-        // is shared by repository/SHA, including across separate worker batches.
-        if (
-          run.pull_requests?.some(
-            ({ number }) => Number.isInteger(number) && number > 0,
-          ) ||
-          !run.head_sha
-        )
-          return this.actionsPullRequestNumbers(
-            run,
-            target,
-            token,
-            requestSource,
-          );
-        const key = `${target.nameWithOwner.toLowerCase()}\0${run.head_sha}`;
-        let request = associations.get(key);
-        if (!request) {
-          request = this.actionsPullRequestNumbers(
-            run,
-            target,
-            token,
-            requestSource,
-          );
-          associations.set(key, request);
-        }
-        return request;
-      },
-    );
-    const authors = includePullRequestAuthors
-      ? await this.actionsPullRequestAuthors(
-          selectedRuns.flatMap(({ target }, index) =>
-            (pullRequestNumbersByRun[index] ?? []).map((number) => ({
-              target,
-              number,
-            })),
-          ),
-          token,
-          requestSource,
-        )
-      : null;
     const items: GitHubActionsWorkflowRunView[] = selectedRuns.map(
-      ({ run, target }, index) => {
+      ({ run, target, requests, facts }) => {
         const completed = run.status.toLowerCase() === "completed";
         const checkSuiteId = run.check_suite_node_id || null;
         const retryUnavailableReason = !completed
@@ -3642,12 +3883,13 @@ export class GitHubService {
           managedByName.get(target.nameWithOwner.toLowerCase())?.jiraKeyRegex ??
           defaultGitHubRegex;
         const branchRegex = target.jiraBranchRegex ?? defaultBranchRegex;
-        const pullRequestNumbers = pullRequestNumbersByRun[index] ?? [];
-        const worktreeHighlight = run.head_branch
-          ? (worktreeByRepositoryAndBranch.get(
-              `${target.id}\u0000${run.head_branch}`,
-            ) ?? null)
-          : null;
+        const source = sourceId(facts);
+        const worktreeHighlight =
+          run.head_branch && source
+            ? (worktreeByRepositoryAndBranch.get(
+                `${source}\u0000${run.head_branch}`,
+              ) ?? null)
+            : null;
         return {
           id: String(run.id),
           workflowId: String(run.workflow_id ?? run.name ?? run.id),
@@ -3667,14 +3909,11 @@ export class GitHubService {
           checkSuiteId,
           canRetry: retryUnavailableReason === null,
           retryUnavailableReason,
-          pullRequests: pullRequestNumbers.map((number) => ({
-            number,
-            url: `${target.url}/pull/${number}`,
-            ...(authors && {
-              otherAuthorUsername:
-                authors.get(
-                  `${target.nameWithOwner.toLowerCase()}#${number}`,
-                ) ?? null,
+          pullRequests: requests.map(({ ref, author }) => ({
+            number: ref.number,
+            url: `https://github.com/${ref.repository}/pull/${ref.number}`,
+            ...(includePullRequestAuthors && {
+              otherAuthorUsername: author?.mine === false ? author.login : null,
             }),
           })),
           jiraKey:
@@ -3712,6 +3951,7 @@ export class GitHubService {
     const endCursor = hasNextPage
       ? encodeActionsCursor({
           version: 2,
+          scope,
           codebaseRepositoryId: selectedRepositoryId,
           branch: selectedBranch,
           workflowId: selectedWorkflowId,

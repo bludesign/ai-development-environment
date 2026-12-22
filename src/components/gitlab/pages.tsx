@@ -12,6 +12,7 @@ import {
 } from "@/lib/integration-configuration";
 import {
   CheckCircle2,
+  ChevronDown,
   GitBranch,
   ExternalLink,
   GitFork,
@@ -95,6 +96,20 @@ import {
   gitLabPipelineStatuses,
   isActiveGitLabPipeline,
 } from "./pipeline-format";
+import { SearchableSelect } from "@/components/common/searchable-select";
+import {
+  DropdownMenu,
+  DropdownMenuCheckboxItem,
+  DropdownMenuContent,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import {
+  pipelineScope as pipelineScopeForSettings,
+  type PipelineScope,
+  type PipelineScopeSettings,
+} from "@/lib/pipeline-scope";
+import { EditableGitLabPipelines } from "./editable-pipelines";
 import { GitLabPipelinesTable } from "./pipelines-table";
 
 const SETTINGS =
@@ -111,6 +126,7 @@ const DISCUSSION = `id individualNote notes {
 }`;
 
 type Configuration = {
+  actionCenterSettings?: PipelineScopeSettings;
   settings: GitLabSettingsView;
   projects: GitLabProjectView[];
 };
@@ -119,8 +135,6 @@ type GitLabPagination = Pick<
   Paginated<unknown>,
   "total" | "totalIsExact" | "page" | "perPage" | "nextPage"
 >;
-
-const ALL_PROJECTS_VALUE = "__all_projects__";
 
 function ProviderNotConfigured() {
   const t = useTranslations("gitlabPages");
@@ -218,59 +232,7 @@ function PaginationControls({
   );
 }
 
-function ProjectSelect({
-  projects,
-  value,
-  onChange,
-  allowAll = false,
-}: {
-  projects: GitLabProjectView[];
-  value: string;
-  onChange: (value: string) => void;
-  allowAll?: boolean;
-}) {
-  const t = useTranslations("gitlabPages");
-  return (
-    <Select
-      onValueChange={(nextValue) =>
-        onChange(nextValue === ALL_PROJECTS_VALUE ? "" : nextValue)
-      }
-      value={allowAll && !value ? ALL_PROJECTS_VALUE : value}
-    >
-      <SelectTrigger
-        aria-label={t("project")}
-        className="h-9 w-full min-w-0 max-w-full sm:w-80 *:data-[slot=select-value]:min-w-0 *:data-[slot=select-value]:flex-1 *:data-[slot=select-value]:block *:data-[slot=select-value]:truncate"
-        title={
-          projects.find((project) => project.id === value)?.pathWithNamespace ??
-          t(allowAll ? "allProjects" : "chooseProject")
-        }
-      >
-        <SelectValue placeholder={t("chooseProject")} />
-      </SelectTrigger>
-      <SelectContent
-        position="popper"
-        align="start"
-        className="w-(--radix-select-trigger-width) max-w-[calc(100vw-2rem)]"
-      >
-        {allowAll && (
-          <SelectItem value={ALL_PROJECTS_VALUE}>{t("allProjects")}</SelectItem>
-        )}
-        {projects.map((project) => (
-          <SelectItem
-            key={project.id}
-            value={project.id}
-            title={project.pathWithNamespace}
-            className="[&>span:last-child]:min-w-0 [&>span:last-child]:flex-1 [&>span:last-child]:block [&>span:last-child]:truncate"
-          >
-            {project.pathWithNamespace}
-          </SelectItem>
-        ))}
-      </SelectContent>
-    </Select>
-  );
-}
-
-function useConfiguration(): {
+function useConfiguration(includePipelineDefaults = false): {
   configuration: Configuration | null;
   loading: boolean;
   error: string | null;
@@ -287,21 +249,29 @@ function useConfiguration(): {
     const controller = new AbortController();
     controllerRef.current = controller;
     try {
-      const data = await readIntegrationConfiguration<{
+      type Settings = {
         gitlabSettings: GitLabSettingsView;
         gitlabProjects: GitLabProjectView[];
-      }>(
-        "gitlab",
-        `query GitLabPageConfiguration {
+        actionCenterSettings?: PipelineScopeSettings;
+      };
+      const query = `query GitLabPageConfiguration {
         gitlabSettings { ${SETTINGS} }
         gitlabProjects { ${PROJECT} }
-      }`,
-        { signal: controller.signal },
-      );
+        ${includePipelineDefaults ? "actionCenterSettings {showAllPipelines includeCheckedOutBranches}" : ""}
+      }`;
+      // Pipeline defaults change independently of the GitLab configuration cache.
+      const data = includePipelineDefaults
+        ? await controlPlaneRequest<Settings>(query, undefined, {
+            signal: controller.signal,
+          })
+        : await readIntegrationConfiguration<Settings>("gitlab", query, {
+            signal: controller.signal,
+          });
       if (controller.signal.aborted) return;
       setConfiguration({
         settings: data.gitlabSettings,
         projects: data.gitlabProjects,
+        actionCenterSettings: data.actionCenterSettings,
       });
       setError(null);
     } catch (value) {
@@ -310,7 +280,7 @@ function useConfiguration(): {
     } finally {
       if (!controller.signal.aborted) setLoading(false);
     }
-  }, []);
+  }, [includePipelineDefaults]);
   useEffect(() => {
     const timeout = window.setTimeout(() => void reload(), 0);
     const dispose = subscribeIntegrationConfiguration(
@@ -1200,24 +1170,134 @@ function GitLabPerson({ user }: { user: GitLabUserView }) {
   );
 }
 
-export function GitLabPipelinesPage() {
+const pageSizeKey = "gitlab.pipelines.perPage";
+const pageSizes = [25, 50, 100, 150, 200];
+
+type PipelineFilters = {
+  projectId: string;
+  pipelineScope: PipelineScope;
+  page: number;
+  perPage: number;
+  branch: string;
+  statuses: string[];
+  source: string;
+};
+
+function savedPageSize() {
+  try {
+    const size = Number(localStorage.getItem(pageSizeKey));
+    if (pageSizes.includes(size)) return size;
+  } catch {
+    // Browsers can disable local storage.
+  }
+  return 25;
+}
+
+function readPipelineFilters(
+  params: URLSearchParams,
+  projects: GitLabProjectView[],
+  defaultScope: PipelineScope,
+): PipelineFilters {
+  const project =
+    projects.find((item) => item.id === params.get("project")) ?? projects[0];
+  const scope = params.get("scope");
+  const page = Number(params.get("page"));
+  const size = Number(params.get("perPage"));
+  const statuses = new Set(params.getAll("status"));
+  return {
+    projectId: project.id,
+    pipelineScope:
+      scope === "MINE" || scope === "ALL" || scope === "RELEVANT"
+        ? scope
+        : defaultScope,
+    page: Number.isSafeInteger(page) && page > 0 ? page : 1,
+    perPage: pageSizes.includes(size) ? size : savedPageSize(),
+    branch: params.get("branch")?.trim() ?? "",
+    statuses: gitLabPipelineStatuses.filter((value) => statuses.has(value)),
+    source:
+      gitLabPipelineSources.find((value) => value === params.get("source")) ??
+      "all",
+  };
+}
+
+function PipelineStatusFilter({
+  statuses,
+  onChange,
+}: {
+  statuses: string[];
+  onChange: (statuses: string[]) => void;
+}) {
+  const t = useTranslations("gitlabPages");
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <Button
+          className="w-48 justify-between font-normal"
+          variant="outline"
+          aria-label={t("status")}
+        >
+          <span className="truncate">
+            {!statuses.length
+              ? t("allStatuses")
+              : statuses.length === 1
+                ? t(`pipelineStatuses.${statuses[0]}`)
+                : t("pickedStatuses", { count: statuses.length })}
+          </span>
+          <ChevronDown />
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="start" className="max-h-80">
+        <DropdownMenuCheckboxItem
+          checked={!statuses.length}
+          onCheckedChange={() => onChange([])}
+          onSelect={(event) => event.preventDefault()}
+        >
+          {t("allStatuses")}
+        </DropdownMenuCheckboxItem>
+        <DropdownMenuSeparator />
+        {gitLabPipelineStatuses.map((status) => (
+          <DropdownMenuCheckboxItem
+            key={status}
+            checked={statuses.includes(status)}
+            onCheckedChange={(checked) =>
+              onChange(
+                checked
+                  ? [...statuses, status]
+                  : statuses.filter((value) => value !== status),
+              )
+            }
+            onSelect={(event) => event.preventDefault()}
+          >
+            {t(`pipelineStatuses.${status}`)}
+          </DropdownMenuCheckboxItem>
+        ))}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
+
+export function GitLabPipelinesPage({
+  initialSearch,
+}: { initialSearch?: string } = {}) {
   const t = useTranslations("gitlabPages");
   const {
     configuration,
     loading,
     error: configurationError,
-  } = useConfiguration();
-  const [projectId, setProjectId] = useState("");
-  const [pipelineScope, setPipelineScope] = useState<
-    "RELEVANT" | "MINE" | "ALL"
-  >("RELEVANT");
+  } = useConfiguration(true);
+  const [filters, setFilters] = useState<PipelineFilters>({
+    projectId: "",
+    pipelineScope: "MINE",
+    page: 1,
+    perPage: 25,
+    branch: "",
+    statuses: [],
+    source: "all",
+  });
+  const { projectId, pipelineScope, perPage, statuses, source } = filters;
   const [pipelines, setPipelines] = useState<GitLabPipelineView[]>([]);
-  const [page, setPage] = useState(1);
   const [pagination, setPagination] = useState<GitLabPagination | null>(null);
-  const [branch, setBranch] = useState("");
   const [branchInput, setBranchInput] = useState("");
-  const [status, setStatus] = useState("all");
-  const [source, setSource] = useState("all");
   const [ref, setRef] = useState("");
   const [autoRetryRules, setAutoRetryRules] = useState<
     GitLabAutoRetryRuleView[]
@@ -1227,77 +1307,106 @@ export function GitLabPipelinesPage() {
   const [actionBusy, setActionBusy] = useState(false);
   const actionInFlight = useRef(false);
   const [error, setError] = useState<string | null>(null);
-  const currentScope = `${projectId}:${page}:${branch}:${status}:${source}:${pipelineScope}`;
+  const currentScope = JSON.stringify(filters);
   const scopeRef = useRef(currentScope);
+  const previousSearch = useRef<string | undefined>(undefined);
+  const loadController = useRef<AbortController | null>(null);
   useEffect(() => {
     scopeRef.current = currentScope;
   }, [currentScope]);
 
+  const defaultScope = pipelineScopeForSettings(
+    configuration?.actionCenterSettings,
+  );
   useEffect(() => {
     const projects = configuration?.projects;
     if (!projects?.length) return;
-    const restore = () => {
-      const params = new URLSearchParams(window.location.search);
-      const project =
-        projects.find((item) => item.id === params.get("project")) ??
-        projects[0];
-      setProjectId(project.id);
-      const requestedScope = params.get("scope");
-      setPipelineScope(
-        requestedScope === "MINE" || requestedScope === "ALL"
-          ? requestedScope
-          : "RELEVANT",
+    const restore = (search: string) => {
+      const next = readPipelineFilters(
+        new URLSearchParams(search),
+        projects,
+        defaultScope,
       );
-      setRef(project.defaultBranch ?? "main");
-      setBranch(params.get("branch")?.trim() ?? "");
-      setBranchInput(params.get("branch")?.trim() ?? "");
-      setStatus(
-        gitLabPipelineStatuses.find(
-          (value) => value === params.get("status"),
-        ) ?? "all",
+      // Reconnecting also reloads configuration. Keep the current selection
+      // and pending capability checks when the filters are still valid.
+      if (JSON.stringify(next) === scopeRef.current) return;
+      loadController.current?.abort();
+      setFilters(next);
+      setPipelines([]);
+      setPagination(null);
+      setAutoRetryRules([]);
+      setRef(
+        projects.find((project) => project.id === next.projectId)
+          ?.defaultBranch ?? "main",
       );
-      setSource(
-        gitLabPipelineSources.find((value) => value === params.get("source")) ??
-          "all",
-      );
-      const requestedPage = Number(params.get("page"));
-      setPage(
-        Number.isSafeInteger(requestedPage) && requestedPage > 0
-          ? requestedPage
-          : 1,
-      );
+      setBranchInput(next.branch);
     };
-    const initial = window.setTimeout(restore, 0);
-    window.addEventListener("popstate", restore);
+    const initial = window.setTimeout(() => {
+      const routeChanged = previousSearch.current !== initialSearch;
+      previousSearch.current = initialSearch;
+      restore(
+        routeChanged && initialSearch != null
+          ? initialSearch
+          : window.location.search,
+      );
+    }, 0);
+    const history = () => restore(window.location.search);
+    window.addEventListener("popstate", history);
     return () => {
       window.clearTimeout(initial);
-      window.removeEventListener("popstate", restore);
+      window.removeEventListener("popstate", history);
     };
-  }, [configuration?.projects]);
+  }, [configuration?.projects, defaultScope, initialSearch]);
 
-  useEffect(() => {
-    if (!projectId) return;
+  const changeFilters = (changes: Partial<PipelineFilters>) => {
+    const next = { ...filters, page: 1, ...changes };
+    if (changes.statuses)
+      next.statuses = gitLabPipelineStatuses.filter((status) =>
+        changes.statuses?.includes(status),
+      );
     const params = new URLSearchParams(window.location.search);
-    params.set("project", projectId);
-    if (pipelineScope !== "RELEVANT") params.set("scope", pipelineScope);
-    else params.delete("scope");
-    if (branch) params.set("branch", branch);
+    params.set("project", next.projectId);
+    params.set("scope", next.pipelineScope);
+    params.set("perPage", String(next.perPage));
+    if (next.branch) params.set("branch", next.branch);
     else params.delete("branch");
-    if (status !== "all") params.set("status", status);
-    else params.delete("status");
-    if (source !== "all") params.set("source", source);
+    params.delete("status");
+    for (const value of next.statuses) params.append("status", value);
+    if (next.source !== "all") params.set("source", next.source);
     else params.delete("source");
-    if (page > 1) params.set("page", String(page));
+    if (next.page > 1) params.set("page", String(next.page));
     else params.delete("page");
-    window.history.replaceState(
+    window.history.pushState(
       null,
       "",
-      `${window.location.pathname}?${params.toString()}`,
+      `${window.location.pathname}?${params.toString()}${window.location.hash}`,
     );
-  }, [branch, page, projectId, source, status, pipelineScope]);
+    if (next.projectId !== projectId) {
+      setAutoRetryRules([]);
+      setRef(
+        configuration?.projects.find((project) => project.id === next.projectId)
+          ?.defaultBranch ?? "main",
+      );
+      setBranchInput("");
+    }
+    loadController.current?.abort();
+    setFilters(next);
+    setPipelines([]);
+    setPagination(null);
+    setBusy(true);
+    setError(null);
+  };
 
-  const loadController = useRef<AbortController | null>(null);
   const load = useCallback(async () => {
+    const {
+      projectId,
+      pipelineScope,
+      page,
+      perPage,
+      branch,
+      statuses,
+      source,
+    } = filters;
     if (!projectId) return;
     loadController.current?.abort();
     const controller = new AbortController();
@@ -1308,8 +1417,8 @@ export function GitLabPipelinesPage() {
         gitlabPipelines: Paginated<GitLabPipelineView>;
         gitlabAutoRetryRules: GitLabAutoRetryRuleView[];
       }>(
-        `query GitLabPipelines($projectId: ID!, $page: Int!, $ref: String, $status: GitLabPipelineStatus, $source: String, $scope: GitLabPipelineScope!) {
-        gitlabPipelines(projectId: $projectId, page: $page, ref: $ref, status: $status, source: $source, scope: $scope) { total totalIsExact page perPage nextPage items { ${PIPELINE} mergeRequests { ${PIPELINE_MERGE_REQUEST} otherAuthorUsername } } }
+        `query GitLabPipelines($projectId: ID!, $page: Int!, $ref: String, $statuses: [GitLabPipelineStatus!], $perPage:Int!, $source: String, $scope: GitLabPipelineScope!) {
+        gitlabPipelines(projectId: $projectId, page: $page, ref: $ref, statuses: $statuses, perPage:$perPage, source: $source, scope: $scope) { total totalIsExact page perPage nextPage items { ${PIPELINE} mergeRequests { ${PIPELINE_MERGE_REQUEST} otherAuthorUsername } } }
         gitlabAutoRetryRules(projectId: $projectId) { id projectId pipelineId enabled maxAttempts attempts lastError lastAttemptAt createdAt updatedAt executions { id pipelineId attempt status lastError createdAt updatedAt } }
       }`,
         {
@@ -1317,7 +1426,8 @@ export function GitLabPipelinesPage() {
           scope: pipelineScope,
           page,
           ref: branch || null,
-          status: status === "all" ? null : status,
+          statuses,
+          perPage,
           source: source === "all" ? null : source,
         },
         { signal: controller.signal },
@@ -1333,7 +1443,7 @@ export function GitLabPipelinesPage() {
     } finally {
       if (!controller.signal.aborted) setBusy(false);
     }
-  }, [branch, page, projectId, source, status, pipelineScope]);
+  }, [filters]);
 
   useEffect(() => {
     const timeout = window.setTimeout(() => void load(), 0);
@@ -1351,7 +1461,7 @@ export function GitLabPipelinesPage() {
     if (!projectId) return;
     const refresh = createRefreshCoalescer(() => latestLoad.current());
     const requestRefresh = () => {
-      if (document.visibilityState !== "hidden")
+      if (!actionInFlight.current && document.visibilityState !== "hidden")
         void refresh.refresh().catch(() => undefined);
     };
     const off = controlPlaneSubscriptions().subscribe<{
@@ -1387,7 +1497,8 @@ export function GitLabPipelinesPage() {
     if (!projectId || !active) return;
     const timer = window.setInterval(
       () => {
-        if (document.visibilityState !== "hidden") void latestLoad.current();
+        if (!actionInFlight.current && document.visibilityState !== "hidden")
+          void latestLoad.current();
       },
       Math.max(30, configuration?.settings.pipelinePollIntervalSeconds ?? 60) *
         1_000,
@@ -1457,29 +1568,27 @@ export function GitLabPipelinesPage() {
       <ErrorAlert error={configurationError ?? error} />
       <Card>
         <CardContent className="space-y-3 py-4">
-          <div className="flex flex-wrap gap-3">
-            <ProjectSelect
-              onChange={(value) => {
-                setPage(1);
-                setProjectId(value);
-                setPipelines([]);
-                setPagination(null);
-                setAutoRetryRules([]);
-                setBranch("");
-                setBranchInput("");
-                setRef(
-                  configuration.projects.find((item) => item.id === value)
-                    ?.defaultBranch ?? "main",
-                );
-              }}
-              projects={configuration.projects}
+          <fieldset disabled={actionBusy} className="flex flex-wrap gap-3">
+            <SearchableSelect
+              ariaLabel={t("project")}
+              className="h-9 sm:w-80"
+              placeholder={t("chooseProject")}
+              searchPlaceholder={t("searchManagedProjects")}
+              emptyMessage={t("noManagedProjects")}
+              onValueChange={(value) =>
+                changeFilters({ projectId: value, branch: "" })
+              }
+              options={configuration.projects.map((project) => ({
+                value: project.id,
+                label: project.pathWithNamespace,
+                keywords: project.name,
+              }))}
               value={projectId}
             />
             <Select
               value={pipelineScope}
               onValueChange={(value) => {
-                setPipelineScope(value as typeof pipelineScope);
-                setPage(1);
+                changeFilters({ pipelineScope: value as PipelineScope });
               }}
             >
               <SelectTrigger aria-label={t("pipelineScope")} className="w-64">
@@ -1501,8 +1610,7 @@ export function GitLabPipelinesPage() {
               onChange={(event) => setBranchInput(event.target.value)}
               onKeyDown={(event) => {
                 if (event.key === "Enter") {
-                  setBranch(branchInput.trim());
-                  setPage(1);
+                  changeFilters({ branch: branchInput.trim() });
                 }
               }}
               placeholder={t("filterBranch")}
@@ -1511,37 +1619,18 @@ export function GitLabPipelinesPage() {
             <Button
               disabled={!projectId}
               onClick={() => {
-                setBranch(branchInput.trim());
-                setPage(1);
+                changeFilters({ branch: branchInput.trim() });
               }}
               variant="outline"
             >
               {t("applyFilters")}
             </Button>
+            <PipelineStatusFilter
+              statuses={statuses}
+              onChange={(statuses) => changeFilters({ statuses })}
+            />
             <Select
-              onValueChange={(value) => {
-                setStatus(value);
-                setPage(1);
-              }}
-              value={status}
-            >
-              <SelectTrigger aria-label={t("status")} className="w-48">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="all">{t("allStatuses")}</SelectItem>
-                {gitLabPipelineStatuses.map((value) => (
-                  <SelectItem key={value} value={value}>
-                    {t(`pipelineStatuses.${value}`)}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-            <Select
-              onValueChange={(value) => {
-                setSource(value);
-                setPage(1);
-              }}
+              onValueChange={(source) => changeFilters({ source })}
               value={source}
             >
               <SelectTrigger aria-label={t("source")} className="w-48">
@@ -1556,6 +1645,28 @@ export function GitLabPipelinesPage() {
                 ))}
               </SelectContent>
             </Select>
+            <Select
+              value={String(perPage)}
+              onValueChange={(size) => {
+                try {
+                  localStorage.setItem(pageSizeKey, size);
+                } catch {
+                  /* Keep the choice for this visit. */
+                }
+                changeFilters({ perPage: Number(size) });
+              }}
+            >
+              <SelectTrigger aria-label={t("itemsPerPage")}>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {pageSizes.map((size) => (
+                  <SelectItem key={size} value={String(size)}>
+                    {t("perPage", { count: size })}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
             <Button
               disabled={busy || !projectId}
               onClick={() => void load()}
@@ -1564,7 +1675,7 @@ export function GitLabPipelinesPage() {
               <RefreshCw />
               {t("refresh")}
             </Button>
-          </div>
+          </fieldset>
           <div className="flex flex-wrap gap-3">
             <Input
               aria-label={t("ref")}
@@ -1651,19 +1762,17 @@ export function GitLabPipelinesPage() {
           )}
         </CardContent>
       </Card>
-      <Card className="gap-0 py-0">
-        <GitLabPipelinesTable
-          key={currentScope}
-          pipelines={pipelines}
-          onChanged={load}
-          pollIntervalSeconds={
-            configuration.settings.pipelinePollIntervalSeconds
-          }
-        />
-      </Card>
+      <EditableGitLabPipelines
+        key={currentScope}
+        pipelines={pipelines}
+        disabled={busy || actionBusy}
+        perform={perform}
+        onChanged={load}
+        pollIntervalSeconds={configuration.settings.pipelinePollIntervalSeconds}
+      />
       <PaginationControls
-        busy={busy}
-        onPageChange={setPage}
+        busy={busy || actionBusy}
+        onPageChange={(page) => changeFilters({ page })}
         pagination={pagination}
       />
     </section>

@@ -910,9 +910,9 @@ test.describe("app screenshots", () => {
         // screenshots never capture a transient dash or a false zero total.
         for (const [path, label, count] of [
           ["/github/pull-requests", "Pull Reqs", 11],
-          ["/github/actions", "Actions", 2],
+          ["/github/actions?latest=false", "Actions", 1],
           ["/gitlab/merge-requests", "Merge Reqs", 2],
-          ["/gitlab/pipelines", "Pipelines", 2],
+          ["/gitlab/pipelines", "Pipelines", 1],
         ] as const) {
           await expect(footer.locator(`a[href$="${path}"]`)).toHaveText(
             new RegExp(`^${label}\\s*${count}$`),

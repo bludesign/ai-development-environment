@@ -1,4 +1,6 @@
 import { beforeEach, expect, test, vi } from "vitest";
+import { CREDENTIALS } from "@/services/credentials";
+import { withCredentialMutationLocks } from "@/services/credentials/mutation-locks";
 
 const configuration = vi.hoisted(() => ({
   ttl: 300,
@@ -95,6 +97,60 @@ beforeEach(() => {
   cache.findUnique.mockResolvedValue(null);
   cache.upsert.mockResolvedValue({});
   cache.deleteMany.mockResolvedValue({ count: 0 });
+});
+
+test("rereads the GitLab host and token together when credentials rotate mid-lookup", async () => {
+  const started = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  let version = "old";
+  const credentials = {
+    getJson: vi.fn(async () => ({ baseUrl: `https://${version}.example` })),
+    getText: vi.fn(async () => {
+      started.resolve();
+      await resume.promise;
+      return `${version}-token`;
+    }),
+  };
+  const instance = new GitLabService(
+    credentials as never,
+  ) as unknown as ServiceInternals;
+  const connection = instance.connection();
+  await started.promise;
+  await withCredentialMutationLocks(
+    [CREDENTIALS.gitlabConnectionSettings.id, CREDENTIALS.gitlabAccessToken.id],
+    async () => {
+      version = "new";
+    },
+  );
+  resume.resolve();
+  await expect(connection).resolves.toEqual({
+    baseUrl: "https://new.example",
+    token: "new-token",
+  });
+  expect(credentials.getJson).toHaveBeenCalledTimes(2);
+  expect(credentials.getText).toHaveBeenCalledTimes(2);
+});
+
+test("stops before sending a token if the GitLab host changes on both attempts", async () => {
+  const credentials = {
+    getJson: vi.fn(async () => ({ baseUrl: "https://gitlab.example" })),
+    getText: vi.fn(async () => {
+      await withCredentialMutationLocks(
+        [CREDENTIALS.gitlabConnectionSettings.id],
+        async () => {},
+      );
+      return "test-token";
+    }),
+  };
+  const instance = new GitLabService(
+    credentials as never,
+  ) as unknown as ServiceInternals;
+  const upstream = vi.spyOn(instance, "fetchRaw").mockResolvedValue(response());
+  await expect(instance.get(request)).rejects.toThrow(
+    "Connection credentials changed during lookup",
+  );
+  expect(credentials.getText).toHaveBeenCalledTimes(2);
+  expect(upstream).not.toHaveBeenCalled();
 });
 
 test("coalesces concurrent cache misses, preserves page headers, and does not cache settled promises", async () => {

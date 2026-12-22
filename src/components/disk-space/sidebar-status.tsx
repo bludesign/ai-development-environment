@@ -310,7 +310,7 @@ export function SidebarStatusFooter({
           },
           {
             key: "actions",
-            href: "/github/actions",
+            href: "/github/actions?latest=false",
             icon: PlayCircle,
             count: status?.activity.actions,
           },

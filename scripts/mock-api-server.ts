@@ -1074,13 +1074,22 @@ function githubRest(pathname: string, search: URLSearchParams): unknown {
     return cacheServerRest(pathname.slice("/cache-server".length), search);
   }
 
+  if (/^\/repos\/[^/]+\/[^/]+\/?$/.test(pathname)) {
+    return { default_branch: "main" };
+  }
+  const branch = /^\/repos\/[^/]+\/[^/]+\/branches\/(.+)$/.exec(pathname);
+  if (branch)
+    return { protected: decodeURIComponent(branch[1]!).startsWith("release/") };
+
   const runsMatch = pathname.match(
-    /^\/repos\/([^/]+)\/([^/]+)\/actions\/runs\/?$/,
+    /^\/repos\/([^/]+)\/([^/]+)\/actions\/(?:workflows\/(\d+)\/)?runs\/?$/,
   );
   if (runsMatch) {
     const repository = runsMatch[2]!;
     const runs = WORKFLOW_RUNS.filter(
-      (run) => run.repository.name === repository,
+      (run) =>
+        run.repository.name === repository &&
+        (!runsMatch[3] || String(run.workflow_id) === runsMatch[3]),
     );
     return mockActionsRuns(runs, search);
   }
@@ -1128,7 +1137,14 @@ function githubRest(pathname: string, search: URLSearchParams): unknown {
   }
 
   if (/^\/repos\/[^/]+\/[^/]+\/commits\/[^/]+\/pulls\/?$/.test(pathname)) {
-    return [{ number: 42 }];
+    const repository = pathname.split("/")[3];
+    const number =
+      repository === "web-app"
+        ? ids.pullRequests.number
+        : repository === "api"
+          ? ids.pullRequests.oauthDeviceFlow.number
+          : 121;
+    return [{ number }];
   }
 
   if (/^\/repos\/[^/]+\/[^/]+\/actions\/caches\/?$/.test(pathname)) {

@@ -5,6 +5,7 @@ import {
   CREDENTIALS,
   CredentialService,
   encodeJsonCredential,
+  readConnectionCredentials,
   readConnectionSettings,
   type CacheServerConnectionSettings,
 } from "@/services/credentials";
@@ -394,17 +395,23 @@ export class CacheServerService {
   }
 
   private async requireConfig(): Promise<CacheServerConfig> {
-    const settings = await this.storedSettings();
-    if (!settings) throw new Error("The cache server is not configured");
-    const apiKey = await this.credentials.getText(
+    return readConnectionCredentials(
+      CREDENTIALS.cacheServerSettings,
       CREDENTIALS.cacheServerApiKey,
+      async () => {
+        const settings = await this.storedSettings();
+        if (!settings) throw new Error("The cache server is not configured");
+        const apiKey = await this.credentials.getText(
+          CREDENTIALS.cacheServerApiKey,
+        );
+        if (!apiKey) throw new Error("The cache server is not configured");
+        return {
+          baseUrl: settings.value.baseUrl,
+          apiKey,
+          headers: settings.value.headers,
+        };
+      },
     );
-    if (!apiKey) throw new Error("The cache server is not configured");
-    return {
-      baseUrl: settings.value.baseUrl,
-      apiKey,
-      headers: settings.value.headers,
-    };
   }
 
   private buildUrl(

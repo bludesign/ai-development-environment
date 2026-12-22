@@ -20,6 +20,8 @@ import {
 } from "react";
 
 import { DateTime } from "@/components/common/date-time";
+import { SelectAllCheckbox } from "@/components/common/select-all-checkbox";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -96,22 +98,42 @@ function secondsDuration(seconds: number | null) {
   });
 }
 
+export const pipelineKey = (pipeline: GitLabPipelineView) =>
+  `${pipeline.projectId}:${pipeline.id}`;
+
+type Selection = {
+  selected: Set<string>;
+  onChange: (value: Set<string>) => void;
+  disabled: boolean;
+};
+
 export function GitLabPipelinesTable({
   pipelines,
   onChanged,
   showMergeRequests = true,
   pollIntervalSeconds = 60,
+  selection,
 }: {
   pipelines: GitLabPipelineView[];
   onChanged?: () => Promise<void>;
   showMergeRequests?: boolean;
   pollIntervalSeconds?: number;
+  selection?: Selection;
 }) {
   const t = useTranslations("gitlabPages");
   return (
     <Table>
       <TableHeader>
         <TableRow className="hover:bg-transparent">
+          {selection && (
+            <TableHead className="w-10">
+              <SelectAllCheckbox
+                {...selection}
+                ids={pipelines.map(pipelineKey)}
+                label={t("selectAllPipelines")}
+              />
+            </TableHead>
+          )}
           <TableHead className="w-10">
             <span className="sr-only">{t("expand")}</span>
           </TableHead>
@@ -128,7 +150,7 @@ export function GitLabPipelinesTable({
         {pipelines.length === 0 && (
           <TableRow>
             <TableCell
-              colSpan={showMergeRequests ? 8 : 7}
+              colSpan={(showMergeRequests ? 8 : 7) + (selection ? 1 : 0)}
               className="py-8 text-center text-muted-foreground"
             >
               {t("emptyPipelines")}
@@ -137,7 +159,8 @@ export function GitLabPipelinesTable({
         )}
         {pipelines.map((pipeline) => (
           <PipelineRow
-            key={`${pipeline.projectId}:${pipeline.id}`}
+            key={pipelineKey(pipeline)}
+            selection={selection}
             pipeline={pipeline}
             onChanged={onChanged}
             showMergeRequests={showMergeRequests}
@@ -151,11 +174,13 @@ export function GitLabPipelinesTable({
 
 function PipelineRow({
   pipeline: seed,
+  selection,
   onChanged,
   showMergeRequests,
   pollIntervalSeconds,
 }: {
   pipeline: GitLabPipelineView;
+  selection?: Selection;
   onChanged?: () => Promise<void>;
   showMergeRequests: boolean;
   pollIntervalSeconds: number;
@@ -403,6 +428,14 @@ function PipelineRow({
   };
 
   const highlight = seed.worktreeHighlightColor;
+  const selected = selection?.selected.has(pipelineKey(seed));
+  const toggle = () => {
+    if (!selection || selection.disabled) return;
+    const next = new Set(selection.selected);
+    if (selected) next.delete(pipelineKey(seed));
+    else next.add(pipelineKey(seed));
+    selection.onChange(next);
+  };
   const label = `#${seed.iid ?? seed.id} · ${seed.branch || seed.ref}`;
   const progress = pendingAction
     ? pendingAction.id === "retry"
@@ -429,9 +462,21 @@ function PipelineRow({
           highlight && worktreeHighlightBackgroundClasses[highlight],
         )}
         onClick={(event) => {
-          if (isRowActivation(event)) setExpanded((value) => !value);
+          if (!isRowActivation(event)) return;
+          if (selection) toggle();
+          else setExpanded((value) => !value);
         }}
       >
+        {selection && (
+          <TableCell>
+            <Checkbox
+              aria-label={t("selectPipeline", { pipeline: label })}
+              disabled={selection.disabled}
+              checked={selected}
+              onCheckedChange={toggle}
+            />
+          </TableCell>
+        )}
         <TableCell
           className={cn(
             "pr-0",
@@ -518,7 +563,7 @@ function PipelineRow({
             <DropdownMenuTrigger asChild>
               <Button
                 aria-label={`${t("actions")}: ${label}`}
-                disabled={busy}
+                disabled={busy || Boolean(selection)}
                 size="icon-sm"
                 variant="outline"
               >
@@ -592,7 +637,7 @@ function PipelineRow({
         <TableRow className="bg-muted/20 hover:bg-muted/20">
           <TableCell
             className="whitespace-normal p-4"
-            colSpan={showMergeRequests ? 8 : 7}
+            colSpan={(showMergeRequests ? 8 : 7) + (selection ? 1 : 0)}
           >
             {actionError && (
               <Alert className="mb-3" variant="destructive">
@@ -663,7 +708,7 @@ function PipelineRow({
                   jobs && (
                     <GitLabPipelineJobs
                       jobs={jobs}
-                      busy={busy}
+                      busy={busy || Boolean(selection)}
                       pendingJobId={
                         pendingAction?.id.startsWith("job:")
                           ? pendingAction.id.slice(4)

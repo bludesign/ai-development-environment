@@ -206,3 +206,31 @@ test("configuration preflight failures stop a combined action before native requ
   ).rejects.toThrow("Configure");
   expect(native).not.toHaveBeenCalled();
 });
+
+test.each(
+  (
+    [
+      [],
+      [job("success", "NATIVE", "SUCCESS")],
+      [{ ...job("disabled", "EXTERNAL", "FAILED"), canRetry: false }],
+    ] as GitLabJobView[][]
+  ).map((jobs) => ({ jobs })),
+)(
+  "skips a stale bulk selection when eligible work disappears",
+  async ({ jobs }) => {
+    const { service, native, external } = setup(jobs);
+    expect(
+      await service.dispatchPipelineAction(
+        "21",
+        "94",
+        "RETRY",
+        "MANUAL",
+        undefined,
+        undefined,
+        true,
+      ),
+    ).toMatchObject({ skipped: true, execution: null });
+    expect(native).not.toHaveBeenCalled();
+    expect(external).not.toHaveBeenCalled();
+  },
+);

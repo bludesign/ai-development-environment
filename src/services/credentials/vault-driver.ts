@@ -8,10 +8,42 @@ import {
   type AdoptableCredential,
   type CredentialDriver,
 } from "./driver";
-import { CREDENTIAL_KINDS, type CredentialDescriptor } from "./types";
-import type { CredentialKind } from "./types";
+import {
+  CREDENTIAL_KINDS,
+  type CredentialDescriptor,
+  type CredentialKind,
+} from "./types";
 
 const VAULT_REQUEST_TIMEOUT_MS = 10_000;
+const VAULT_READ_BUDGET_MS = 12_000;
+const VAULT_MAX_READ_ATTEMPTS = 2;
+const TRANSIENT_CODES = [
+  "ETIMEDOUT",
+  "ECONNRESET",
+  "UND_ERR_SOCKET",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT",
+];
+const RETRYABLE_READ_FAILURES = new Set([
+  ...TRANSIENT_CODES,
+  "TIMEOUT",
+  "HTTP 502",
+  "HTTP 503",
+  "HTTP 504",
+]);
+const SAFE_TRANSPORT_CODES = new Set([
+  ...TRANSIENT_CODES,
+  "UND_ERR_RES_EXCEEDED_MAX_SIZE",
+  "ENOTFOUND",
+  "ECONNREFUSED",
+  "CERT_HAS_EXPIRED",
+  "ERR_TLS_CERT_ALTNAME_INVALID",
+  "DEPTH_ZERO_SELF_SIGNED_CERT",
+  "SELF_SIGNED_CERT_IN_CHAIN",
+  "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+]);
+
 // A supported 20 MiB p12 is base64-encoded by its owning JSON credential and then again
 // for Vault storage. Keep enough headroom for both expansions and Vault's response envelope.
 const VAULT_MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
@@ -44,12 +76,15 @@ function ownerIdFromPath(credentialId: string): string | null {
   return segments.length >= 3 ? segments[1] : null;
 }
 
-function parseVaultPayload(body: string, credentialId: string): VaultPayload {
+function parseVaultPayload(
+  body: string,
+  credentialId: string,
+): VaultPayload | null {
   let parsed: unknown;
   try {
     parsed = JSON.parse(body);
   } catch {
-    throw new Error("Vault returned an invalid credential payload");
+    return null;
   }
   const data = (parsed as { data?: { data?: Record<string, unknown> } } | null)
     ?.data?.data;
@@ -62,7 +97,7 @@ function parseVaultPayload(body: string, credentialId: string): VaultPayload {
     typeof kind !== "string" ||
     !KNOWN_KINDS.has(kind)
   ) {
-    throw new Error("Vault returned an invalid credential payload");
+    return null;
   }
   const ownerId = data.ownerId;
   return {
@@ -77,17 +112,32 @@ function parseVaultPayload(body: string, credentialId: string): VaultPayload {
   };
 }
 
-function errorCode(error: unknown): string | null {
-  if (
-    typeof error === "object" &&
-    error !== null &&
-    "code" in error &&
-    typeof (error as { code: unknown }).code === "string"
-  ) {
-    return (error as { code: string }).code;
+// Only fixed categories may reach Action Center. A DOMException's numeric
+// code (including 23) is not enough to identify a timeout.
+function transportFailure(error: unknown, signal: AbortSignal): string {
+  if (signal.aborted) return "TIMEOUT";
+  for (let depth = 0; depth < 2; depth++) {
+    if (!error || typeof error !== "object") break;
+    const { name, code, cause } = error as NodeJS.ErrnoException;
+    if (
+      name === "AbortError" ||
+      code === "ABORT_ERR" ||
+      code === "UND_ERR_ABORT" ||
+      code === "UND_ERR_ABORTED"
+    ) {
+      return "ABORTED";
+    }
+    if (name === "TimeoutError") return "TIMEOUT";
+    if (typeof code === "string") {
+      return SAFE_TRANSPORT_CODES.has(code) ? code : "UNKNOWN";
+    }
+    error = cause;
   }
-  return null;
+  return "UNKNOWN";
 }
+
+type VaultRequestOptions = { method: "GET" | "POST" | "DELETE"; body?: string };
+type VaultResponse = { statusCode: number; body: string };
 
 export class VaultCredentialDriver implements CredentialDriver {
   readonly storageType = "vault" as const;
@@ -127,7 +177,12 @@ export class VaultCredentialDriver implements CredentialDriver {
           bodyTimeout: VAULT_REQUEST_TIMEOUT_MS,
           maxResponseSize: VAULT_MAX_RESPONSE_BYTES,
         });
-      })();
+      })().catch(() => {
+        throw new CredentialStoreOperationError(
+          "Vault TLS configuration could not be initialized",
+          "VAULT_CONFIGURATION_INVALID",
+        );
+      });
     }
     return this.dispatcherPromise;
   }
@@ -174,61 +229,141 @@ export class VaultCredentialDriver implements CredentialDriver {
     return headers;
   }
 
-  private async call(
-    operation: "read" | "list" | "write" | "delete",
+  private async requestOnce(
+    dispatcher: Dispatcher,
     url: string,
-    init: { method: "GET" | "POST" | "DELETE"; body?: string },
-  ): Promise<{ statusCode: number; body: string }> {
+    init: VaultRequestOptions,
+    timeoutMs: number,
+  ): Promise<VaultResponse | { failure: string }> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
       const response = await this.requestImplementation(url, {
         method: init.method,
         headers: this.headers(Boolean(init.body)),
         body: init.body,
-        dispatcher: await this.dispatcher(),
-        signal: AbortSignal.timeout(VAULT_REQUEST_TIMEOUT_MS),
-        headersTimeout: VAULT_REQUEST_TIMEOUT_MS,
-        bodyTimeout: VAULT_REQUEST_TIMEOUT_MS,
+        dispatcher,
+        signal: controller.signal,
+        headersTimeout: timeoutMs,
+        bodyTimeout: timeoutMs,
       });
-      return {
-        statusCode: response.statusCode,
-        body: await response.body.text(),
-      };
+      const { statusCode } = response;
+      if (statusCode < 200 || statusCode >= 300) {
+        // No operation needs Vault's error body. Cancel it immediately so a
+        // stalled or broken stream cannot turn a 403 or 404 into a retry.
+        controller.abort();
+        return { statusCode, body: "" };
+      }
+      return { statusCode, body: await response.body.text() };
     } catch (error) {
-      const code = errorCode(error);
-      throw new Error(
-        `Vault credential ${operation} failed${code ? ` (${code})` : ""}`,
-      );
+      const failure = transportFailure(error, controller.signal);
+      controller.abort();
+      return { failure };
+    } finally {
+      clearTimeout(timer);
     }
   }
 
-  private async read(credentialId: string): Promise<VaultPayload | null> {
-    const response = await this.call(
-      "read",
-      this.endpoint("data", credentialId),
-      { method: "GET" },
+  private async call(
+    operation: "list" | "write" | "delete",
+    url: string,
+    init: VaultRequestOptions,
+  ): Promise<VaultResponse> {
+    const result = await this.requestOnce(
+      await this.dispatcher(),
+      url,
+      init,
+      VAULT_REQUEST_TIMEOUT_MS,
     );
-    if (response.statusCode === 404) return null;
-    if (response.statusCode < 200 || response.statusCode >= 300) {
+    if ("failure" in result) {
       throw new Error(
-        `Vault credential read failed (HTTP ${response.statusCode})`,
+        `Vault credential ${operation} failed (${result.failure})`,
       );
     }
-    return parseVaultPayload(response.body, credentialId);
+    return result;
   }
 
-  async get(descriptor: CredentialDescriptor): Promise<Buffer | null> {
-    const payload = await this.read(descriptor.id);
-    if (!payload) return null;
-    if (payload.kind !== descriptor.kind) {
-      throw new Error("Vault returned an invalid credential payload");
+  private async read(
+    credentialId: string,
+    expectedKind?: CredentialKind,
+    isCurrent?: () => boolean,
+  ): Promise<VaultPayload | null> {
+    const url = this.endpoint("data", credentialId);
+    const start = performance.now();
+    const deadline = start + VAULT_READ_BUDGET_MS;
+    const dispatcher = await this.dispatcher().catch(() => null);
+    let attempts = 0;
+    let failure = dispatcher ? "TIMEOUT" : "CONFIGURATION";
+    while (dispatcher && attempts < VAULT_MAX_READ_ATTEMPTS) {
+      if (attempts > 0) {
+        const delay = 100 + Math.floor(Math.random() * 151);
+        if (performance.now() + delay >= deadline) break;
+        await new Promise((resolve) => setTimeout(resolve, delay));
+      }
+      // A write can begin and even roll back while the dispatcher or retry
+      // timer is pending. Never send a new GET for a superseded read.
+      if (isCurrent?.() === false) {
+        failure = "credential changed";
+        break;
+      }
+      // Recheck after the jitter: a busy event loop can wake up late.
+      const timeout = Math.min(
+        VAULT_REQUEST_TIMEOUT_MS,
+        Math.floor(deadline - performance.now()),
+      );
+      if (timeout <= 0) break;
+      attempts++;
+      const result = await this.requestOnce(
+        dispatcher,
+        url,
+        { method: "GET" },
+        timeout,
+      );
+      // The original GET may finish with its pre-write value. A retry must
+      // also stay in the original read group through response consumption.
+      if (attempts > 1 && isCurrent?.() === false) {
+        failure = "credential changed";
+      } else if ("failure" in result) {
+        failure = result.failure;
+      } else if (result.statusCode === 404) {
+        return null;
+      } else if (result.statusCode < 200 || result.statusCode >= 300) {
+        failure = `HTTP ${result.statusCode}`;
+      } else {
+        const payload = parseVaultPayload(result.body, credentialId);
+        if (
+          payload &&
+          (expectedKind === undefined || payload.kind === expectedKind)
+        ) {
+          return payload;
+        }
+        failure = "invalid credential payload";
+      }
+
+      if (!RETRYABLE_READ_FAILURES.has(failure)) break;
     }
-    return Buffer.from(payload.value, "base64");
+
+    const elapsed = Math.round(performance.now() - start);
+    throw new Error(
+      `Vault credential read failed (${failure}, ${attempts} attempt${attempts === 1 ? "" : "s"}, ${elapsed} ms)`,
+    );
+  }
+
+  async get(
+    descriptor: CredentialDescriptor,
+    isCurrent?: () => boolean,
+  ): Promise<Buffer | null> {
+    const payload = await this.read(descriptor.id, descriptor.kind, isCurrent);
+    return payload ? Buffer.from(payload.value, "base64") : null;
   }
 
   // Adoption only needs to know what a stored secret is, so the value is parsed for
   // validation and then dropped rather than returned to the caller.
-  async describe(credentialId: string): Promise<AdoptableCredential | null> {
-    const payload = await this.read(credentialId);
+  async describe(
+    credentialId: string,
+    isCurrent?: () => boolean,
+  ): Promise<AdoptableCredential | null> {
+    const payload = await this.read(credentialId, undefined, isCurrent);
     if (!payload) return null;
     return {
       id: credentialId,

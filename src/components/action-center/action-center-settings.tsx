@@ -29,6 +29,8 @@ const CHECKBOX_FIELDS = [
   "showWorktreesWithoutRequestInSidebar",
   "confirmClearAllNotifications",
   "showIntegrationCountsInSidebar",
+  "showAllPipelines",
+  "includeCheckedOutBranches",
   "showWorktreeCountsInSidebar",
 ] as const;
 const FIELDS = ["maximumRequestAgeDays", ...CHECKBOX_FIELDS].join(" ");
@@ -38,7 +40,11 @@ const SIDEBAR_PARENTS: Partial<Record<CheckboxField, CheckboxField>> = {
   showWorktreesWithoutRequestInSidebar:
     "showWorktreesWithoutRequestInActionCenter",
 };
-const OPT_IN_FIELDS = Object.values(SIDEBAR_PARENTS);
+const PIPELINE_OPTIONS: CheckboxField[] = [
+  "showAllPipelines",
+  "includeCheckedOutBranches",
+];
+const OPT_IN_FIELDS = [...Object.values(SIDEBAR_PARENTS), ...PIPELINE_OPTIONS];
 type Settings = Record<CheckboxField, boolean> & {
   maximumRequestAgeDays: number;
 };
@@ -48,6 +54,8 @@ export function ActionCenterSettingsCard() {
   const help: Partial<Record<CheckboxField, string>> = {
     showWorktreesWithoutRequestInActionCenter: t("worktreesWithoutRequestHelp"),
     showIntegrationCountsInSidebar: t("integrationCountsHelp"),
+    showAllPipelines: t("allPipelinesHelp"),
+    includeCheckedOutBranches: t("checkedOutBranchesHelp"),
   };
   const id = useId();
   const [settings, setSettings] = useState<Settings | null>(null);
@@ -122,7 +130,10 @@ export function ActionCenterSettingsCard() {
           return (
             <div
               key={key}
-              className={cn("flex items-start gap-2", parent && "ms-6")}
+              className={cn(
+                "flex items-start gap-2",
+                (parent || PIPELINE_OPTIONS.includes(key)) && "ms-6",
+              )}
             >
               <Checkbox
                 id={fieldId}
@@ -131,6 +142,8 @@ export function ActionCenterSettingsCard() {
                 disabled={
                   !settings ||
                   busy ||
+                  (key === "includeCheckedOutBranches" &&
+                    settings.showAllPipelines) ||
                   (parent !== undefined && !settings[parent])
                 }
                 onCheckedChange={(checked) =>

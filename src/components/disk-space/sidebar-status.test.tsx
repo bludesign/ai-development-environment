@@ -311,7 +311,9 @@ describe("SidebarStatusFooter", () => {
       expect(
         screen.queryByRole("link", { name: new RegExp(`^${label}`) }),
       ).toBeNull();
-    expect(document.querySelector('a[href="/github/actions"]')).toBeNull();
+    expect(
+      document.querySelector('a[href="/github/actions?latest=false"]'),
+    ).toBeNull();
     expect(screen.getByRole("link", { name: /^Dirty/ })).toBeDefined();
     sidebarStatus.settings.showIntegrationCountsInSidebar = true;
     sidebarStatus.settings.showWorktreeCountsInSidebar = false;
@@ -344,7 +346,7 @@ describe("SidebarStatusFooter", () => {
     await screen.findByText("$1.25");
     const counters = [
       ["Pull Reqs", "/github/pull-requests", "12", github],
-      ["Actions", "/github/actions", "6", github],
+      ["Actions", "/github/actions?latest=false", "6", github],
       ["Merge Reqs", "/gitlab/merge-requests", "8", gitlab],
       ["Pipelines", "/gitlab/pipelines", "3", gitlab],
     ] as const;
@@ -391,7 +393,7 @@ describe("SidebarStatusFooter", () => {
       ).toBeDefined();
     }
     for (const [label, href] of [
-      ["Actions", "/github/actions"],
+      ["Actions", "/github/actions?latest=false"],
       ["Pipelines", "/gitlab/pipelines"],
     ]) {
       const link = screen
@@ -444,7 +446,10 @@ describe("SidebarStatusFooter", () => {
     expect(
       screen
         .queryAllByRole("link", { name: /^Actions/ })
-        .some((link) => link.getAttribute("href") === "/github/actions"),
+        .some(
+          (link) =>
+            link.getAttribute("href") === "/github/actions?latest=false",
+        ),
     ).toBe(false);
   });
 
@@ -505,7 +510,7 @@ describe("SidebarStatusFooter", () => {
   test.each([
     ["Workflows", "/dashboard/workflows"],
     ["Pull Reqs", "/github/pull-requests"],
-    ["Actions", "/github/actions"],
+    ["Actions", "/github/actions?latest=false"],
     ["Merge Reqs", "/gitlab/merge-requests"],
     ["Pipelines", "/gitlab/pipelines"],
   ])(

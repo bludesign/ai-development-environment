@@ -9,7 +9,10 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
-import { controlPlaneRequest } from "@/lib/control-plane-client";
+import {
+  controlPlaneRequest,
+  onControlPlaneRecovery,
+} from "@/lib/control-plane-client";
 import {
   clearMergeOperation,
   gitlabMergeOperationKey,
@@ -766,10 +769,20 @@ describe("GitLabPipelinesPage", () => {
   afterEach(() => {
     window.history.replaceState(null, "", "/");
   });
-  const mockPage = () => {
+  const mockPage = (
+    settings = { showAllPipelines: false, includeCheckedOutBranches: false },
+  ) => {
     requestMock.mockImplementation(async (query) => {
       if (query.includes("GitLabPageConfiguration"))
-        return configuration as never;
+        return {
+          ...configuration,
+          gitlabProjects: [...configuration.gitlabProjects],
+          actionCenterSettings: settings,
+        } as never;
+      if (query.includes("query GitLabPipelineEligibility"))
+        return {
+          gitlabPipeline: { canRetry: true, canCancel: false },
+        } as never;
       if (query.includes("query GitLabPipelines"))
         return {
           gitlabPipelines: {
@@ -879,10 +892,11 @@ describe("GitLabPipelinesPage", () => {
       )?.[1],
     ).toEqual({
       projectId: "project-1",
-      scope: "RELEVANT",
+      scope: "MINE",
       page: 3,
+      perPage: 25,
       ref: "feature/api",
-      status: "FAILED",
+      statuses: ["FAILED"],
       source: "push",
     });
     fireEvent.change(
@@ -904,6 +918,163 @@ describe("GitLabPipelinesPage", () => {
       "release",
     );
     expect(new URLSearchParams(window.location.search).get("page")).toBeNull();
+  });
+
+  test("reads the saved default, honors repeated URL statuses, and restores filters on history navigation", async () => {
+    mockPage({ showAllPipelines: true, includeCheckedOutBranches: true });
+    const last = () =>
+      requestMock.mock.calls
+        .filter(([query]) => query.includes("query GitLabPipelines"))
+        .at(-1)?.[1];
+    const view = render(<GitLabPipelinesPage />);
+    await waitFor(() =>
+      expect(last()).toMatchObject({ scope: "ALL", statuses: [], perPage: 25 }),
+    );
+    view.rerender(
+      <GitLabPipelinesPage initialSearch="scope=RELEVANT&status=RUNNING&status=FAILED&status=RUNNING&perPage=200&page=3" />,
+    );
+    await waitFor(() =>
+      expect(last()).toMatchObject({
+        scope: "RELEVANT",
+        statuses: ["RUNNING", "FAILED"],
+        perPage: 200,
+        page: 3,
+      }),
+    );
+    window.history.replaceState(
+      null,
+      "",
+      "/gitlab/pipelines?scope=MINE&status=FAILED",
+    );
+    act(() => {
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    });
+    await waitFor(() =>
+      expect(last()).toMatchObject({
+        scope: "MINE",
+        statuses: ["FAILED"],
+        perPage: 25,
+        page: 1,
+      }),
+    );
+  });
+
+  test("retains local filter changes and selected pipelines through a reconnect", async () => {
+    mockPage();
+    const recovery = vi.mocked(onControlPlaneRecovery);
+    recovery.mockClear();
+    render(<GitLabPipelinesPage initialSearch="page=3" />);
+    await screen.findByRole("button", { name: /Show jobs for/ });
+    fireEvent.change(
+      screen.getByRole("textbox", { name: "Filter by branch" }),
+      {
+        target: { value: "release" },
+      },
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Apply filters" }));
+    await screen.findByRole("button", { name: /Show jobs for/ });
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    fireEvent.click(
+      screen.getByRole("checkbox", { name: /Select all pipelines/ }),
+    );
+    await screen.findByRole("button", { name: "Retry (1)" });
+    requestMock.mockClear();
+    await act(async () => {
+      for (const [listener] of recovery.mock.calls) listener();
+    });
+    await act(() => new Promise<void>((resolve) => setTimeout(resolve, 0)));
+    expect(
+      requestMock.mock.calls.find(([query]) =>
+        query.includes("query GitLabPipelines"),
+      )?.[1],
+    ).toMatchObject({ ref: "release", page: 1 });
+    expect(screen.getByRole("button", { name: "Retry (1)" })).toBeDefined();
+  });
+
+  test("searches projects by keyboard and keeps the checkbox menu open for multi-select", async () => {
+    mockPage({ showAllPipelines: false, includeCheckedOutBranches: true });
+    render(<GitLabPipelinesPage />);
+    await screen.findByRole("button", { name: /Show jobs for/ });
+    fireEvent.click(screen.getByRole("combobox", { name: "Project" }));
+    const search = screen.getByRole("combobox", { name: "Search projects…" });
+    fireEvent.change(search, { target: { value: "widgets" } });
+    expect(
+      await screen.findByRole("option", { name: "acme/widgets" }),
+    ).toBeDefined();
+    fireEvent.keyDown(search, { key: "Enter" });
+    await waitFor(() =>
+      expect(screen.queryByRole("option", { name: "acme/widgets" })).toBeNull(),
+    );
+    fireEvent.keyDown(screen.getByRole("button", { name: "Status" }), {
+      key: "Enter",
+    });
+    fireEvent.click(
+      await screen.findByRole("menuitemcheckbox", { name: "Running" }),
+    );
+    fireEvent.click(
+      await screen.findByRole("menuitemcheckbox", { name: "Failed" }),
+    );
+    await waitFor(() =>
+      expect(requestMock.mock.calls.at(-1)?.[1]).toMatchObject({
+        scope: "RELEVANT",
+        statuses: ["RUNNING", "FAILED"],
+      }),
+    );
+    expect(
+      new URLSearchParams(window.location.search).getAll("status"),
+    ).toEqual(["RUNNING", "FAILED"]);
+    fireEvent.click(
+      screen.getByRole("menuitemcheckbox", { name: "All statuses" }),
+    );
+    await waitFor(() =>
+      expect(requestMock.mock.calls.at(-1)?.[1]).toMatchObject({
+        statuses: [],
+      }),
+    );
+  });
+
+  test("remembers page size locally, resets page and drops selection when it changes", async () => {
+    mockPage();
+    const values = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => values.get(key) ?? null,
+      setItem: (key: string, value: string) => values.set(key, value),
+    });
+    try {
+      const view = render(<GitLabPipelinesPage initialSearch="page=3" />);
+      await screen.findByRole("button", { name: /Show jobs for/ });
+      fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+      const check = screen.getByRole("checkbox", {
+        name: /Select all pipelines/,
+      });
+      fireEvent.click(check);
+      fireEvent.keyDown(
+        screen.getByRole("combobox", { name: "Items per page" }),
+        { key: "Enter" },
+      );
+      fireEvent.click(
+        await screen.findByRole("option", { name: "150 per page" }),
+      );
+      await waitFor(() =>
+        expect(requestMock.mock.calls.at(-1)?.[1]).toMatchObject({
+          page: 1,
+          perPage: 150,
+        }),
+      );
+      expect(
+        screen.queryByRole("checkbox", { name: /Select all pipelines/ }),
+      ).toBeNull();
+      view.unmount();
+      requestMock.mockClear();
+      render(<GitLabPipelinesPage initialSearch="" />);
+      await waitFor(() =>
+        expect(requestMock.mock.calls.at(-1)?.[1]).toMatchObject({
+          perPage: 150,
+        }),
+      );
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   test("labels incremental pipeline totals until the remaining history is exhausted", async () => {

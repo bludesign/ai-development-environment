@@ -318,6 +318,10 @@ type ActionCenterSettings {
   confirmClearAllNotifications: Boolean!
   "Show provider request and CI counters and enable their dedicated polling."
   showIntegrationCountsInSidebar: Boolean!
+  "Include all users' runs in both counters and initial page filters."
+  showAllPipelines: Boolean!
+  "Also include checked-out branches unless default, protected, or already covered by all pipelines."
+  includeCheckedOutBranches: Boolean!
   "Show dirty worktree and non-default branch counters in the sidebar."
   showWorktreeCountsInSidebar: Boolean!
   "Show worktrees with staged or unstaged changes as needing attention."
@@ -346,6 +350,10 @@ input SaveActionCenterSettingsInput {
   confirmClearAllNotifications: Boolean
   "Show provider request and CI counters and enable their dedicated polling."
   showIntegrationCountsInSidebar: Boolean
+  "Show runs from all users and branches. Overrides the checkout preference."
+  showAllPipelines: Boolean
+  "Include checked-out branches other than default or protected branches."
+  includeCheckedOutBranches: Boolean
   "Show dirty worktree and non-default branch counters in the sidebar."
   showWorktreeCountsInSidebar: Boolean
   "Show worktrees with staged or unstaged changes as needing attention."

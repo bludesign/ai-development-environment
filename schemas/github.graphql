@@ -1,3 +1,13 @@
+"Select workflow runs by their relationship to the connected GitHub account."
+enum GitHubActionsScope {
+  "Runs associated with pull requests authored by the connected account."
+  MINE
+  "Authored pull requests plus checked-out branches other than default or protected branches."
+  RELEVANT
+  "Runs from all users and branches."
+  ALL
+}
+
 "Values supported for GitHub pull request."
 enum GitHubPullRequestScope {
   "Limits the operation to mine."
@@ -1523,6 +1533,8 @@ extend type Query {
   ): GitHubRepositoryCandidatePage!
   "Returns a GitHub actions workflow run page."
   githubActionsWorkflowRuns(
+    "Filter by authored pull requests and eligible checkouts. Omit to include all runs."
+    scope: GitHubActionsScope
     "The source used to filter or perform the operation."
     source: GitHubRequestSource!
     "Identifier of the codebase repository. Omit it to leave this dimension unfiltered."

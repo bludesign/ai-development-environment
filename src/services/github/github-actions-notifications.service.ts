@@ -33,6 +33,7 @@ import {
   observeGitHubRateLimit,
   type GitHubRateLimitMetadata,
 } from "./github-rate-limit";
+import { workflowRunScope, type GitHubRunScope } from "./github-run-scope";
 import { GITHUB_REST_OPERATIONS } from "./github-rest-operations";
 import { GitHubPipelineStatusService } from "./github-pipeline-status.service";
 import { normalizePipelineState } from "./pipeline-status";
@@ -60,6 +61,7 @@ type RepositoryTarget = {
 };
 
 type WorkflowRun = {
+  scope?: GitHubRunScope;
   id: string;
   workflowId: string;
   runAttempt: number;
@@ -149,6 +151,10 @@ function webhookWorkflowRun(
       text(workflow?.display_title) ?? text(workflow?.name) ?? "Workflow run",
     status: text(workflow?.status)?.toLowerCase() ?? "unknown",
     conclusion: text(workflow?.conclusion)?.toLowerCase() ?? null,
+    scope: workflowRunScope(
+      workflow ?? {},
+      `${target.owner}/${target.repository}`,
+    ),
     headBranch: text(workflow?.head_branch),
     headSha: text(workflow?.head_sha),
     pullRequests: workflowPullRequests(workflow?.pull_requests),
@@ -1019,6 +1025,10 @@ export class GitHubActionsNotificationsService {
               text(run.display_title) ?? text(run.name) ?? "Workflow run",
             status: text(run.status)?.toLowerCase() ?? "unknown",
             conclusion: text(run.conclusion)?.toLowerCase() ?? null,
+            scope: workflowRunScope(
+              run,
+              `${target.owner}/${target.repository}`,
+            ),
             headBranch: text(run.head_branch),
             headSha: text(run.head_sha),
             pullRequests: workflowPullRequests(run.pull_requests),

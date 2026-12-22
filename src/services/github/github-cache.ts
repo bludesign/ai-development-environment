@@ -42,6 +42,7 @@ type QueryInput<T> = {
   operation: string;
   query: string;
   normalizedQuery: string;
+  accountKey?: string;
   variables: Record<string, unknown>;
   force?: boolean;
   /** Forced reads must start after any fetch already running for this key. */
@@ -173,12 +174,14 @@ export class GitHubCache {
     authentication: GitHubAuthentication;
     endpoint: string;
     normalizedQuery: string;
+    accountKey?: string;
     variables: Record<string, unknown>;
   }): string {
     return createHash("sha256")
       .update(
         stableStringify({
           authentication: input.authentication,
+          ...(input.accountKey ? { accountKey: input.accountKey } : {}),
           endpoint: input.endpoint,
           query: input.normalizedQuery,
           variables: input.variables,
