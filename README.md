@@ -87,9 +87,9 @@ filters do not protect rows from deletion. Separators stay in place and do
 not count toward either limit. Clearing a limit stops future trimming without
 restoring deleted rows.
 
-For source installations, apply the `20261224000000_telemetry_row_limits`
-migration with `npm run db:deploy` and start the updated server before
-updating the iOS client. The migration preserves existing history.
+For source installations, run `npm run db:deploy` to apply the row limit
+and entry count migrations, then start the updated server before updating
+the iOS client. Both migrations preserve existing history.
 
 ## Handoff and universal links for iPhone and iPad
 

@@ -342,6 +342,12 @@ export function registerTelemetryPageTests(
         expect(liveMessage.closest("tr")?.className).toContain("bg-primary/10");
         expect(screen.getByText("2 of 2")).toBeTruthy();
 
+        fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+        for (const row of screen.getAllByRole("checkbox", {
+          name: "Select row",
+        })) {
+          fireEvent.click(row);
+        }
         timelineItems = [liveLog];
         await act(async () => {
           sink.next({
@@ -350,6 +356,11 @@ export function registerTelemetryPageTests(
         });
         expect(await screen.findByText("1 of 1")).toBeTruthy();
         expect(screen.queryByText("Checkout completed")).toBeNull();
+        fireEvent.click(screen.getByRole("button", { name: "Clear selected" }));
+        expect(request).toHaveBeenCalledWith(
+          expect.stringContaining("mutation ClearSelectedTelemetry"),
+          { selection: { ids: [liveLog.id] } },
+        );
       });
 
       test("sends text, glob, or regex search through the shared timeline input", async () => {
@@ -459,6 +470,13 @@ export function registerTelemetryPageTests(
         timelineItems = [log, { ...log, id: "old", message: "Old log" }];
         render(<TelemetryPage view="UNIFIED" />);
         await screen.findByText("2 of 2");
+        fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+        fireEvent.click(
+          within(screen.getByText("Old log").closest("tr")!).getByRole(
+            "checkbox",
+          ),
+        );
+        expect(screen.getByText("1 selected")).toBeTruthy();
         fireEvent.click(screen.getByTitle("Settings"));
         const dialog = within(await screen.findByRole("dialog"));
         expect(dialog.getAllByPlaceholderText("Unlimited")).toHaveLength(2);
@@ -493,6 +511,18 @@ export function registerTelemetryPageTests(
         );
         expect(await screen.findByText("1 of 1")).toBeTruthy();
         expect(screen.queryByText("Old log")).toBeNull();
+        expect(
+          screen
+            .getByRole("button", { name: "Clear selected" })
+            .hasAttribute("disabled"),
+        ).toBe(true);
+        fireEvent.click(screen.getByRole("button", { name: "Export" }));
+        expect(
+          await screen.findByText(
+            "Export every row matching the current search and filters.",
+          ),
+        ).toBeTruthy();
+        fireEvent.click(screen.getByRole("button", { name: "Close" }));
         expect(request).toHaveBeenCalledWith(
           expect.stringContaining("saveTelemetrySettings"),
           {
@@ -503,6 +533,42 @@ export function registerTelemetryPageTests(
         fireEvent.click(screen.getByTitle("Settings"));
         expect(await screen.findByDisplayValue("1")).toBeTruthy();
         expect(screen.getByDisplayValue("2147483647")).toBeTruthy();
+      });
+
+      test("confirms only submitted changes when a reverted limit changes on another device", async () => {
+        settings = { ...settings, consoleRowLimit: 50, analyticsRowLimit: 100 };
+        render(<TelemetryPage view="UNIFIED" />);
+        await screen.findByText("1 of 1");
+        fireEvent.click(screen.getByTitle("Settings"));
+        const dialog = within(await screen.findByRole("dialog"));
+        const analytics = dialog.getByDisplayValue("100");
+        fireEvent.change(analytics, { target: { value: "200" } });
+        fireEvent.change(analytics, { target: { value: "100" } });
+        fireEvent.change(dialog.getByDisplayValue("50"), {
+          target: { value: "25" },
+        });
+        fireEvent.click(dialog.getByRole("button", { name: "Save settings" }));
+        const warning = within(await screen.findByRole("alertdialog"));
+
+        settings = {
+          ...settings,
+          analyticsRowLimit: 1000,
+          updatedAt: "2026-07-20T16:05:00.000Z",
+        };
+        await act(async () => {
+          subscription("telemetrySettingsChanged").next({
+            data: {
+              telemetrySettingsChanged: { updatedAt: settings.updatedAt },
+            },
+          });
+        });
+        fireEvent.click(warning.getByRole("button", { name: "Apply limits" }));
+        await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+        expect(request).toHaveBeenCalledWith(
+          expect.stringContaining("saveTelemetrySettings"),
+          { input: { consoleRowLimit: 25 }, origin: window.location.origin },
+        );
+        expect(settings.analyticsRowLimit).toBe(1000);
       });
 
       test("updates untouched limits live without losing a draft and discards edits on cancel", async () => {

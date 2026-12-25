@@ -150,6 +150,10 @@ const SETTINGS_FIELDS = `
 
 const ROW_LIMIT_FIELDS = ["consoleRowLimit", "analyticsRowLimit"] as const;
 type RowLimitField = (typeof ROW_LIMIT_FIELDS)[number];
+type RowLimitSubmission = {
+  changes: Partial<Pick<TelemetrySettingsView, RowLimitField>>;
+  reductions: TelemetryView[];
+};
 
 const ARRIVAL_HIGHLIGHT_MS = 1_400;
 
@@ -530,6 +534,24 @@ export function TelemetryPage({ view }: { view: TelemetryView }) {
           generation !== timelineRequestGeneration.current
         )
           return;
+        // A live retention pass can evict selected rows. Only compare complete
+        // results so rows pushed onto another page keep their selection.
+        if (reconcile && !page.nextCursor) {
+          const previous = entriesRef.current;
+          const prune = (current: Set<string>) => {
+            if (!current.size) return current;
+            const remaining = new Set(page.items.map((entry) => entry.id));
+            const next = new Set(current);
+            for (const entry of previous) {
+              if (entry.entryType !== "SEPARATOR" && !remaining.has(entry.id)) {
+                next.delete(entry.id);
+              }
+            }
+            return next.size === current.size ? current : next;
+          };
+          setSelected(prune);
+          setExcluded(prune);
+        }
         setEntries((current) =>
           append
             ? [
@@ -828,6 +850,13 @@ export function TelemetryPage({ view }: { view: TelemetryView }) {
     }
   };
 
+  const resetSelection = () => {
+    setSelected(new Set());
+    setExcluded(new Set());
+    setSelectionRanges([]);
+    setSelectAll(false);
+  };
+
   const clearSelected = async () => {
     const rangedSelection: TelemetrySelection = {
       ids: [...selected],
@@ -851,10 +880,7 @@ export function TelemetryPage({ view }: { view: TelemetryView }) {
             : { ids: [...selected] },
       },
     );
-    setSelected(new Set());
-    setExcluded(new Set());
-    setSelectionRanges([]);
-    setSelectAll(false);
+    resetSelection();
     await refresh();
   };
 
@@ -962,10 +988,7 @@ export function TelemetryPage({ view }: { view: TelemetryView }) {
                 ),
               ]}
               onChanged={() => {
-                setSelected(new Set());
-                setExcluded(new Set());
-                setSelectionRanges([]);
-                setSelectAll(false);
+                resetSelection();
                 return refresh();
               }}
             />
@@ -1521,7 +1544,13 @@ export function TelemetryPage({ view }: { view: TelemetryView }) {
             key={`settings:${settingsOpen}`}
             onOpenChange={setSettingsOpen}
             reloadConfiguration={loadConfiguration}
-            onSaved={(settings) => {
+            onSaved={(settings, reductions) => {
+              if (
+                reductions.length &&
+                (view === "UNIFIED" || reductions.includes(view))
+              ) {
+                resetSelection();
+              }
               setConfiguration((current) =>
                 current ? { ...current, settings } : current,
               );
@@ -3100,20 +3129,22 @@ function SettingsDialog({
   onOpenChange: (open: boolean) => void;
   reloadConfiguration: () => Promise<void>;
   settings: TelemetrySettingsView;
-  onSaved: (settings: TelemetrySettingsView) => void;
+  onSaved: (
+    settings: TelemetrySettingsView,
+    reductions: TelemetryView[],
+  ) => void;
 }) {
   const t = useTranslations("telemetry");
   const [draft, setDraft] = useState<Partial<Record<RowLimitField, string>>>(
     {},
   );
-  const [confirm, setConfirm] = useState(false);
+  const [pending, setPending] = useState<RowLimitSubmission | null>(null);
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(false);
 
   // Untouched fields follow live updates from other clients and stay out of the mutation.
-  const changes: Partial<Pick<TelemetrySettingsView, RowLimitField>> = {};
+  const submission: RowLimitSubmission = { changes: {}, reductions: [] };
   const invalid = new Set<RowLimitField>();
-  let needsConfirmation = false;
   for (const field of ROW_LIMIT_FIELDS) {
     const text = draft[field]?.trim();
     if (text === undefined) continue;
@@ -3127,24 +3158,29 @@ function SettingsDialog({
     }
     const previous = settings[field];
     if (value === previous) continue;
-    changes[field] = value;
+    submission.changes[field] = value;
     if (value !== null && (previous === null || value < previous)) {
-      needsConfirmation = true;
+      submission.reductions.push(
+        field === "consoleRowLimit" ? "CONSOLE" : "ANALYTICS",
+      );
     }
   }
-  const canSave = !busy && !invalid.size && Object.keys(changes).length > 0;
-  const save = async (confirmed = false) => {
-    if (!canSave) return;
+  const canSave =
+    !busy && !invalid.size && Object.keys(submission.changes).length > 0;
+  const save = async ({ changes, reductions }: RowLimitSubmission) => {
+    if (busy) return;
     setBusy(true);
     setFailed(false);
     try {
       // An apparent increase may lower a limit changed by another client.
       const guard =
-        !confirmed && Object.values(changes).some((value) => value !== null);
+        !reductions.length &&
+        Object.values(changes).some((value) => value !== null);
       onSaved(
         await saveTelemetrySettings(
           guard ? { ...changes, preventRowLimitReduction: true } : changes,
         ),
+        reductions,
       );
       onOpenChange(false);
     } catch {
@@ -3167,8 +3203,9 @@ function SettingsDialog({
           onSubmit={(event) => {
             event.preventDefault();
             if (!canSave) return;
-            if (needsConfirmation) setConfirm(true);
-            else void save();
+            // Keep live updates from adding fields while confirmation is open.
+            if (submission.reductions.length) setPending(submission);
+            else void save(submission);
           }}
         >
           <div className="grid min-w-0 gap-3 sm:grid-cols-2">
@@ -3236,9 +3273,13 @@ function SettingsDialog({
           actionLabel={t("applyRowLimits")}
           cancelLabel={t("cancel")}
           description={t("confirmRowLimitsDescription")}
-          onConfirm={() => save(true)}
-          onOpenChange={setConfirm}
-          open={confirm}
+          onConfirm={() => {
+            if (pending) return save(pending);
+          }}
+          onOpenChange={(open) => {
+            if (!open) setPending(null);
+          }}
+          open={pending !== null}
           title={t("confirmRowLimits")}
         />
       </DialogContent>

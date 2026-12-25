@@ -2003,6 +2003,13 @@ model TelemetryEntry {
   @@index([sessionId])
 }
 
+// Maintained by TelemetryEntry triggers so manual cleanup and retention share
+// the same counts. Preserve the triggers if a migration rebuilds TelemetryEntry.
+model TelemetryEntryCount {
+  entryType String @id
+  rowCount  BigInt
+}
+
 model ServerUrlSettings {
   id                            String   @id
   localBaseUrlOverride          String?

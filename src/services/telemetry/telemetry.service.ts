@@ -80,18 +80,20 @@ async function trimHistory(
   limit: number | null,
 ): Promise<number> {
   if (limit === null) return 0;
-  // Match timeline pagination exactly. When there is no Nth row, the
-  // subquery returns NULL and the comparison deletes nothing.
+  // SQLite maintains the counts in the same transaction as each write.
+  // Read only the excess from the oldest end of the timeline index. Clamp
+  // to zero because SQLite treats a negative LIMIT as unlimited.
   return tx.$executeRaw`
     DELETE FROM "TelemetryEntry"
-    WHERE "entryType" = ${source}
-      AND ("clientTime", "receivedAt", "id") < (
-        SELECT "clientTime", "receivedAt", "id"
-        FROM "TelemetryEntry"
-        WHERE "entryType" = ${source}
-        ORDER BY "clientTime" DESC, "receivedAt" DESC, "id" DESC
-        LIMIT 1 OFFSET ${limit - 1}
+    WHERE rowid IN (
+      SELECT rowid FROM "TelemetryEntry"
+      WHERE "entryType" = ${source}
+      ORDER BY "clientTime", "receivedAt", "id"
+      LIMIT (
+        SELECT MAX(0, "rowCount" - ${limit})
+        FROM "TelemetryEntryCount" WHERE "entryType" = ${source}
       )
+    )
   `;
 }
 
@@ -453,19 +455,8 @@ export class TelemetryService {
     validateRowLimit(input.consoleRowLimit);
     validateRowLimit(input.analyticsRowLimit);
     const prisma = await getPrismaClient();
-    if (
-      input.localBaseUrlOverride !== undefined ||
-      input.remoteBaseUrlOverride !== undefined
-    ) {
-      await serverUrlSettingsService.saveSettings(
-        {
-          localBaseUrlOverride: input.localBaseUrlOverride,
-          remoteBaseUrlOverride: input.remoteBaseUrlOverride,
-        },
-        detection,
-      );
-    }
-    const { updated, trimmed } = await prisma.$transaction(
+    const { localBaseUrlOverride, remoteBaseUrlOverride } = input;
+    const { updated, trimmed, urlChange } = await prisma.$transaction(
       async (tx) => {
         const current = await this.rawSettings(tx);
         const lowered = ROW_LIMITS.filter(([, key]) => {
@@ -479,6 +470,14 @@ export class TelemetryService {
             "Row limits changed on another device. Reopen settings and review the current limits.",
           );
         }
+        const urlChange =
+          localBaseUrlOverride !== undefined ||
+          remoteBaseUrlOverride !== undefined
+            ? await serverUrlSettingsService.saveSettingsInTransaction(tx, {
+                localBaseUrlOverride,
+                remoteBaseUrlOverride,
+              })
+            : null;
         const updated = await tx.telemetrySettings.update({
           where: { id: SETTINGS_ID },
           data: {
@@ -494,11 +493,12 @@ export class TelemetryService {
         for (const [source, key] of lowered) {
           if (await trimHistory(tx, source, updated[key])) trimmed.push(source);
         }
-        return { updated, trimmed };
+        return { updated, trimmed, urlChange };
       },
       // Applying a first limit may remove a large existing history.
       { timeout: 60_000 },
     );
+    if (urlChange) serverUrlSettingsService.notifyChange(urlChange);
     agentEventBus.publish(TELEMETRY_SETTINGS_CHANGED_TOPIC, {
       updatedAt: updated.updatedAt.toISOString(),
     });

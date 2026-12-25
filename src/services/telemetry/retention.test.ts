@@ -18,6 +18,7 @@ import {
   TELEMETRY_INGESTED_TOPIC,
   TELEMETRY_SETTINGS_CHANGED_TOPIC,
 } from "@/services/agent-control";
+import { SERVER_URL_SETTINGS_CHANGED_TOPIC } from "@/services/server-urls/server-urls.service";
 import { TelemetryService } from "./telemetry.service";
 
 const getPrismaClient = vi.hoisted(() => vi.fn());
@@ -49,6 +50,7 @@ afterEach(async () => {
   vi.restoreAllMocks();
   await db.telemetryEntry.deleteMany();
   await db.telemetrySettings.deleteMany();
+  await db.serverUrlSettings.deleteMany();
 });
 
 afterAll(async () => {
@@ -128,6 +130,55 @@ test("upgrading preserves existing collection flags and history without setting 
   } finally {
     old.close();
   }
+});
+
+test("backfills source counts without settings and tracks changes to entry types", () => {
+  const old = new Database(":memory:");
+  try {
+    old.exec(`
+      CREATE TABLE TelemetryEntry (id TEXT PRIMARY KEY, entryType TEXT NOT NULL);
+      INSERT INTO TelemetryEntry VALUES ('log', 'CONSOLE'), ('marker', 'SEPARATOR');
+    `);
+    old.exec(
+      readFileSync(
+        "prisma/migrations/20261225000000_telemetry_entry_counts/migration.sql",
+        "utf8",
+      ),
+    );
+    const counts = old.prepare(
+      "SELECT entryType, rowCount FROM TelemetryEntryCount ORDER BY entryType",
+    );
+    expect(counts.all()).toEqual([
+      { entryType: "ANALYTICS", rowCount: 0 },
+      { entryType: "CONSOLE", rowCount: 1 },
+    ]);
+    old.exec(
+      "UPDATE TelemetryEntry SET entryType = 'ANALYTICS' WHERE id = 'log'",
+    );
+    expect(counts.all()).toEqual([
+      { entryType: "ANALYTICS", rowCount: 1 },
+      { entryType: "CONSOLE", rowCount: 0 },
+    ]);
+  } finally {
+    old.close();
+  }
+});
+
+test("manual deletes free capacity before retention resumes for each source", async () => {
+  await service.saveSettings({ consoleRowLimit: 2, analyticsRowLimit: 1 });
+  const logs = await consoleLogs(1, 2);
+  await analytics(3);
+  await service.clearSelected({ ids: [logs.items[0].id] });
+  await service.clearAll("ANALYTICS");
+  const replacement = await analytics(4);
+  const next = await consoleLogs(5);
+  expect(await retainedIds()).toEqual([
+    next.items[0].id,
+    replacement.items[0].id,
+    logs.items[1].id,
+  ]);
+  await consoleLogs(6);
+  expect(await retainedIds()).not.toContain(logs.items[1].id);
 });
 
 test("defaults to unlimited, preserves omitted limits and clears each independently", async () => {
@@ -357,8 +408,65 @@ test("failed pruning rolls back both settings changes and new batches without br
     expect((await service.settings()).analyticsRowLimit).toBe(2);
     await expect(analytics(3)).rejects.toThrow();
     expect(await retainedIds()).toEqual(existing.items.map(({ id }) => id));
+    expect(
+      await db.telemetryEntryCount.findUniqueOrThrow({
+        where: { entryType: "ANALYTICS" },
+      }),
+    ).toMatchObject({ rowCount: BigInt(2) });
     expect(publish).not.toHaveBeenCalled();
   } finally {
     await db.$executeRaw`DROP TRIGGER reject_delete`;
   }
+});
+
+test("a stale limit rejects URL overrides without notifying subscribers", async () => {
+  await service.saveSettings({ consoleRowLimit: 5 });
+  const publish = vi.spyOn(agentEventBus, "publish");
+  await expect(
+    service.saveSettings({
+      consoleRowLimit: 3,
+      localBaseUrlOverride: "http://localhost:3090",
+      preventRowLimitReduction: true,
+    }),
+  ).rejects.toThrow(/Row limits changed/);
+  expect(await service.settings()).toMatchObject({
+    consoleRowLimit: 5,
+    localBaseUrlOverride: null,
+  });
+  expect(publish).not.toHaveBeenCalled();
+});
+
+test("URL overrides and trimming commit and notify together after a successful retry", async () => {
+  await consoleLogs(1, 2);
+  const input = {
+    consoleRowLimit: 1,
+    remoteBaseUrlOverride: "https://example.com/",
+  };
+  const publish = vi.spyOn(agentEventBus, "publish");
+  await db.$executeRaw`CREATE TRIGGER reject_trim BEFORE DELETE ON TelemetryEntry
+    BEGIN SELECT RAISE(ABORT, 'blocked'); END`;
+  try {
+    await expect(service.saveSettings(input)).rejects.toThrow();
+    expect(await service.settings()).toMatchObject({
+      consoleRowLimit: null,
+      remoteBaseUrlOverride: null,
+    });
+    expect(await db.telemetryEntry.count()).toBe(2);
+    expect(publish).not.toHaveBeenCalled();
+  } finally {
+    await db.$executeRaw`DROP TRIGGER reject_trim`;
+  }
+
+  expect(await service.saveSettings(input)).toMatchObject({
+    consoleRowLimit: 1,
+    remoteBaseUrlOverride: "https://example.com",
+  });
+  expect(await db.telemetryEntry.count()).toBe(1);
+  expect(publish.mock.calls.map(([topic]) => topic).sort()).toEqual(
+    [
+      SERVER_URL_SETTINGS_CHANGED_TOPIC,
+      TELEMETRY_SETTINGS_CHANGED_TOPIC,
+      TELEMETRY_CHANGED_TOPIC,
+    ].sort(),
+  );
 });
