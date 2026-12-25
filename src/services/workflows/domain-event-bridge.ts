@@ -16,7 +16,7 @@ import {
   SSE_ENDPOINTS_CHANGED_TOPIC,
   SSE_STORAGE_CHANGED_TOPIC,
   TAILSCALE_SERVE_CHANGED_TOPIC,
-  TELEMETRY_CHANGED_TOPIC,
+  TELEMETRY_INGESTED_TOPIC,
   agentEventBus,
 } from "@/services/agent-control";
 import { APPS_CHANGED_TOPIC } from "@/services/apps/apps.service";
@@ -24,6 +24,7 @@ import type { ActionCenterService } from "@/services/action-center";
 import type { CliHealthService } from "@/services/cli-health";
 import type { TailscaleServeService } from "@/services/tailscale";
 import type { NotificationChange } from "@/services/notifications/notifications.service";
+import type { TelemetryIngestedEvent } from "@/services/telemetry";
 import type { WorkflowEventsService } from "./workflow-events.service";
 
 export type DomainWorkflowEventServices = {
@@ -63,9 +64,9 @@ export class DomainWorkflowEventBridge {
       DSYMS_CHANGED_TOPIC,
       (change) => this.dsyms(change),
     );
-    this.consume<{ reason: string; ids: string[] }>(
-      TELEMETRY_CHANGED_TOPIC,
-      (change) => this.telemetry(change),
+    this.consume<TelemetryIngestedEvent[]>(
+      TELEMETRY_INGESTED_TOPIC,
+      (entries) => this.telemetry(entries),
     );
     this.consume<{
       cliHealthStatusChanged: {
@@ -332,43 +333,18 @@ export class DomainWorkflowEventBridge {
     }
   }
 
-  private async telemetry(change: {
-    reason: string;
-    ids: string[];
-  }): Promise<void> {
-    if (change.reason !== "INGESTED" || !change.ids.length) return;
-    const prisma = await getPrismaClient();
-    const entries = await prisma.telemetryEntry.findMany({
-      where: { id: { in: change.ids } },
-      select: {
-        id: true,
-        entryType: true,
-        clientTime: true,
-        receivedAt: true,
-        message: true,
-        level: true,
-        category: true,
-        eventName: true,
-        eventKind: true,
-        screenName: true,
-        buildId: true,
-        sessionId: true,
-      },
-    });
+  private async telemetry(entries: TelemetryIngestedEvent[]): Promise<void> {
     for (const telemetry of entries) {
       const kind =
         telemetry.entryType === "CONSOLE"
           ? "TELEMETRY_CONSOLE_INGESTED"
-          : telemetry.entryType === "ANALYTICS"
-            ? "TELEMETRY_ANALYTICS_INGESTED"
-            : null;
-      if (kind)
-        await this.record(
-          kind,
-          telemetry.id,
-          { telemetry },
-          `telemetry-ingested:${telemetry.id}`,
-        );
+          : "TELEMETRY_ANALYTICS_INGESTED";
+      await this.record(
+        kind,
+        telemetry.id,
+        { telemetry },
+        `telemetry-ingested:${telemetry.id}`,
+      );
     }
   }
 

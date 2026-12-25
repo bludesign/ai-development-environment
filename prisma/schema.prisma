@@ -1992,7 +1992,7 @@ model TelemetryEntry {
   createdAt                DateTime @default(now())
   updatedAt                DateTime @updatedAt
 
-  @@index([entryType, clientTime, receivedAt])
+  @@index([entryType, clientTime, receivedAt, id])
   @@index([clientTime, receivedAt])
   @@index([level])
   @@index([category])
@@ -2021,6 +2021,8 @@ model TelemetrySettings {
   remoteBaseUrlOverride      String?
   consoleCollectionEnabled   Boolean  @default(true)
   analyticsCollectionEnabled Boolean  @default(true)
+  consoleRowLimit            Int?
+  analyticsRowLimit          Int?
   createdAt                  DateTime @default(now())
   updatedAt                  DateTime @updatedAt
 }

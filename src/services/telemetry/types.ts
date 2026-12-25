@@ -138,6 +138,8 @@ export type TelemetrySettingsView = {
   remoteBaseUrlOverride: string | null;
   consoleCollectionEnabled: boolean;
   analyticsCollectionEnabled: boolean;
+  consoleRowLimit: number | null;
+  analyticsRowLimit: number | null;
   detectedLocalBaseUrl: string;
   detectedRemoteBaseUrl: string;
   effectiveLocalBaseUrl: string;

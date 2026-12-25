@@ -138,6 +138,7 @@ export const TAILSCALE_SERVE_CHANGED_TOPIC = "tailscale-serve.changed";
 export const tailscaleServeOperationChangedTopic = (operationId: string) =>
   `tailscale-serve.operation.${operationId}.changed`;
 export const TELEMETRY_CHANGED_TOPIC = "telemetry.changed";
+export const TELEMETRY_INGESTED_TOPIC = "telemetry.ingested";
 export const TELEMETRY_SETTINGS_CHANGED_TOPIC = "telemetry.settings.changed";
 export const CRASH_REPORTS_CHANGED_TOPIC = "crashes.reports.changed";
 export const DSYMS_CHANGED_TOPIC = "crashes.dsyms.changed";

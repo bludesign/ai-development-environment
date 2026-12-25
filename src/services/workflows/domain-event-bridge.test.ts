@@ -18,6 +18,7 @@ import {
   SSE_STORAGE_CHANGED_TOPIC,
   TAILSCALE_SERVE_CHANGED_TOPIC,
   TELEMETRY_CHANGED_TOPIC,
+  TELEMETRY_INGESTED_TOPIC,
 } from "@/services/agent-control";
 import { APPS_CHANGED_TOPIC } from "@/services/apps/apps.service";
 import { DomainWorkflowEventBridge } from "./domain-event-bridge";
@@ -116,12 +117,6 @@ describe("domain workflow events", () => {
           upload: { status: "READY", updatedAt: now },
         }),
       },
-      telemetryEntry: {
-        findMany: vi.fn().mockResolvedValue([
-          { id: "console", entryType: "CONSOLE", level: "ERROR" },
-          { id: "analytics", entryType: "ANALYTICS", eventName: "launch" },
-        ]),
-      },
       repositoryTransferOperation: {
         findUnique: vi.fn().mockResolvedValue({
           id: "transfer",
@@ -199,10 +194,10 @@ describe("domain workflow events", () => {
         reason: "CREATED",
         ids: ["dsym"],
       });
-      agentEventBus.publish(TELEMETRY_CHANGED_TOPIC, {
-        reason: "INGESTED",
-        ids: ["console", "analytics"],
-      });
+      agentEventBus.publish(TELEMETRY_INGESTED_TOPIC, [
+        { id: "console", entryType: "CONSOLE", level: "ERROR" },
+        { id: "analytics", entryType: "ANALYTICS", eventName: "launch" },
+      ]);
       agentEventBus.publish(CLI_HEALTH_CHANGED_TOPIC, {
         cliHealthStatusChanged: { agentId: "agent" },
       });

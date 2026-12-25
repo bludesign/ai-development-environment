@@ -1,6 +1,7 @@
 "use client";
 
 import { DeleteOlderThanSheet } from "@/components/common/delete-older-than-sheet";
+import { ConfirmationDialog } from "@/components/confirmation-dialog";
 import {
   EndpointUrls,
   ServerUrlSettingsLink,
@@ -139,6 +140,16 @@ const ENTRY_FIELDS = `
   eventKind screenName buildId sessionId attributes defaultParameters
   additionalParameters highlightColor separatorKind separatorName
 `;
+
+const SETTINGS_FIELDS = `
+  localBaseUrlOverride remoteBaseUrlOverride consoleCollectionEnabled
+  analyticsCollectionEnabled consoleRowLimit analyticsRowLimit
+  detectedLocalBaseUrl detectedRemoteBaseUrl effectiveLocalBaseUrl
+  effectiveRemoteBaseUrl updatedAt
+`;
+
+const ROW_LIMIT_FIELDS = ["consoleRowLimit", "analyticsRowLimit"] as const;
+type RowLimitField = (typeof ROW_LIMIT_FIELDS)[number];
 
 const ARRIVAL_HIGHLIGHT_MS = 1_400;
 
@@ -421,11 +432,7 @@ export function TelemetryPage({ view }: { view: TelemetryView }) {
       telemetryFields: string[];
     }>(
       `query TelemetryConfiguration($view: TelemetryView!, $origin: String) {
-        telemetrySettings(requestOrigin: $origin) {
-          localBaseUrlOverride remoteBaseUrlOverride consoleCollectionEnabled
-          analyticsCollectionEnabled detectedLocalBaseUrl detectedRemoteBaseUrl
-          effectiveLocalBaseUrl effectiveRemoteBaseUrl updatedAt
-        }
+        telemetrySettings(requestOrigin: $origin) { ${SETTINGS_FIELDS} }
         telemetryViewSettings(view: $view) {
           view columns timeFormat showBuildRunSeparators activeColumnPresetId activeSavedFilterId
         }
@@ -1511,13 +1518,15 @@ export function TelemetryPage({ view }: { view: TelemetryView }) {
             view={view}
           />
           <SettingsDialog
-            key={`settings:${settingsOpen}:${configuration.settings.updatedAt}`}
+            key={`settings:${settingsOpen}`}
             onOpenChange={setSettingsOpen}
-            onSaved={(settings) =>
+            reloadConfiguration={loadConfiguration}
+            onSaved={(settings) => {
               setConfiguration((current) =>
                 current ? { ...current, settings } : current,
-              )
-            }
+              );
+              void loadTimeline(false, true);
+            }}
             open={settingsOpen}
             settings={configuration.settings}
           />
@@ -2218,6 +2227,25 @@ function ParameterContext({
   );
 }
 
+async function saveTelemetrySettings(
+  input: Partial<
+    Pick<
+      TelemetrySettingsView,
+      RowLimitField | "consoleCollectionEnabled" | "analyticsCollectionEnabled"
+    >
+  > & { preventRowLimitReduction?: boolean },
+) {
+  const data = await controlPlaneRequest<{
+    saveTelemetrySettings: TelemetrySettingsView;
+  }>(
+    `mutation CollectionSettings($input: SaveTelemetrySettingsInput!, $origin: String) {
+      saveTelemetrySettings(input: $input, requestOrigin: $origin) { ${SETTINGS_FIELDS} }
+    }`,
+    { input, origin: window.location.origin },
+  );
+  return data.saveTelemetrySettings;
+}
+
 function CollectionControls({
   view,
   settings,
@@ -2232,25 +2260,12 @@ function CollectionControls({
   const save = async (consoleEnabled: boolean, analyticsEnabled: boolean) => {
     setBusy(true);
     try {
-      const data = await controlPlaneRequest<{
-        saveTelemetrySettings: TelemetrySettingsView;
-      }>(
-        `mutation CollectionSettings($input: SaveTelemetrySettingsInput!, $origin: String) {
-          saveTelemetrySettings(input: $input, requestOrigin: $origin) {
-            localBaseUrlOverride remoteBaseUrlOverride consoleCollectionEnabled
-            analyticsCollectionEnabled detectedLocalBaseUrl detectedRemoteBaseUrl
-            effectiveLocalBaseUrl effectiveRemoteBaseUrl updatedAt
-          }
-        }`,
-        {
-          input: {
-            consoleCollectionEnabled: consoleEnabled,
-            analyticsCollectionEnabled: analyticsEnabled,
-          },
-          origin: window.location.origin,
-        },
+      onChanged(
+        await saveTelemetrySettings({
+          consoleCollectionEnabled: consoleEnabled,
+          analyticsCollectionEnabled: analyticsEnabled,
+        }),
       );
-      onChanged(data.saveTelemetrySettings);
     } finally {
       setBusy(false);
     }
@@ -3077,36 +3092,155 @@ function ApiHelpDialog({
 function SettingsDialog({
   open,
   onOpenChange,
+  reloadConfiguration,
+  settings,
+  onSaved,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  reloadConfiguration: () => Promise<void>;
   settings: TelemetrySettingsView;
   onSaved: (settings: TelemetrySettingsView) => void;
 }) {
   const t = useTranslations("telemetry");
+  const [draft, setDraft] = useState<Partial<Record<RowLimitField, string>>>(
+    {},
+  );
+  const [confirm, setConfirm] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
+
+  // Untouched fields follow live updates from other clients and stay out of the mutation.
+  const changes: Partial<Pick<TelemetrySettingsView, RowLimitField>> = {};
+  const invalid = new Set<RowLimitField>();
+  let needsConfirmation = false;
+  for (const field of ROW_LIMIT_FIELDS) {
+    const text = draft[field]?.trim();
+    if (text === undefined) continue;
+    const value = text === "" ? null : Number(text);
+    if (
+      value !== null &&
+      (!/^\d+$/.test(text) || value < 1 || value > 2_147_483_647)
+    ) {
+      invalid.add(field);
+      continue;
+    }
+    const previous = settings[field];
+    if (value === previous) continue;
+    changes[field] = value;
+    if (value !== null && (previous === null || value < previous)) {
+      needsConfirmation = true;
+    }
+  }
+  const canSave = !busy && !invalid.size && Object.keys(changes).length > 0;
+  const save = async (confirmed = false) => {
+    if (!canSave) return;
+    setBusy(true);
+    setFailed(false);
+    try {
+      // An apparent increase may lower a limit changed by another client.
+      const guard =
+        !confirmed && Object.values(changes).some((value) => value !== null);
+      onSaved(
+        await saveTelemetrySettings(
+          guard ? { ...changes, preventRowLimitReduction: true } : changes,
+        ),
+      );
+      onOpenChange(false);
+    } catch {
+      setFailed(true);
+      await reloadConfiguration().catch(() => undefined);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
-    <Dialog onOpenChange={onOpenChange} open={open}>
-      <DialogContent className="sm:max-w-xl">
+    <Dialog onOpenChange={busy ? undefined : onOpenChange} open={open}>
+      <DialogContent className="sm:max-w-xl" showCloseButton={!busy}>
         <DialogHeader>
           <DialogTitle>{t("telemetrySettings")}</DialogTitle>
-          <DialogDescription>
-            Endpoint addresses are configured in Settings.
-          </DialogDescription>
+          <DialogDescription>{t("settingsDescription")}</DialogDescription>
         </DialogHeader>
-        <EndpointUrls
-          path="/api/telemetry/console-logs"
-          showSettingsLink={false}
+        <form
+          className="grid min-w-0 gap-4"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (!canSave) return;
+            if (needsConfirmation) setConfirm(true);
+            else void save();
+          }}
+        >
+          <div className="grid min-w-0 gap-3 sm:grid-cols-2">
+            {ROW_LIMIT_FIELDS.map((field) => (
+              <div className="min-w-0 space-y-2" key={field}>
+                <Label htmlFor={field}>{t(field)}</Label>
+                <Input
+                  aria-describedby={
+                    invalid.has(field) ? `${field}-error` : undefined
+                  }
+                  aria-invalid={invalid.has(field)}
+                  disabled={busy}
+                  id={field}
+                  inputMode="numeric"
+                  onChange={(event) => {
+                    setDraft({ ...draft, [field]: event.target.value });
+                    setFailed(false);
+                  }}
+                  placeholder={t("unlimited")}
+                  value={draft[field] ?? settings[field] ?? ""}
+                />
+                {invalid.has(field) && (
+                  <p
+                    className="text-xs text-destructive"
+                    id={`${field}-error`}
+                    role="alert"
+                  >
+                    {t("invalidRowLimit")}
+                  </p>
+                )}
+              </div>
+            ))}
+          </div>
+          <div className="min-w-0 space-y-3 border-t pt-4">
+            <EndpointUrls
+              path="/api/telemetry/console-logs"
+              showSettingsLink={false}
+            />
+            <EndpointUrls
+              path="/api/telemetry/analytics-events"
+              showSettingsLink={false}
+            />
+            <ServerUrlSettingsLink />
+          </div>
+          {failed && (
+            <Alert variant="destructive">
+              <AlertDescription>{t("saveSettingsFailed")}</AlertDescription>
+            </Alert>
+          )}
+          <DialogFooter>
+            <Button
+              disabled={busy}
+              onClick={() => onOpenChange(false)}
+              type="button"
+              variant="outline"
+            >
+              {t("cancel")}
+            </Button>
+            <Button disabled={!canSave} type="submit">
+              {busy && <Spinner />} {t("saveSettings")}
+            </Button>
+          </DialogFooter>
+        </form>
+        <ConfirmationDialog
+          actionLabel={t("applyRowLimits")}
+          cancelLabel={t("cancel")}
+          description={t("confirmRowLimitsDescription")}
+          onConfirm={() => save(true)}
+          onOpenChange={setConfirm}
+          open={confirm}
+          title={t("confirmRowLimits")}
         />
-        <EndpointUrls
-          path="/api/telemetry/analytics-events"
-          showSettingsLink={false}
-        />
-        <ServerUrlSettingsLink />
-        <DialogFooter>
-          <Button onClick={() => onOpenChange(false)} variant="outline">
-            {t("cancel")}
-          </Button>
-        </DialogFooter>
       </DialogContent>
     </Dialog>
   );

@@ -124,6 +124,10 @@ type TelemetrySettings {
   consoleCollectionEnabled: Boolean!
   "Whether the analytics collection enabled condition is true for this telemetry settings."
   analyticsCollectionEnabled: Boolean!
+  "Maximum console logs retained by event time, or null for unlimited history."
+  consoleRowLimit: Int
+  "Maximum analytics events retained by event time, or null for unlimited history."
+  analyticsRowLimit: Int
   "URL for this telemetry settings."
   detectedLocalBaseUrl: String!
   "URL for this telemetry settings."
@@ -256,6 +260,12 @@ input SaveTelemetrySettingsInput {
   consoleCollectionEnabled: Boolean
   "Whether analytics collection enabled applies to the request."
   analyticsCollectionEnabled: Boolean
+  "Keep the newest positive number of console logs, immediately deleting older rows. Null removes the limit. Omit to leave unchanged."
+  consoleRowLimit: Int
+  "Keep the newest positive number of analytics events, immediately deleting older rows. Null removes the limit. Omit to leave unchanged."
+  analyticsRowLimit: Int
+  "Reject an unconfirmed save if it would introduce or lower a limit relative to the current server settings."
+  preventRowLimitReduction: Boolean
 }
 
 "Values used to save telemetry view settings."

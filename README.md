@@ -75,6 +75,22 @@ docker run --name ai-development-environment \
 
 Full instructions, including enrolling a control agent, are in the [Quickstart](https://ai-development-environment.mintlify.app/quickstart).
 
+## Console and analytics retention
+
+Open **Observability settings** from any telemetry timeline, or go to
+**Settings → Tools → Telemetry Collection** on iOS. Each limit applies to all
+devices on that server. Both fields start blank for unlimited history.
+
+After you confirm a new or lower limit, the server immediately deletes excess
+rows and keeps the newest events by event time as more arrive. Highlights and
+filters do not protect rows from deletion. Separators stay in place and do
+not count toward either limit. Clearing a limit stops future trimming without
+restoring deleted rows.
+
+For source installations, apply the `20261224000000_telemetry_row_limits`
+migration with `npm run db:deploy` and start the updated server before
+updating the iOS client. The migration preserves existing history.
+
 ## Handoff and universal links for iPhone and iPad
 
 The server publishes the official AI Dev app's [Apple association file](https://developer.apple.com/documentation/xcode/supporting-associated-domains)

@@ -10,11 +10,33 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
-import type { TelemetryEntryView } from "@/services/telemetry/types";
+import type {
+  TelemetryEntryView,
+  TelemetrySettingsView,
+} from "@/services/telemetry/types";
 
 const request = vi.hoisted(() => vi.fn());
-const subscribe = vi.hoisted(() => vi.fn(() => vi.fn()));
+type TelemetryChange = {
+  telemetryEntriesChanged?: { ids: string[]; reason: string };
+  telemetrySettingsChanged?: { updatedAt: string };
+};
+const subscribe = vi.hoisted(() =>
+  vi.fn<
+    (
+      operation: { query: string },
+      sink: { next: (payload: { data: TelemetryChange }) => void },
+    ) => () => void
+  >(() => vi.fn()),
+);
 const copyText = vi.hoisted(() => vi.fn());
+
+function subscription(field: keyof TelemetryChange) {
+  const call = subscribe.mock.calls.find(([operation]) =>
+    operation.query.includes(field),
+  );
+  if (!call) throw new Error(`Missing subscription for ${field}`);
+  return call[1];
+}
 
 vi.mock("@/lib/control-plane-client", () => ({
   onControlPlaneRecovery: vi.fn(() => () => {}),
@@ -25,11 +47,13 @@ vi.mock("@/lib/browser-utils", () => ({ copyText }));
 
 import { TelemetryPage, telemetryApiDocumentation } from "./telemetry-page";
 
-const settings = {
+const defaultSettings: TelemetrySettingsView = {
   localBaseUrlOverride: null,
   remoteBaseUrlOverride: null,
   consoleCollectionEnabled: true,
   analyticsCollectionEnabled: true,
+  consoleRowLimit: null,
+  analyticsRowLimit: null,
   detectedLocalBaseUrl: "http://127.0.0.1:3000",
   detectedRemoteBaseUrl: "https://events.example.com",
   effectiveLocalBaseUrl: "http://127.0.0.1:3000",
@@ -75,10 +99,12 @@ const separator: TelemetryEntryView = {
   separatorName: "Deploy",
 };
 
+let settings = defaultSettings;
 let timelineItems: TelemetryEntryView[] = [log];
 
 beforeEach(() => {
   vi.clearAllMocks();
+  settings = defaultSettings;
   timelineItems = [log];
   global.ResizeObserver = class {
     observe() {}
@@ -89,7 +115,8 @@ beforeEach(() => {
     (
       operation: string,
       variables?: {
-        input?: {
+        input?: Partial<TelemetrySettingsView> & {
+          preventRowLimitReduction?: boolean;
           columns?: string[];
           timeFormat?: "12" | "24";
           search?: string | null;
@@ -147,6 +174,12 @@ beforeEach(() => {
             totalCount: timelineItems.length,
           },
         };
+      }
+      if (operation.includes("mutation CollectionSettings")) {
+        const input = { ...variables?.input };
+        delete input.preventRowLimitReduction;
+        settings = { ...settings, ...input };
+        return { saveTelemetrySettings: settings };
       }
       if (operation.includes("mutation SaveTelemetryViewSettings")) {
         return {
@@ -291,25 +324,7 @@ export function registerTelemetryPageTests(
           message: "Live telemetry arrived",
         };
         timelineItems = [liveLog, log];
-        const subscriptionCalls = subscribe.mock.calls as unknown as Array<
-          [
-            { query: string },
-            {
-              next: (payload: {
-                data: {
-                  telemetryEntriesChanged: { ids: string[]; reason: string };
-                };
-              }) => void;
-            },
-          ]
-        >;
-        const call = subscriptionCalls.find(([operation]) =>
-          String((operation as { query?: string }).query).includes(
-            "telemetryEntriesChanged",
-          ),
-        );
-        expect(call).toBeTruthy();
-        const sink = call![1];
+        const sink = subscription("telemetryEntriesChanged");
 
         await act(async () => {
           sink.next({
@@ -326,6 +341,15 @@ export function registerTelemetryPageTests(
         expect(liveMessage.closest("tr")?.className).toContain("animate-in");
         expect(liveMessage.closest("tr")?.className).toContain("bg-primary/10");
         expect(screen.getByText("2 of 2")).toBeTruthy();
+
+        timelineItems = [liveLog];
+        await act(async () => {
+          sink.next({
+            data: { telemetryEntriesChanged: { ids: [], reason: "CLEARED" } },
+          });
+        });
+        expect(await screen.findByText("1 of 1")).toBeTruthy();
+        expect(screen.queryByText("Checkout completed")).toBeNull();
       });
 
       test("sends text, glob, or regex search through the shared timeline input", async () => {
@@ -431,6 +455,202 @@ export function registerTelemetryPageTests(
     }
 
     if (section === "controls") {
+      test("confirms new limits before trimming and refreshes the saved timeline", async () => {
+        timelineItems = [log, { ...log, id: "old", message: "Old log" }];
+        render(<TelemetryPage view="UNIFIED" />);
+        await screen.findByText("2 of 2");
+        fireEvent.click(screen.getByTitle("Settings"));
+        const dialog = within(await screen.findByRole("dialog"));
+        expect(dialog.getAllByPlaceholderText("Unlimited")).toHaveLength(2);
+        const save = dialog.getByRole("button", { name: "Save settings" });
+        expect(save.hasAttribute("disabled")).toBe(true);
+        const consoleInput = dialog.getByLabelText("Console log limit (rows)");
+        for (const value of ["0", "-2", "3.5", "1e3", "2147483648"]) {
+          fireEvent.change(consoleInput, { target: { value } });
+          expect(dialog.getByRole("alert").textContent).toContain(
+            "whole number",
+          );
+          expect(save.hasAttribute("disabled")).toBe(true);
+        }
+        fireEvent.change(consoleInput, { target: { value: "1" } });
+        fireEvent.change(
+          dialog.getByLabelText("Analytics event limit (rows)"),
+          {
+            target: { value: "2147483647" },
+          },
+        );
+        fireEvent.click(save);
+        const warning = within(await screen.findByRole("alertdialog"));
+        expect(
+          warning.getByText(/immediately and permanently delete/),
+        ).toBeTruthy();
+        fireEvent.click(warning.getByRole("button", { name: "Cancel" }));
+        expect(settings).toBe(defaultSettings);
+        timelineItems = [log];
+        fireEvent.click(save);
+        fireEvent.click(
+          await screen.findByRole("button", { name: "Apply limits" }),
+        );
+        expect(await screen.findByText("1 of 1")).toBeTruthy();
+        expect(screen.queryByText("Old log")).toBeNull();
+        expect(request).toHaveBeenCalledWith(
+          expect.stringContaining("saveTelemetrySettings"),
+          {
+            input: { consoleRowLimit: 1, analyticsRowLimit: 2147483647 },
+            origin: window.location.origin,
+          },
+        );
+        fireEvent.click(screen.getByTitle("Settings"));
+        expect(await screen.findByDisplayValue("1")).toBeTruthy();
+        expect(screen.getByDisplayValue("2147483647")).toBeTruthy();
+      });
+
+      test("updates untouched limits live without losing a draft and discards edits on cancel", async () => {
+        render(<TelemetryPage view="CONSOLE" />);
+        await screen.findByText("1 of 1");
+        fireEvent.click(screen.getByTitle("Settings"));
+        const dialog = within(await screen.findByRole("dialog"));
+        fireEvent.change(dialog.getByLabelText("Console log limit (rows)"), {
+          target: { value: "250" },
+        });
+        settings = {
+          ...settings,
+          analyticsRowLimit: 75,
+          updatedAt: "2026-07-20T16:05:00.000Z",
+        };
+        await act(async () => {
+          subscription("telemetrySettingsChanged").next({
+            data: {
+              telemetrySettingsChanged: { updatedAt: settings.updatedAt },
+            },
+          });
+        });
+        expect(await dialog.findByDisplayValue("75")).toBeTruthy();
+        expect(dialog.getByDisplayValue("250")).toBeTruthy();
+        fireEvent.click(dialog.getByRole("button", { name: "Cancel" }));
+        fireEvent.click(screen.getByTitle("Settings"));
+        expect(await screen.findByDisplayValue("75")).toBeTruthy();
+        expect(screen.queryByDisplayValue("250")).toBeNull();
+      });
+
+      test("preserves independent limits on collection toggles and clears only the edited field", async () => {
+        settings = { ...settings, consoleRowLimit: 25, analyticsRowLimit: 50 };
+        render(<TelemetryPage view="CONSOLE" />);
+        fireEvent.click(
+          await screen.findByRole("button", { name: "Console on" }),
+        );
+        await screen.findByRole("button", { name: "Console off" });
+        expect(request).toHaveBeenCalledWith(
+          expect.stringContaining("consoleRowLimit analyticsRowLimit"),
+          {
+            input: {
+              consoleCollectionEnabled: false,
+              analyticsCollectionEnabled: true,
+            },
+            origin: window.location.origin,
+          },
+        );
+        fireEvent.click(screen.getByTitle("Settings"));
+        const dialog = within(await screen.findByRole("dialog"));
+        fireEvent.change(dialog.getByDisplayValue("25"), {
+          target: { value: "" },
+        });
+        fireEvent.click(dialog.getByRole("button", { name: "Save settings" }));
+        await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+        expect(request).toHaveBeenCalledWith(
+          expect.stringContaining("saveTelemetrySettings"),
+          { input: { consoleRowLimit: null }, origin: window.location.origin },
+        );
+        expect(settings.analyticsRowLimit).toBe(50);
+      });
+
+      test("confirms lower limits, retains failed edits, and saves increases without confirmation", async () => {
+        settings = { ...settings, analyticsRowLimit: 200 };
+        render(<TelemetryPage view="ANALYTICS" />);
+        await screen.findByText("1 of 1");
+        fireEvent.click(screen.getByTitle("Settings"));
+        const dialog = within(await screen.findByRole("dialog"));
+        const input = dialog.getByDisplayValue("200");
+        const save = dialog.getByRole("button", { name: "Save settings" });
+        fireEvent.change(input, { target: { value: "100" } });
+        fireEvent.click(save);
+        request.mockRejectedValueOnce(new Error("Network error"));
+        fireEvent.click(
+          await screen.findByRole("button", { name: "Apply limits" }),
+        );
+        expect(
+          await dialog.findByText(/Couldn’t save the settings/),
+        ).toBeTruthy();
+        expect(dialog.getByDisplayValue("100")).toBe(input);
+        fireEvent.change(input, { target: { value: "400" } });
+        fireEvent.click(save);
+        await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+        expect(settings.analyticsRowLimit).toBe(400);
+        expect(request).toHaveBeenCalledWith(
+          expect.stringContaining("saveTelemetrySettings"),
+          {
+            input: { analyticsRowLimit: 400, preventRowLimitReduction: true },
+            origin: window.location.origin,
+          },
+        );
+      });
+
+      test("guards a mixed increase and clear, then confirms a retry against the latest limits", async () => {
+        settings = { ...settings, consoleRowLimit: 10, analyticsRowLimit: 50 };
+        render(<TelemetryPage view="UNIFIED" />);
+        await screen.findByText("1 of 1");
+        fireEvent.click(screen.getByTitle("Settings"));
+        const dialog = within(await screen.findByRole("dialog"));
+        const save = dialog.getByRole("button", { name: "Save settings" });
+        fireEvent.change(dialog.getByDisplayValue("10"), {
+          target: { value: "20" },
+        });
+        fireEvent.change(dialog.getByDisplayValue("50"), {
+          target: { value: "" },
+        });
+
+        settings = {
+          ...settings,
+          consoleRowLimit: 30,
+          updatedAt: "2026-07-20T16:10:00.000Z",
+        };
+        request.mockRejectedValueOnce(
+          new Error("Row limit was raised elsewhere"),
+        );
+        fireEvent.click(save);
+        expect(
+          await dialog.findByText(/Couldn’t save the settings/),
+        ).toBeTruthy();
+        expect(request).toHaveBeenCalledWith(
+          expect.stringContaining("saveTelemetrySettings"),
+          {
+            input: {
+              consoleRowLimit: 20,
+              analyticsRowLimit: null,
+              preventRowLimitReduction: true,
+            },
+            origin: window.location.origin,
+          },
+        );
+        await waitFor(() => expect(save.hasAttribute("disabled")).toBe(false));
+        expect(dialog.getByDisplayValue("20")).toBeTruthy();
+        expect(dialog.getByDisplayValue("")).toBeTruthy();
+        fireEvent.click(save);
+        const confirmation = await screen.findByRole("alertdialog");
+        expect(settings.consoleRowLimit).toBe(30);
+        fireEvent.click(
+          within(confirmation).getByRole("button", { name: "Apply limits" }),
+        );
+        await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+        expect(request).toHaveBeenCalledWith(
+          expect.stringContaining("saveTelemetrySettings"),
+          {
+            input: { consoleRowLimit: 20, analyticsRowLimit: null },
+            origin: window.location.origin,
+          },
+        );
+      });
+
       test("shows one Server URLs settings link for both ingestion endpoints", async () => {
         render(<TelemetryPage view="CONSOLE" />);
         await screen.findByText("Checkout completed");
