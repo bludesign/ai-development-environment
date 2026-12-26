@@ -14,6 +14,8 @@ const settings = {
   remoteBaseUrlOverride: null,
   consoleCollectionEnabled: true,
   analyticsCollectionEnabled: true,
+  consoleRowLimit: null,
+  analyticsRowLimit: null,
   createdAt: new Date("2026-07-20T16:00:00Z"),
   updatedAt: new Date("2026-07-20T16:00:00Z"),
 };
@@ -246,9 +248,12 @@ describe("TelemetryService", () => {
 
   test("atomically creates enriched console batches and publishes one change", async () => {
     const createMany = vi.fn().mockResolvedValue({ count: 2 });
-    getPrismaClient.mockResolvedValue({
+    const transaction = {
       telemetrySettings: { upsert: vi.fn().mockResolvedValue(settings) },
       telemetryEntry: { createMany },
+    };
+    getPrismaClient.mockResolvedValue({
+      $transaction: vi.fn((run) => run(transaction)),
     });
     const publish = vi.spyOn(agentEventBus, "publish");
     const result = await new TelemetryService().ingestConsole(
@@ -292,7 +297,7 @@ describe("TelemetryService", () => {
   });
 
   test("validates but drops analytics when collection is disabled", async () => {
-    getPrismaClient.mockResolvedValue({
+    const transaction = {
       telemetrySettings: {
         upsert: vi.fn().mockResolvedValue({
           ...settings,
@@ -300,6 +305,9 @@ describe("TelemetryService", () => {
         }),
       },
       telemetryEntry: { createMany: vi.fn() },
+    };
+    getPrismaClient.mockResolvedValue({
+      $transaction: vi.fn((run) => run(transaction)),
     });
     await expect(
       new TelemetryService().ingestAnalytics(

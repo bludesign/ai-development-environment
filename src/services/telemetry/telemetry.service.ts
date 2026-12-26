@@ -4,8 +4,10 @@ import "server-only";
 import { randomUUID } from "node:crypto";
 
 import { getPrismaClient } from "@/data/prisma-client";
+import type { Prisma } from "@/generated/prisma/client";
 import {
   TELEMETRY_CHANGED_TOPIC,
+  TELEMETRY_INGESTED_TOPIC,
   TELEMETRY_SETTINGS_CHANGED_TOPIC,
   agentEventBus,
 } from "@/services/agent-control";
@@ -56,6 +58,71 @@ const SETTINGS_ID = "default";
 const SCAN_SIZE = 1_000;
 const DEFAULT_FIRST = 200;
 const MAX_FIRST = 500;
+
+const ROW_LIMITS = [
+  ["CONSOLE", "consoleRowLimit"],
+  ["ANALYTICS", "analyticsRowLimit"],
+] as const;
+type TelemetrySource = (typeof ROW_LIMITS)[number][0];
+
+function validateRowLimit(limit: number | null | undefined) {
+  if (
+    limit != null &&
+    (!Number.isInteger(limit) || limit < 1 || limit > 2_147_483_647)
+  ) {
+    throw new Error("Telemetry row limit must be a positive 32-bit integer");
+  }
+}
+
+async function trimHistory(
+  tx: Prisma.TransactionClient,
+  source: TelemetrySource,
+  limit: number | null,
+): Promise<number> {
+  if (limit === null) return 0;
+  // SQLite maintains the counts in the same transaction as each write.
+  // Read only the excess from the oldest end of the timeline index. Clamp
+  // to zero because SQLite treats a negative LIMIT as unlimited.
+  return tx.$executeRaw`
+    DELETE FROM "TelemetryEntry"
+    WHERE rowid IN (
+      SELECT rowid FROM "TelemetryEntry"
+      WHERE "entryType" = ${source}
+      ORDER BY "clientTime", "receivedAt", "id"
+      LIMIT (
+        SELECT MAX(0, "rowCount" - ${limit})
+        FROM "TelemetryEntryCount" WHERE "entryType" = ${source}
+      )
+    )
+  `;
+}
+
+// Only these fields are exposed to workflow triggers. A late event can be
+// trimmed in the same transaction that accepts it, before the bridge runs.
+function ingestionEvent(
+  source: TelemetrySource,
+  item: ConsoleLogInput | AnalyticsEventInput,
+  receivedAt: Date,
+) {
+  const log = "message" in item ? item : undefined;
+  const analytics = "eventName" in item ? item : undefined;
+  return {
+    id: randomUUID(),
+    entryType: source,
+    clientTime: new Date(item.time),
+    receivedAt,
+    message: log?.message ?? null,
+    level: log?.level ?? null,
+    category: log?.category ?? null,
+    eventName: analytics?.eventName ?? null,
+    eventKind: analytics?.kind ?? null,
+    screenName: analytics?.screenName ?? null,
+    buildId: item.buildId,
+    sessionId: item.sessionId,
+  };
+}
+
+export type TelemetryIngestedEvent = ReturnType<typeof ingestionEvent>;
 
 type RawEntry = {
   id: string;
@@ -342,8 +409,8 @@ export class TelemetryService {
     this.publish(ids, reason);
   }
 
-  private async rawSettings() {
-    const prisma = await getPrismaClient();
+  private async rawSettings(tx?: Prisma.TransactionClient) {
+    const prisma = tx ?? (await getPrismaClient());
     return prisma.telemetrySettings.upsert({
       where: { id: SETTINGS_ID },
       create: { id: SETTINGS_ID },
@@ -363,6 +430,8 @@ export class TelemetryService {
       remoteBaseUrlOverride: detected.remoteBaseUrlOverride,
       consoleCollectionEnabled: settings.consoleCollectionEnabled,
       analyticsCollectionEnabled: settings.analyticsCollectionEnabled,
+      consoleRowLimit: settings.consoleRowLimit,
+      analyticsRowLimit: settings.analyticsRowLimit,
       detectedLocalBaseUrl: detected.detectedLocalBaseUrl,
       detectedRemoteBaseUrl: detected.detectedRemoteBaseUrl,
       effectiveLocalBaseUrl: detected.effectiveLocalBaseUrl,
@@ -377,36 +446,63 @@ export class TelemetryService {
       remoteBaseUrlOverride?: string | null;
       consoleCollectionEnabled?: boolean | null;
       analyticsCollectionEnabled?: boolean | null;
+      consoleRowLimit?: number | null;
+      analyticsRowLimit?: number | null;
+      preventRowLimitReduction?: boolean | null;
     },
     detection: DetectionInput = {},
   ): Promise<TelemetrySettingsView> {
+    validateRowLimit(input.consoleRowLimit);
+    validateRowLimit(input.analyticsRowLimit);
     const prisma = await getPrismaClient();
-    const current = await this.rawSettings();
-    if (
-      input.localBaseUrlOverride !== undefined ||
-      input.remoteBaseUrlOverride !== undefined
-    ) {
-      await serverUrlSettingsService.saveSettings(
-        {
-          localBaseUrlOverride: input.localBaseUrlOverride,
-          remoteBaseUrlOverride: input.remoteBaseUrlOverride,
-        },
-        detection,
-      );
-    }
-    const updated = await prisma.telemetrySettings.update({
-      where: { id: SETTINGS_ID },
-      data: {
-        consoleCollectionEnabled:
-          input.consoleCollectionEnabled ?? current.consoleCollectionEnabled,
-        analyticsCollectionEnabled:
-          input.analyticsCollectionEnabled ??
-          current.analyticsCollectionEnabled,
+    const { localBaseUrlOverride, remoteBaseUrlOverride } = input;
+    const { updated, trimmed, urlChange } = await prisma.$transaction(
+      async (tx) => {
+        const current = await this.rawSettings(tx);
+        const lowered = ROW_LIMITS.filter(([, key]) => {
+          const limit = input[key];
+          const previous = current[key];
+          return limit != null && (previous === null || limit < previous);
+        });
+        // An apparent increase on a stale client can be a decrease on the server.
+        if (input.preventRowLimitReduction && lowered.length) {
+          throw new Error(
+            "Row limits changed on another device. Reopen settings and review the current limits.",
+          );
+        }
+        const urlChange =
+          localBaseUrlOverride !== undefined ||
+          remoteBaseUrlOverride !== undefined
+            ? await serverUrlSettingsService.saveSettingsInTransaction(tx, {
+                localBaseUrlOverride,
+                remoteBaseUrlOverride,
+              })
+            : null;
+        const updated = await tx.telemetrySettings.update({
+          where: { id: SETTINGS_ID },
+          data: {
+            consoleCollectionEnabled:
+              input.consoleCollectionEnabled ?? undefined,
+            analyticsCollectionEnabled:
+              input.analyticsCollectionEnabled ?? undefined,
+            consoleRowLimit: input.consoleRowLimit,
+            analyticsRowLimit: input.analyticsRowLimit,
+          },
+        });
+        const trimmed: TelemetryView[] = [];
+        for (const [source, key] of lowered) {
+          if (await trimHistory(tx, source, updated[key])) trimmed.push(source);
+        }
+        return { updated, trimmed, urlChange };
       },
-    });
+      // Applying a first limit may remove a large existing history.
+      { timeout: 60_000 },
+    );
+    if (urlChange) serverUrlSettingsService.notifyChange(urlChange);
     agentEventBus.publish(TELEMETRY_SETTINGS_CHANGED_TOPIC, {
       updatedAt: updated.updatedAt.toISOString(),
     });
+    if (trimmed.length) this.publish([], "CLEARED", [...trimmed, "UNIFIED"]);
     return this.settings(detection);
   }
 
@@ -418,113 +514,80 @@ export class TelemetryService {
     };
   }
 
-  async ingestConsole(
-    items: ConsoleLogInput[],
-    deviceIp: string,
-  ): Promise<{
-    collected: boolean;
-    items: Array<{ id: string; receivedAt: string; deviceIp: string }>;
-  }> {
-    const settings = await this.rawSettings();
-    if (!settings.consoleCollectionEnabled)
-      return { collected: false, items: [] };
-    const prisma = await getPrismaClient();
-    const receivedAt = new Date();
-    const records = items.map((item) => {
-      const id = randomUUID();
-      const entry = {
-        id,
-        entryType: "CONSOLE" as const,
-        clientTime: new Date(item.time),
-        receivedAt,
-        deviceIp,
-        message: item.message,
-        level: item.level,
-        category: item.category,
-        buildId: item.buildId,
-        sessionId: item.sessionId,
-        attributesJson: JSON.stringify(item.attributes),
-        searchText: "",
-      };
-      const searchable = viewEntry({
-        ...entry,
-        eventName: null,
-        eventKind: null,
-        screenName: null,
-        defaultParametersJson: "{}",
-        additionalParametersJson: "{}",
-        highlightColor: null,
-        separatorKind: null,
-        separatorName: null,
-      });
-      return { ...entry, searchText: telemetrySearchText(searchable) };
-    });
-    await prisma.telemetryEntry.createMany({ data: records });
-    this.publish(
-      records.map(({ id }) => id),
-      "INGESTED",
-      ["CONSOLE", "UNIFIED"],
-    );
-    return {
-      collected: true,
-      items: records.map(({ id }) => ({
-        id,
-        receivedAt: receivedAt.toISOString(),
-        deviceIp,
-      })),
-    };
+  ingestConsole(items: ConsoleLogInput[], deviceIp: string) {
+    return this.ingest("CONSOLE", items, deviceIp);
   }
 
-  async ingestAnalytics(
-    items: AnalyticsEventInput[],
+  ingestAnalytics(items: AnalyticsEventInput[], deviceIp: string) {
+    return this.ingest("ANALYTICS", items, deviceIp);
+  }
+
+  private async ingest(
+    source: TelemetrySource,
+    items: ConsoleLogInput[] | AnalyticsEventInput[],
     deviceIp: string,
   ): Promise<{
     collected: boolean;
     items: Array<{ id: string; receivedAt: string; deviceIp: string }>;
   }> {
-    const settings = await this.rawSettings();
-    if (!settings.analyticsCollectionEnabled)
-      return { collected: false, items: [] };
     const prisma = await getPrismaClient();
-    const receivedAt = new Date();
-    const records = items.map((item) => {
-      const id = randomUUID();
-      const entry = {
-        id,
-        entryType: "ANALYTICS" as const,
-        clientTime: new Date(item.time),
-        receivedAt,
-        deviceIp,
-        eventName: item.eventName,
-        eventKind: item.kind,
-        screenName: item.screenName,
-        buildId: item.buildId,
-        sessionId: item.sessionId,
-        defaultParametersJson: JSON.stringify(item.defaultParameters),
-        additionalParametersJson: JSON.stringify(item.additionalParameters),
-        searchText: "",
-      };
-      const searchable = viewEntry({
-        ...entry,
-        message: null,
-        level: null,
-        category: null,
-        attributesJson: "{}",
-        highlightColor: null,
-        separatorKind: null,
-        separatorName: null,
+    const events = await prisma.$transaction(async (tx) => {
+      const settings = await this.rawSettings(tx);
+      const enabled =
+        source === "CONSOLE"
+          ? settings.consoleCollectionEnabled
+          : settings.analyticsCollectionEnabled;
+      if (!enabled) return null;
+
+      const limit =
+        source === "CONSOLE"
+          ? settings.consoleRowLimit
+          : settings.analyticsRowLimit;
+      const receivedAt = new Date();
+      const batch: TelemetryIngestedEvent[] = [];
+      const records = items.map((item) => {
+        const event = ingestionEvent(source, item, receivedAt);
+        batch.push(event);
+        const attributes = "attributes" in item ? item.attributes : {};
+        const defaultParameters =
+          "defaultParameters" in item ? item.defaultParameters : {};
+        const additionalParameters =
+          "additionalParameters" in item ? item.additionalParameters : {};
+        return {
+          ...event,
+          deviceIp,
+          attributesJson: JSON.stringify(attributes),
+          defaultParametersJson: JSON.stringify(defaultParameters),
+          additionalParametersJson: JSON.stringify(additionalParameters),
+          searchText: telemetrySearchText({
+            ...event,
+            clientTime: event.clientTime.toISOString(),
+            receivedAt: event.receivedAt.toISOString(),
+            deviceIp,
+            attributes,
+            defaultParameters,
+            additionalParameters,
+            highlightColor: null,
+            separatorKind: null,
+            separatorName: null,
+          }),
+        };
       });
-      return { ...entry, searchText: telemetrySearchText(searchable) };
+      await tx.telemetryEntry.createMany({ data: records });
+      await trimHistory(tx, source, limit);
+      return batch;
     });
-    await prisma.telemetryEntry.createMany({ data: records });
+    if (!events) return { collected: false, items: [] };
+
+    agentEventBus.publish(TELEMETRY_INGESTED_TOPIC, events);
     this.publish(
-      records.map(({ id }) => id),
+      events.map(({ id }) => id),
       "INGESTED",
-      ["ANALYTICS", "UNIFIED"],
+      [source, "UNIFIED"],
     );
     return {
       collected: true,
-      items: records.map(({ id }) => ({
+      items: events.map(({ id, receivedAt }) => ({
         id,
         receivedAt: receivedAt.toISOString(),
         deviceIp,

@@ -1,5 +1,6 @@
 import "server-only";
 import { getPrismaClient } from "@/data/prisma-client";
+import type { Prisma } from "@/generated/prisma/client";
 import { getEnrollmentServerOrigins } from "@/server/enrollment-server-origins";
 import {
   agentEventBus,
@@ -81,8 +82,8 @@ function kind(value: string): ServerUrlKind {
 }
 
 export class ServerUrlSettingsService {
-  private async rawSettings() {
-    const prisma = await getPrismaClient();
+  private async rawSettings(tx?: Prisma.TransactionClient) {
+    const prisma = tx ?? (await getPrismaClient());
     return prisma.serverUrlSettings.upsert({
       where: { id: "default" },
       create: { id: "default" },
@@ -117,58 +118,65 @@ export class ServerUrlSettingsService {
     detection: ServerUrlDetection = {},
   ) {
     const prisma = await getPrismaClient();
-    await this.rawSettings();
-    const updated = await prisma.$transaction(async (tx) => {
-      const current = await tx.serverUrlSettings.findUniqueOrThrow({
-        where: { id: "default" },
-      });
-      const proxyBaseUrl =
-        input.proxyBaseUrl === undefined
-          ? current.proxyBaseUrl
-          : optionalOrigin(input.proxyBaseUrl);
-      const defaultKind = kind(
-        input.defaultServerUrlKind ?? current.defaultServerUrlKind,
-      );
-      const simulatorKind =
-        input.simulatorDefaultServerUrlKind === undefined
-          ? current.simulatorDefaultServerUrlKind
-          : input.simulatorDefaultServerUrlKind;
-      const physicalKind =
-        input.physicalDefaultServerUrlKind === undefined
-          ? current.physicalDefaultServerUrlKind
-          : input.physicalDefaultServerUrlKind;
-      if (simulatorKind) kind(simulatorKind);
-      if (physicalKind) kind(physicalKind);
-      if (
-        !proxyBaseUrl &&
-        [defaultKind, simulatorKind, physicalKind].includes("PROXY")
-      ) {
-        throw new Error(
-          "Configure a Proxy URL or choose another default server URL before saving.",
-        );
-      }
-      return tx.serverUrlSettings.update({
-        where: { id: "default" },
-        data: {
-          localBaseUrlOverride:
-            input.localBaseUrlOverride === undefined
-              ? current.localBaseUrlOverride
-              : optionalOrigin(input.localBaseUrlOverride),
-          remoteBaseUrlOverride:
-            input.remoteBaseUrlOverride === undefined
-              ? current.remoteBaseUrlOverride
-              : optionalOrigin(input.remoteBaseUrlOverride),
-          proxyBaseUrl,
-          defaultServerUrlKind: defaultKind,
-          simulatorDefaultServerUrlKind: simulatorKind,
-          physicalDefaultServerUrlKind: physicalKind,
-        },
-      });
-    });
-    const event = { updatedAt: updated.updatedAt.toISOString() };
-    agentEventBus.publish(SERVER_URL_SETTINGS_CHANGED_TOPIC, event);
-    agentEventBus.publish(TELEMETRY_SETTINGS_CHANGED_TOPIC, event);
+    const change = await prisma.$transaction((tx) =>
+      this.saveSettingsInTransaction(tx, input),
+    );
+    this.notifyChange(change);
+    agentEventBus.publish(TELEMETRY_SETTINGS_CHANGED_TOPIC, change);
     return this.settings(detection);
+  }
+  async saveSettingsInTransaction(
+    tx: Prisma.TransactionClient,
+    input: SaveServerUrlSettingsInput,
+  ) {
+    const current = await this.rawSettings(tx);
+    const proxyBaseUrl =
+      input.proxyBaseUrl === undefined
+        ? current.proxyBaseUrl
+        : optionalOrigin(input.proxyBaseUrl);
+    const defaultKind = kind(
+      input.defaultServerUrlKind ?? current.defaultServerUrlKind,
+    );
+    const simulatorKind =
+      input.simulatorDefaultServerUrlKind === undefined
+        ? current.simulatorDefaultServerUrlKind
+        : input.simulatorDefaultServerUrlKind;
+    const physicalKind =
+      input.physicalDefaultServerUrlKind === undefined
+        ? current.physicalDefaultServerUrlKind
+        : input.physicalDefaultServerUrlKind;
+    if (simulatorKind) kind(simulatorKind);
+    if (physicalKind) kind(physicalKind);
+    if (
+      !proxyBaseUrl &&
+      [defaultKind, simulatorKind, physicalKind].includes("PROXY")
+    ) {
+      throw new Error(
+        "Configure a Proxy URL or choose another default server URL before saving.",
+      );
+    }
+    const updated = await tx.serverUrlSettings.update({
+      where: { id: "default" },
+      select: { updatedAt: true },
+      data: {
+        localBaseUrlOverride:
+          input.localBaseUrlOverride === undefined
+            ? current.localBaseUrlOverride
+            : optionalOrigin(input.localBaseUrlOverride),
+        remoteBaseUrlOverride:
+          input.remoteBaseUrlOverride === undefined
+            ? current.remoteBaseUrlOverride
+            : optionalOrigin(input.remoteBaseUrlOverride),
+        proxyBaseUrl,
+        defaultServerUrlKind: defaultKind,
+        simulatorDefaultServerUrlKind: simulatorKind,
+        physicalDefaultServerUrlKind: physicalKind,
+      },
+    });
+    return { updatedAt: updated.updatedAt.toISOString() };
+  }
+  notifyChange(change: { updatedAt: string }) {
+    agentEventBus.publish(SERVER_URL_SETTINGS_CHANGED_TOPIC, change);
   }
   subscribeSettings() {
     return agentEventBus.iterate<{ updatedAt: string }>(

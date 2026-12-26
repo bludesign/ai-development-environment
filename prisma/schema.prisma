@@ -1992,7 +1992,7 @@ model TelemetryEntry {
   createdAt                DateTime @default(now())
   updatedAt                DateTime @updatedAt
 
-  @@index([entryType, clientTime, receivedAt])
+  @@index([entryType, clientTime, receivedAt, id])
   @@index([clientTime, receivedAt])
   @@index([level])
   @@index([category])
@@ -2001,6 +2001,13 @@ model TelemetryEntry {
   @@index([deviceIp])
   @@index([buildId])
   @@index([sessionId])
+}
+
+// Maintained by TelemetryEntry triggers so manual cleanup and retention share
+// the same counts. Preserve the triggers if a migration rebuilds TelemetryEntry.
+model TelemetryEntryCount {
+  entryType String @id
+  rowCount  BigInt
 }
 
 model ServerUrlSettings {
@@ -2021,6 +2028,8 @@ model TelemetrySettings {
   remoteBaseUrlOverride      String?
   consoleCollectionEnabled   Boolean  @default(true)
   analyticsCollectionEnabled Boolean  @default(true)
+  consoleRowLimit            Int?
+  analyticsRowLimit          Int?
   createdAt                  DateTime @default(now())
   updatedAt                  DateTime @updatedAt
 }
