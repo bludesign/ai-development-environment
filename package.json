@@ -74,13 +74,13 @@
   "dependencies": {
     "@ai-development-environment/agent-contract": "*",
     "@apollo/server": "6.0.1",
-    "@apollo/subgraph": "2.17.1",
+    "@apollo/subgraph": "2.17.2",
     "@base-ui/react": "1.10.0",
-    "@better-auth/api-key": "1.7.31",
-    "@better-auth/cimd": "1.7.31",
-    "@better-auth/mcp": "1.7.31",
-    "@better-auth/oauth-provider": "1.7.31",
-    "@better-auth/prisma-adapter": "1.7.31",
+    "@better-auth/api-key": "1.7.32",
+    "@better-auth/cimd": "1.7.32",
+    "@better-auth/mcp": "1.7.32",
+    "@better-auth/oauth-provider": "1.7.32",
+    "@better-auth/prisma-adapter": "1.7.32",
     "@expo-google-fonts/noto-emoji": "0.4.8",
     "@fastify/busboy": "3.2.7",
     "@fontpkg/unifont": "15.0.1",
@@ -104,31 +104,31 @@
     "ajv": "8.20.0",
     "ajv-formats": "3.0.1",
     "asn1js": "4.1.0",
-    "better-auth": "1.7.31",
+    "better-auth": "1.7.32",
     "better-sqlite3": "13.2.0",
     "class-variance-authority": "0.7.1",
     "clsx": "2.1.1",
     "cmdk": "1.1.1",
     "date-fns": "4.4.0",
-    "diff": "9.0.0",
+    "diff": "10.0.1",
     "extended-markdown-adf-parser": "2.6.0",
     "fflate": "0.8.4",
     "graphql": "^17.1.0",
     "graphql-tag": "2.13.0",
     "graphql-ws": "6.5.0",
-    "jira.js": "6.5.0",
+    "jira.js": "6.6.0",
     "jira2md": "3.0.1",
     "jose": "6.3.1",
-    "lucide-react": "1.94.0",
+    "lucide-react": "1.96.0",
     "next": "16.5.3",
-    "next-intl": "4.17.4",
+    "next-intl": "4.17.5",
     "pdfkit": "0.21.0",
     "pixelmatch": "8.0.0",
     "pkijs": "4.0.1",
     "proper-lockfile": "4.1.2",
     "quickjs-emscripten": "0.32.0",
     "radix-ui": "1.9.1",
-    "re2": "1.27.2",
+    "re2": "1.27.3",
     "react": "19.3.1",
     "react-day-picker": "10.0.3",
     "react-dom": "19.3.1",
@@ -166,7 +166,7 @@
     "@types/ws": "8.18.2",
     "@types/yauzl": "3.4.0",
     "@typescript/native": "npm:typescript@7.1.2",
-    "@vitejs/plugin-react": "6.3.1",
+    "@vitejs/plugin-react": "6.4.0",
     "@vitest/coverage-v8": "5.1.2",
     "concurrently": "10.1.0",
     "dotenv": "18.0.10",
@@ -193,7 +193,7 @@
     "@apollo/protobufjs@1.2.8": true,
     "@parcel/watcher@2.6.0": true,
     "@prisma/engines@7.10.1": true,
-    "re2@1.27.2": true,
+    "re2@1.27.3": true,
     "@swc/core@1.16.32": true,
     "better-sqlite3@13.2.0": false,
     "fsevents@2.3.3": false
@@ -208,11 +208,12 @@
     "graphql-config@6": {
       "minimatch": "^11.0.13"
     },
+    "prisma@7.10.1": {
+      "mysql2": "^3.27.0"
+    },
     "svgo@3.3.5": {
       "css-what": "^8.1.0",
-      "css-select": {
-        "css-what": "^8.1.0"
-      }
+      "css-select": "^7.0.0"
     }
   }
 }
